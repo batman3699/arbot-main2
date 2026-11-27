@@ -357,3 +357,66 @@ fn the_unit_is_the_fire_block_s_era() {
     assert_eq!(unit_of(true, None), Some(OffsetUnit::Flashblock));
     assert_eq!(unit_of(false, None), None);
 }
+
+// ------------------------------------------------------------------ R52: a frozen book
+
+use apex_runtime::armed::eval::{judge_or_stale, stale_start};
+use apex_runtime::armed::run::stale_blocks;
+
+fn started_at(block: u64) -> Arm {
+    let mut a = arm();
+    a.start_at = vec![StartAt { pool: A.into(), block, log_index: None }, StartAt { pool: B.into(), block, log_index: None }];
+    a
+}
+
+/// Arm 23018 (2026-11-27): its words were 7,992 blocks old when it was taken,
+/// and the other pool had left its band since. From its start words alone it
+/// fires; on chain its predicates never held. The write its start words
+/// missed is what shows it.
+#[test]
+fn an_arm_taken_on_a_frozen_book_is_caught_by_the_write_its_start_words_missed() {
+    let a = started_at(20);
+    let effects = vec![
+        tx(60, 2, vec![set(B, 0, 20)]),  // B leaves its band: the book never saw it
+        tx(101, 1, vec![set(A, 0, 55)]), // A reaches its trigger
+    ];
+    assert!(judge(&a, &effects).unwrap().fire.is_some(), "judged from its start words, the phantom fires");
+    assert_eq!(stale_start(&a, &effects, 300, 25), Some(Point { block: 60, tx_index: 2, tx: "0x602".into() }));
+    let j = judge_or_stale(&a, &effects, 300, 25).unwrap();
+    assert_eq!((j.fire, j.rival, j.trigger_met), (None, None, false), "a stale arm is not judged");
+    assert_eq!(j.stale, Some(Point { block: 60, tx_index: 2, tx: "0x602".into() }));
+}
+
+/// Only a write after the pool's start point, inside the minute checked and
+/// before the five seconds spared, marks an arm stale.
+#[test]
+fn only_a_write_the_start_words_missed_inside_the_check_marks_an_arm_stale() {
+    let b_moves = |block| vec![tx(block, 2, vec![set(B, 0, 20)])];
+    let a = started_at(20);
+    // The five seconds spared: 100 − 25 = 75 is checked, 76 is not.
+    assert!(stale_start(&a, &b_moves(75), 300, 25).is_some());
+    assert_eq!(stale_start(&a, &b_moves(76), 300, 25), None, "the feed's own delay");
+    // The minute checked: 100 − 40 = 60 is out, 61 is in.
+    assert!(stale_start(&a, &b_moves(61), 40, 25).is_some());
+    assert_eq!(stale_start(&a, &b_moves(60), 40, 25), None, "before the check");
+    assert_eq!(stale_start(&a, &b_moves(101), 300, 25), None, "after the arm: the judge's");
+    // A write the start words hold: at or before the start point.
+    assert_eq!(stale_start(&started_at(60), &b_moves(60), 300, 25), None);
+    assert!(stale_start(&started_at(59), &b_moves(60), 300, 25).is_some());
+    // Within the start point's block, by its log.
+    let mut c = arm();
+    c.start_at = vec![StartAt { pool: B.into(), block: 60, log_index: Some(3) }];
+    assert!(stale_start(&c, &[tx_at(60, 2, vec![logged(4, set(B, 0, 20))])], 300, 25).is_some());
+    assert_eq!(stale_start(&c, &[tx_at(60, 2, vec![logged(3, set(B, 0, 20))])], 300, 25), None);
+    // A pool with no start point, and arms from before R41, are judged as before.
+    assert_eq!(stale_start(&c, &[tx(60, 2, vec![set(A, 0, 20)])], 300, 25), None);
+    assert_eq!(stale_start(&arm(), &b_moves(60), 300, 25), None);
+    let fresh = judge_or_stale(&arm(), &[tx(60, 2, vec![set(B, 0, 20)]), tx(101, 1, vec![set(A, 0, 55)])], 300, 25).unwrap();
+    assert!(fresh.fire.is_some() && fresh.stale.is_none());
+}
+
+#[test]
+fn the_stale_check_spans_a_minute_and_spares_five_seconds() {
+    assert_eq!(stale_blocks(200), (300, 25));
+    assert_eq!(stale_blocks(2_000), (30, 2));
+}

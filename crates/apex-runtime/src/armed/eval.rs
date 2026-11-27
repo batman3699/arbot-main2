@@ -136,6 +136,9 @@ pub struct Judged {
     /// The trigger pool's predicates held, alone, after some transaction in
     /// the window. An arm that never fired then missed on its band.
     pub trigger_met: bool,
+    /// R52: the write the arm's start words missed ([`stale_start`]): the arm
+    /// was taken on a book the feed had stopped moving, and is not judged.
+    pub stale: Option<Point>,
 }
 
 /// The fire point (the first transaction after which every predicate holds)
@@ -166,11 +169,40 @@ pub fn judge(arm: &Arm, effects: &[TxEffect]) -> Option<Judged> {
         let holds = words.holds(&arm.predicates, e.block);
         match (&fire, holds) {
             (None, true) => fire = Some(Point::of(e)),
-            (Some(_), false) => return Some(Judged { fire, rival: Some(Point::of(e)), trigger_met }),
+            (Some(_), false) => return Some(Judged { fire, rival: Some(Point::of(e)), trigger_met, stale: None }),
             _ => {}
         }
     }
-    Some(Judged { fire, rival: None, trigger_met })
+    Some(Judged { fire, rival: None, trigger_met, stale: None })
+}
+
+/// R52: the first write to one of the arm's pools that its start words do not
+/// hold, from more than `check` blocks before the arm was taken to `slack`
+/// blocks before it; `None` for an arm without start points (before R41).
+///
+/// [`judge`] starts from the start words and reads nothing before the arm, so
+/// an arm taken on a frozen book is judged on prices the chain had left. On
+/// 2026-11-27 the feed's socket on publicnode carried about 1% of the logs:
+/// arm 23018's words were 7,992 blocks old, its other pool had left its band,
+/// and it "fired" with nothing to trade while on chain its predicates never
+/// held. `slack` spares the feed's own delay behind the head.
+pub fn stale_start(arm: &Arm, effects: &[TxEffect], check: u64, slack: u64) -> Option<Point> {
+    let (from, to) = (arm.armed_block.saturating_sub(check), arm.armed_block.saturating_sub(slack));
+    effects.iter().filter(|e| from < e.block && e.block <= to).find_map(|e| {
+        e.writes
+            .iter()
+            .any(|w| arm.start_at.iter().any(|s| s.pool == w.pool && !s.holds(e.block, w.log_index)))
+            .then(|| Point::of(e))
+    })
+}
+
+/// R52: an arm whose start words missed a write is not judged ([`stale_start`]);
+/// any other is, by [`judge`].
+pub fn judge_or_stale(arm: &Arm, effects: &[TxEffect], check: u64, slack: u64) -> Option<Judged> {
+    match stale_start(arm, effects, check, slack) {
+        Some(at) => Some(Judged { fire: None, rival: None, trigger_met: false, stale: Some(at) }),
+        None => judge(arm, effects),
+    }
 }
 
 /// Arms with their renewals folded in: the window and its block bound extended.

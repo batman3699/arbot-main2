@@ -4,7 +4,9 @@
 //! One run takes arms whose window closed at least [`settle_blocks`] ago and
 //! after the cursor (`armed-eval.cursor` beside the verdicts). For each it:
 //! 1. rebuilds the watched words from one `eth_getLogs` over the run's pools;
-//! 2. finds the fire point and the rival (`eval::judge`);
+//! 2. finds the fire point and the rival (`eval::judge`), unless the arm's
+//!    start words missed a write (`eval::stale_start`, R52): taken on a frozen
+//!    book, it is recorded with that write and not judged;
 //! 3. quotes the fire exactly: both pools loaded at the fire block's parent,
 //!    that block's writes replayed up to the trigger, then the armed plan's
 //!    hops as the lean executor runs them (`plan::armed_gross`);
@@ -19,7 +21,7 @@
 //! The lean executor sells all hop 1 returns, so a fire leaves no intermediate
 //! residue: `residue` is absent from verdicts since R36's lean quote.
 
-use super::eval::{self, bid_wei_per_gas, judge, land, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
+use super::eval::{self, bid_wei_per_gas, judge_or_stale, land, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
 use super::lines::{Arm, ArmedLine};
 use super::predicate::{layout, price_mask};
 use crate::live::book::{LiquidityWrite, PoolBook, StateWrite, SwapApplied, SwapWrite, SyncWrite};
@@ -63,12 +65,21 @@ pub const fn run_span_blocks(block_time_ms: u64) -> (u64, u64) {
     (1_800_000 / ms, 3_600_000 / ms)
 }
 
+/// R52: how far before an arm a run looks for a write its start words missed,
+/// and the feed's delay it spares ([`eval::stale_start`]), in the
+/// configuration's blocks: a minute and five seconds, 300 and 25 at 200 ms.
+pub const fn stale_blocks(block_time_ms: u64) -> (u64, u64) {
+    let ms = if block_time_ms == 0 { 1 } else { block_time_ms };
+    (60_000 / ms, 5_000 / ms)
+}
+
 /// R43.6: what one run judges of the arms due.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
     /// The arms to judge.
     pub arms: Vec<Arm>,
-    /// The blocks their logs are read over.
+    /// The blocks their logs are read over: from `check` blocks before the
+    /// earliest (R52).
     pub from: u64,
     pub to: u64,
     /// Where the cursor moves: the last window any of the batch closed in.
@@ -80,6 +91,8 @@ pub struct Batch {
 /// R43.6: of `due`, the arms whose windows closed within `span` blocks of the
 /// earliest to close; of those, the ones armed no more than `lookback` blocks
 /// before it are judged, and the rest counted. None when nothing is due.
+/// R52: logs are read from `check` blocks before the earliest arm, for the
+/// writes a frozen book's start words missed ([`eval::stale_start`]).
 ///
 /// Judging everything due at once holds only while runs keep up. After the
 /// provider's outage two days of arms were due, a run asked for 860,000
@@ -88,7 +101,7 @@ pub struct Batch {
 /// the logs, which an arm renewed for hours would otherwise stretch to its
 /// whole life. Such an arm's pools both stood still for all of it, or the
 /// engine would have armed it again, so it did not fire.
-pub fn batch(due: Vec<Arm>, span: u64, lookback: u64) -> Option<Batch> {
+pub fn batch(due: Vec<Arm>, span: u64, lookback: u64, check: u64) -> Option<Batch> {
     let first = due.iter().map(|a| a.to_block).min()?;
     let limit = first.saturating_add(span);
     let floor = first.saturating_sub(lookback);
@@ -96,7 +109,7 @@ pub fn batch(due: Vec<Arm>, span: u64, lookback: u64) -> Option<Batch> {
     let cursor = taken.iter().map(|a| a.to_block).max().unwrap_or(first);
     let all = taken.len();
     let arms: Vec<Arm> = taken.into_iter().filter(|a| a.armed_block >= floor).collect();
-    let from = arms.iter().map(|a| a.armed_block + 1).min().unwrap_or(cursor);
+    let from = arms.iter().map(|a| (a.armed_block + 1).saturating_sub(check)).min().unwrap_or(cursor);
     let to = arms.iter().map(|a| a.to_block).max().unwrap_or(cursor);
     Some(Batch { skipped: all - arms.len(), arms, from, to, cursor })
 }
@@ -353,6 +366,10 @@ pub struct Verdict {
     /// R40.1: a sized arm's fire, as `LeanExecutor3` would size it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<SizedVerdict>,
+    /// R52: the write the arm's start words missed: it was taken on a frozen
+    /// book and is not judged (`fired` false, `trigger_met` absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_start: Option<Position>,
 }
 
 /// R40.1: what the executor would do at a sized arm's fire, by the mirror.
@@ -466,6 +483,9 @@ pub struct RunReport {
     /// R43.6: arms the run passed over unjudged: armed before its lookback.
     #[serde(default)]
     pub skipped: usize,
+    /// R52: arms taken on a frozen book, recorded and not judged.
+    #[serde(default)]
+    pub stale: usize,
     /// R40.1: the sized lane's run, when it is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<Box<RunReport>>,
@@ -548,7 +568,8 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
     let mut report = RunReport { cursor, ..Default::default() };
     // R43.6: a span of what is due, so that a run ends and its cursor moves.
     let (span, lookback) = run_span_blocks(config.armed.block_time_ms);
-    let Some(Batch { arms: due, from, to, cursor: new_cursor, skipped }) = batch(due, span, lookback) else {
+    let (check, slack) = stale_blocks(config.armed.block_time_ms);
+    let Some(Batch { arms: due, from, to, cursor: new_cursor, skipped }) = batch(due, span, lookback, check) else {
         return Ok(report);
     };
     report.skipped = skipped;
@@ -580,7 +601,8 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
             })
             .cloned()
             .collect();
-        if let Some(j) = judge(&arm, &own) {
+        if let Some(j) = judge_or_stale(&arm, &own, check, slack) {
+            report.stale += usize::from(j.stale.is_some());
             judged.push((arm, j));
         }
     }
@@ -655,7 +677,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         trigger_leg: arm.trigger_leg,
         rung: arm.rung,
         fired: j.fire.is_some(),
-        trigger_met: Some(j.trigger_met),
+        trigger_met: j.stale.is_none().then_some(j.trigger_met),
         shadowed,
         fire: None,
         fire_closes_flashblock: None,
@@ -678,6 +700,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         gross_start: None,
         gross_usd: None,
         sized: None,
+        stale_start: j.stale.as_ref().map(|p| Position { block: p.block, tx_index: p.tx_index, tx: p.tx.clone(), flashblock: None }),
     };
     let Some(fire) = &j.fire else { return v };
     report.fired += 1;

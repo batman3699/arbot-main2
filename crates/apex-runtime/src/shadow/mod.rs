@@ -39,6 +39,7 @@
 pub mod config;
 pub mod funnel;
 pub mod ledger;
+pub mod liveness;
 pub mod nothing_sent;
 pub mod queue;
 pub mod race;
@@ -179,6 +180,8 @@ struct Stats {
     armed_moves_failures: AtomicU64,
     /// R36: passes whose lines found armed-live's queue full: never sent.
     armed_live_dropped: AtomicU64,
+    /// R52: engine passes skipped because the book was frozen.
+    armed_frozen_passes: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -239,6 +242,9 @@ struct Shadow {
     null: Arc<NullDispatcher>,
     nothing_sent: Arc<NothingSent>,
     funnel: Funnel,
+    /// R52: whether the feed is applying the pools' events; the engines arm
+    /// only while it is.
+    liveness: liveness::Liveness,
     reloads: ReloadQueue,
     heads: watch::Sender<Option<Head>>,
     /// The block being built, from the feed: what Tier 2 simulates in (R18).
@@ -1143,6 +1149,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
         null,
         nothing_sent,
         funnel: Funnel::default(),
+        liveness: liveness::Liveness::new(config.armed.block_time_ms),
         reloads: ReloadQueue::default(),
         heads,
         building,
@@ -1340,6 +1347,7 @@ impl Shadow {
             let Some(n) = next else { break };
             if let Notification::Head(h) = &n {
                 self.heads.send_replace(Some(h.clone()));
+                self.note_liveness(h.number);
             }
             self.apply(bus, handler.handle(&self.book, n, SystemClock.now()));
             // Tier 2 simulates in the block being built: published as the feed
@@ -1359,11 +1367,40 @@ impl Shadow {
     fn apply(&self, bus: &EventBus, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Event(e) => bus.publish(*e),
+                Effect::Event(e) => {
+                    self.liveness.event(e.at.block);
+                    bus.publish(*e);
+                }
                 Effect::Reload(pools) => self.reloads.request(pools),
                 Effect::FullReload => self.reloads.request_full(),
             }
         }
+    }
+
+    /// R52: a head into the liveness count, and a change of state logged once.
+    fn note_liveness(&self, head: u64) {
+        match self.liveness.head(head) {
+            Some(false) => warn!(
+                head,
+                events = self.liveness.events(),
+                window_blocks = self.liveness.window(),
+                "the feed has stopped applying the pools' events: the book is frozen, and nothing is armed until it moves"
+            ),
+            Some(true) => info!(head, events = self.liveness.events(), "the feed is applying the pools' events again: arming resumes"),
+            None => {}
+        }
+    }
+
+    /// R52: a pass prices only a verified book the feed is moving.
+    fn can_arm(&self) -> bool {
+        if self.book.status() != ReconstructionStatus::Verified {
+            return false;
+        }
+        let live = self.liveness.live();
+        if !live {
+            bump(&self.stats.armed_frozen_passes);
+        }
+        live
     }
 
     /// Events into the plane, while the book can be priced from — through one
@@ -1608,7 +1645,7 @@ impl Shadow {
         loop {
             // Nothing is priced on the paths that skip a pass: they pause.
             tokio::time::sleep(crate::armed::engine::pause_after(std::mem::take(&mut waiting))).await;
-            if self.book.status() != ReconstructionStatus::Verified {
+            if !self.can_arm() {
                 continue;
             }
             let Some(head) = self.heads.borrow().clone() else { continue };
@@ -1655,7 +1692,7 @@ impl Shadow {
         loop {
             tokio::time::sleep(crate::armed::engine::IDLE_PAUSE).await;
             let Some(engine) = self.armed_sized.clone() else { return };
-            if self.book.status() != ReconstructionStatus::Verified {
+            if !self.can_arm() {
                 continue;
             }
             let Some(head) = self.heads.borrow().clone() else { continue };
@@ -1978,6 +2015,9 @@ impl Shadow {
                     live_sized: self.armed_live_sized.as_ref().map(|l| l.report(now_ms())),
                     sized_engine: self.armed_sized.as_ref().map(|e| e.stats()),
                     live_dropped: get(&self.stats.armed_live_dropped),
+                    book_live: self.liveness.live(),
+                    book_events: self.liveness.events(),
+                    frozen_passes: get(&self.stats.armed_frozen_passes),
                     move_checks,
                     move_tick_mismatches,
                     move_liquidity_changes,
@@ -2119,6 +2159,11 @@ pub struct ArmedReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sized_engine: Option<crate::armed::engine::EngineStats>,
     pub live_dropped: u64,
+    /// R52: whether the feed is applying the pools' events, the events in the
+    /// last window, and the engine passes skipped while it was not.
+    pub book_live: bool,
+    pub book_events: usize,
+    pub frozen_passes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

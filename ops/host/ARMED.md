@@ -807,6 +807,31 @@ While the keyed provider is out, the report's `rpc` and the journal's
 canary's own sends go to `rpc.http[0]` and the sequencer, never to a
 fallback.
 
+**R52: publicnode keeps the heads, not the book.**
+- What happened: BlockPI returned 503 from 2026-11-26. On publicnode the
+  feed got every head but about 1% of the pools' logs: 10 to 25 events per
+  15 minutes against a healthy 2,000.
+- The effect: the book moved only at its 30-minute full reload. It still
+  reported `Verified`, so both engines armed on prices up to 27 minutes old.
+  - R39 sent those arms live.
+  - The evaluator judged the sized lane's stale arms as fires with nothing to
+    trade (11-27: −$303). On chain their predicates never held.
+- Both engines now arm only while the feed applies at least 20 events in the
+  last 600 blocks, counted from the first head after boot plus 600 blocks.
+  Healthy, it applied 131 to 544 every 600 blocks (11-22..26, every hour);
+  frozen, 1 to 3.
+- What to watch:
+  - The journal says "the feed has stopped applying the pools' events: the
+    book is frozen" once, and "arming resumes" when it moves again.
+  - The report's `armed.book_live`, `armed.book_events` (the last 600 blocks)
+    and `armed.frozen_passes` show the same.
+  - A frozen book while BlockPI is out is expected: top BlockPI up. Nothing
+    else restores it today.
+- The evaluator records an arm whose start words missed a write as stale, not
+  as a fire. Such a write is one to its pools between a minute and five
+  seconds before it was armed. The verdict line carries `stale_start` (that
+  write), `fired` false and no `trigger_met`; the run report counts `stale`.
+
 ### f. Switched on: both lanes live (2026-11-18, the operator's decision)
 
 `ops/canary.base.yaml` runs §6d: R39 on `LeanExecutor2` with the key file's
