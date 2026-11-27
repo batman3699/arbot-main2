@@ -526,6 +526,8 @@ fn the_shipped_config_parses() {
     assert_eq!(c.policy.max_cost_confidence_bps, 10_000);
     // R31: the shadow bids as the canary does.
     assert_eq!(c.policy.rival_bids, std::path::PathBuf::from("ops/rival-bids.base.json"));
+    // R54: the evaluator holds bids to the validity pool's floor of 11-20..21.
+    assert_eq!(c.armed.eval_validity_floor_wei_per_gas, 200_000_000);
     // R20: the shadow prices the deep pools the census's 500 ppm left out.
     // R30 (operator, 2026-10-20): a $50k floor on the refreshed inventories.
     assert_eq!(

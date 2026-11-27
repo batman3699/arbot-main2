@@ -21,7 +21,7 @@
 //! The lean executor sells all hop 1 returns, so a fire leaves no intermediate
 //! residue: `residue` is absent from verdicts since R36's lean quote.
 
-use super::eval::{self, bid_wei_per_gas, judge_or_stale, land, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
+use super::eval::{self, bid_wei_per_gas, judge_or_stale, land_held, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
 use super::lines::{Arm, ArmedLine};
 use super::predicate::{layout, price_mask};
 use crate::live::book::{LiquidityWrite, PoolBook, StateWrite, SwapApplied, SwapWrite, SyncWrite};
@@ -436,6 +436,16 @@ pub fn sized_verdict(outcome: super::plan::SizedOutcome) -> (U256, SizedVerdict)
     }
 }
 
+/// R54: the gas a fire pays. A sized arm that does not trade there is still
+/// included, and exits early: it pays its route's `NoTrade` gas
+/// ([`Arm::no_trade_gas`]), not the trade's whole gas.
+pub fn fire_gas(arm: &Arm, sized: Option<&SizedVerdict>) -> u64 {
+    match sized {
+        Some(s) if s.outcome.starts_with("early_exit") => arm.no_trade_gas(),
+        _ => arm.gas_expected,
+    }
+}
+
 /// The arm's surplus in wei, which its bids per gas are swept on: a USDC
 /// arm's USDC units at the run's WETH price (R37), and nothing without one.
 pub fn surplus_in_wei(arm: &Arm, weth_usd: f64) -> U256 {
@@ -781,11 +791,14 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         Placement::Blocks { fire: fire.block, closes: v.fire_closes_block == Some(true), rival: rival_block }
     };
     let ours = v.ours;
-    let judge_bid = |bid: u128| land(&placement, ours, bid, rival_bid);
+    // R54: a bid under the validity pool's floor is not held.
+    let floor = ctx.config.armed.eval_validity_floor_wei_per_gas;
+    let judge_bid = |bid: u128| land_held(&placement, ours, bid, rival_bid, floor);
     let surplus = surplus_in_wei(arm, ctx.weth_usd);
     let gross = v.gross_wei.as_deref().and_then(|g| U256::from_dec_str(g).ok());
     let other: u128 = arm.other_wei.parse().unwrap_or(0);
-    let net = |bid: u128| gross.map(|g| net_wei(g, arm.gas_expected, base_fee, bid, other).to_string());
+    let gas = fire_gas(arm, v.sized.as_ref());
+    let net = |bid: u128| gross.map(|g| net_wei(g, gas, base_fee, bid, other).to_string());
     for f in F_PERMILLE {
         let bid = bid_wei_per_gas(surplus, arm.gas_expected, f);
         v.per_f.push(PerF { f_permille: f, bid_wei_per_gas: bid.to_string(), landing: judge_bid(bid), net_wei: net(bid) });

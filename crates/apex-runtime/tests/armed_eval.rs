@@ -431,3 +431,22 @@ fn the_stale_check_spans_a_minute_and_spares_five_seconds() {
     assert_eq!(stale_blocks(200), (300, 25));
     assert_eq!(stale_blocks(2_000), (30, 2));
 }
+
+// ------------------------------------------------------------- R54: the validity pool
+
+use apex_runtime::armed::eval::land_held;
+
+/// R54: Base's validity pool is full and evicts the lowest bids first,
+/// without a word to the sender: from 11-20 nothing under 0.2 gwei a gas was
+/// sure to stay in it. An arm bidding under that floor is not held, and
+/// lands nowhere, whatever its place.
+#[test]
+fn a_bid_under_the_validity_floor_is_not_held() {
+    let alone = Placement::Blocks { fire: 100, closes: false, rival: None };
+    let none = Landing { optimistic: false, pessimistic: false };
+    assert_eq!(land_held(&alone, false, 199_999_999, 0, 200_000_000), none);
+    assert_eq!(land_held(&alone, false, 200_000_000, 0, 200_000_000), BOTH);
+    assert_eq!(land_held(&alone, false, 1, 0, 0), land(&alone, false, 1, 0), "without a floor, as before");
+    // Our own send landed at its bid: the chain held it there, floor or not.
+    assert_eq!(land_held(&alone, true, 150, 150, 200_000_000), BOTH);
+}

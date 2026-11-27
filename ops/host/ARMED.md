@@ -835,6 +835,18 @@ fallback.
   not such a write: it moves no word and the feed drops it (R52.1). Before
   R52.1, 149 of the first 209 stale verdicts (2026-11-27) were pokes.
 
+**R54: what a fire costs and whether it is held.**
+- A sized fire the mirror sizes to nothing (`sized.outcome` `early_exit …`)
+  is charged its route's `NoTrade` gas, not the trade's whole
+  `gas_expected`. Each venue pair's gas is in `live::gas::SIZED.read`.
+- Every bid judged (`per_f`, `own`, `alt`, `base`) under
+  `armed.eval_validity_floor_wei_per_gas` lands nowhere: Base's validity
+  pool is full and evicts the lowest bid first, unseen. The exception is a
+  fire whose rival was our own landed send.
+- `ops/shadow.base.yaml` sets the floor to 0.2 gwei, the floor measured on
+  11-20..21. To measure it again, take the live ledgers' "txpool is full"
+  rate by tip: the floor is the least tip that never met it.
+
 ### f. Switched on: both lanes live (2026-11-18, the operator's decision)
 
 `ops/canary.base.yaml` runs §6d: R39 on `LeanExecutor2` with the key file's

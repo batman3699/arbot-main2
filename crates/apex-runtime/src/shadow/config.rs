@@ -354,6 +354,12 @@ pub struct ArmedConfig {
     /// (2026-10-29). At a run every five minutes, 2 is at most 576 a day.
     #[serde(default = "two_simulations")]
     pub eval_simulations_per_run: usize,
+    /// R54: the least bid, in wei a gas, Base's validity pool is taken to
+    /// hold. The pool has been full since 2026-11-13 and evicts the lowest
+    /// bid first, without a word to the sender; `apex armed-eval` judges a
+    /// bid under this as never landing. 0 is no floor.
+    #[serde(default)]
+    pub eval_validity_floor_wei_per_gas: u128,
     /// R38: the rule whose bid an arm sends; the other's rides along to be
     /// judged. `best_share` sends only on a contest sample the census passed,
     /// and falls back to `best_bid` otherwise (ops/host/ARMED.md).

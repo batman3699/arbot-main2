@@ -295,6 +295,18 @@ pub fn land(p: &Placement, ours: bool, bid: u128, rival_bid: u128) -> Landing {
     }
 }
 
+/// R54: a bid's landing ([`land`]) where Base's validity pool holds only
+/// bids at or above `floor`, in wei a gas. The pool is full and evicts the
+/// lowest bid first, without a word to the sender: under the floor an arm is
+/// gone before its trigger, and lands nowhere. Our own send that landed was
+/// held at its bid, whatever the floor.
+pub fn land_held(p: &Placement, ours: bool, bid: u128, rival_bid: u128, floor: u128) -> Landing {
+    if !ours && bid < floor {
+        return Landing { optimistic: false, pessimistic: false };
+    }
+    land(p, ours, bid, rival_bid)
+}
+
 /// The rival was our own send, landed at `sent_bid`: a bid at least as high
 /// lands, and a lower one is not known to, so it counts as lost.
 pub fn own_landing(bid: u128, sent_bid: u128) -> Landing {

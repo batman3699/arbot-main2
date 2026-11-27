@@ -966,6 +966,25 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
     assert!(sized_terms_of(&fixed, &cycle).is_none());
 }
 
+/// R54: a sized arm that does not trade at its fire is still included, and
+/// pays its route's `NoTrade` gas: its pools' reads and the walk, not the
+/// trade's whole gas.
+#[test]
+fn an_early_exit_is_charged_its_route_s_no_trade_gas() {
+    use apex_runtime::armed::run::{fire_gas, sized_verdict};
+    use apex_runtime::armed::plan::SizedOutcome;
+    use apex_runtime::live::gas::SIZED;
+    let mut arm = sized_arm();
+    arm.gas_expected = 560_000;
+    let (_, early) = sized_verdict(SizedOutcome::NoTrade(1));
+    assert_eq!(fire_gas(&arm, Some(&early)), SIZED.no_trade(Venue::UniswapV3, Venue::PancakeV3));
+    let traded = apex_runtime::armed::run::SizedVerdict { outcome: "traded".into(), ..early.clone() };
+    assert_eq!(fire_gas(&arm, Some(&traded)), 560_000);
+    assert_eq!(fire_gas(&arm, None), 560_000, "a fixed-size arm, or a quote that failed");
+    arm.venues[1] = "SomeVenue".into();
+    assert_eq!(fire_gas(&arm, Some(&early)), SIZED.no_trade_ceiling(), "a venue this build does not know");
+}
+
 // ------------------------------------------------------------- R43.6: a run's batch
 
 /// An arm armed at `armed` whose window, renewals folded in, closed at `to`.

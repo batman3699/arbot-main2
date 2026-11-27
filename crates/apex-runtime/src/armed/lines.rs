@@ -169,4 +169,14 @@ impl Arm {
     pub fn calldata_at(&self, block: u64) -> &str {
         self.renewals.iter().rev().find(|r| block > r.after_block).map_or(&self.calldata, |r| &r.calldata)
     }
+
+    /// R44: what a `NoTrade` on this arm's route uses, by the venues its line
+    /// names; a venue this build does not know, the dearest pair's.
+    pub fn no_trade_gas(&self) -> u64 {
+        use crate::live::{gas::SIZED, inventory::Venue};
+        match (Venue::named(&self.venues[0]), Venue::named(&self.venues[1])) {
+            (Some(a), Some(b)) => SIZED.no_trade(a, b),
+            _ => SIZED.no_trade_ceiling(),
+        }
+    }
 }
