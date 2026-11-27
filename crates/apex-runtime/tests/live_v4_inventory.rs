@@ -84,6 +84,18 @@ fn logged(level: tracing::Level, f: impl FnOnce()) -> String {
             Ok(())
         }
     }
+    // tracing caches whether a callsite is wanted, process-wide, when it is
+    // first hit. While one dispatcher is registered it asks only the hitting
+    // thread's: a sibling test calling `load` with no subscriber caches `never`,
+    // and this capture then gets nothing (CI run 44849183001, ~5% of runs). A
+    // global subscriber that is never dropped keeps a second dispatcher
+    // registered, so every first hit asks them all. At OFF it logs nothing, and
+    // nothing is hit before a capture raises the max level.
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(|| {
+        let off = tracing_subscriber::fmt().with_max_level(tracing::level_filters::LevelFilter::OFF).finish();
+        tracing::subscriber::set_global_default(off).unwrap();
+    });
     let buf = Buf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt().with_ansi(false).with_max_level(level).with_writer(move || writer.clone()).finish();
