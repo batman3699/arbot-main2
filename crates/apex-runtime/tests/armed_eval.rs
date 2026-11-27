@@ -415,6 +415,17 @@ fn only_a_write_the_start_words_missed_inside_the_check_marks_an_arm_stale() {
     assert!(fresh.fire.is_some() && fresh.stale.is_none());
 }
 
+/// A burn of nothing (a fee poke: a Burn of no liquidity, then a Collect)
+/// moves no word, and the feed drops it, so a pool's start point never passes
+/// one. 149 of R52's first 209 stale arms (2026-11-27) were such pokes.
+#[test]
+fn a_burn_of_nothing_does_not_mark_an_arm_stale() {
+    let a = started_at(20);
+    assert_eq!(stale_start(&a, &[tx(60, 2, vec![burn(0)])], 300, 25), None, "a fee poke");
+    assert!(stale_start(&a, &[tx(60, 2, vec![burn(-1)])], 300, 25).is_some(), "a burn of liquidity");
+    assert!(stale_start(&a, &[tx(60, 2, vec![burn(0), set(B, 0, 20)])], 300, 25).is_some(), "a poke beside a write");
+}
+
 #[test]
 fn the_stale_check_spans_a_minute_and_spares_five_seconds() {
     assert_eq!(stale_blocks(200), (300, 25));

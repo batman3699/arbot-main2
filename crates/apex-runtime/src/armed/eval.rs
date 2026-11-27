@@ -186,11 +186,15 @@ pub fn judge(arm: &Arm, effects: &[TxEffect]) -> Option<Judged> {
 /// arm 23018's words were 7,992 blocks old, its other pool had left its band,
 /// and it "fired" with nothing to trade while on chain its predicates never
 /// held. `slack` spares the feed's own delay behind the head.
+///
+/// A burn of nothing (a fee poke) is not a write: it moves no word, and the
+/// feed drops it, so the pool's start point never passes it (R52.1).
 pub fn stale_start(arm: &Arm, effects: &[TxEffect], check: u64, slack: u64) -> Option<Point> {
     let (from, to) = (arm.armed_block.saturating_sub(check), arm.armed_block.saturating_sub(slack));
     effects.iter().filter(|e| from < e.block && e.block <= to).find_map(|e| {
         e.writes
             .iter()
+            .filter(|w| !matches!(w.write, Write::Liquidity { delta: 0, .. }))
             .any(|w| arm.start_at.iter().any(|s| s.pool == w.pool && !s.holds(e.block, w.log_index)))
             .then(|| Point::of(e))
     })

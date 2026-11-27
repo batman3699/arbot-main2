@@ -831,6 +831,9 @@ fallback.
   as a fire. Such a write is one to its pools between a minute and five
   seconds before it was armed. The verdict line carries `stale_start` (that
   write), `fired` false and no `trigger_met`; the run report counts `stale`.
+- A burn of nothing (a fee poke: a Burn of no liquidity, then a Collect) is
+  not such a write: it moves no word and the feed drops it (R52.1). Before
+  R52.1, 149 of the first 209 stale verdicts (2026-11-27) were pokes.
 
 ### f. Switched on: both lanes live (2026-11-18, the operator's decision)
 
