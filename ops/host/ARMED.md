@@ -885,6 +885,47 @@ sixteen stay off). After the owner funds the eight (step 4), going live
 again is `mode: live` and `keys_file: var/armed/armed24.keys`, a deploy and a
 restart, as in step 5.
 
+### g. R55: the outage alert
+
+The keyed provider was out from 2026-11-26 08:29 UTC and nothing said so.
+Three CloudWatch alarms now email the operator, once when each starts and
+once when it clears.
+
+| Alarm | Fires when | What to do |
+|---|---|---|
+| `apex-canary-down` | no fresh report for 10 minutes, or no heartbeat at all (the host down) | `systemctl status apex-canary`; the journal |
+| `apex-book-frozen` | `armed.book_live` false for 10 minutes: nothing arms on either lane | usually BlockPI is out (§6e) |
+| `apex-blockpi-failing` | half or more of the keyed endpoint's calls faulted, for 10 minutes | top BlockPI up |
+
+- **The heartbeat (the host).** `apex-outage.timer` runs
+  `ops/host/outage-heartbeat.sh` every 2 minutes, as apex.
+  - `apex outage-status` reads the canary's newest report line, judged
+    against the reading the run before it left in `var/apex/outage.json`.
+  - The script pushes `APEX/CanaryUp`, `APEX/BookLive` and
+    `APEX/KeyedRpcOk` (1 good, 0 bad) with the instance role's credentials.
+    A reading that cannot be judged is left out, and its alarm keeps its
+    state; the BlockPI reading needs 10 calls since the last.
+- **The AWS side.** `ops/host/outage-alarms.sh [EMAIL]`, from the
+  operator's machine with profile apex-us, makes:
+  - the SNS topic `apex-outage`;
+  - the role's inline policy `apex-outage-metrics` (PutMetricData to the
+    namespace APEX only);
+  - the three alarms;
+  - with EMAIL, the subscription. AWS mails a link, and nothing is sent
+    until it is confirmed.
+  - Run it only after the heartbeat is installed: a missing heartbeat is a
+    canary down.
+- **Installing the heartbeat.** As root, after the deploy that carries it:
+  ```
+  # install -m 0644 /opt/apex/ops/host/apex-outage.service /opt/apex/ops/host/apex-outage.timer /etc/systemd/system/
+  # systemctl daemon-reload && systemctl enable --now apex-outage.timer
+  # systemctl start apex-outage.service && journalctl -u apex-outage -n 3
+  ```
+  The last line printed is the readings, e.g.
+  `{"canary_up":true,"book_live":false,"keyed_ok":false}`.
+- **Cost.** About US$1.50 a month: three custom metrics, three alarms, and
+  about 22,000 PutMetricData calls.
+
 ## 7. R44: Slipstream's third factory
 
 Aerodrome's third Slipstream factory, `0x9CB220581b91b0C83223012FE69688b92aD07a76`

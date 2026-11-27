@@ -1,0 +1,27 @@
+# R55: the outage alert's heartbeat: the canary's readings to CloudWatch,
+# whose alarms email the operator. See ops/host/ARMED.md §6g.
+[Unit]
+Description=APEX outage heartbeat (R55): canary, book and keyed endpoint to CloudWatch
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=apex
+Group=apex
+WorkingDirectory=/opt/apex
+ExecStart=/opt/apex/ops/host/outage-heartbeat.sh
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+ReadWritePaths=/opt/apex/var
+TimeoutStartSec=60

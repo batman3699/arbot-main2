@@ -1,0 +1,12 @@
+# R55: the outage heartbeat every two minutes, so each of the alarms' five-minute
+# periods has a reading. See ops/host/ARMED.md §6g.
+[Unit]
+Description=APEX outage heartbeat every 2 minutes (R55)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

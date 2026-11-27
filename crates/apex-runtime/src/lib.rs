@@ -41,6 +41,7 @@ pub mod denim;
 pub mod denim_check;
 pub mod econ;
 pub mod live;
+pub mod outage;
 pub mod plane;
 pub mod probe;
 pub mod risk;

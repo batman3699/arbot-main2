@@ -110,6 +110,9 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("keys") {
         return keys();
     }
+    if std::env::args().nth(1).as_deref() == Some("outage-status") {
+        return outage_status();
+    }
     if std::env::args().nth(1).as_deref() == Some("denim-check") {
         return denim_check().await;
     }
@@ -224,6 +227,34 @@ async fn denim_detect() -> ExitCode {
             ExitCode::from(line.exit_code())
         }
         Err(_) => ExitCode::from(3),
+    }
+}
+
+/// `apex outage-status --report PATH --state PATH --keyed LABEL` (R55): the
+/// outage alert's three readings from the canary's newest report line, as one
+/// JSON line (`outage::Status`); `ops/host/outage-heartbeat.sh` pushes them to
+/// CloudWatch. `--keyed` is the start of the keyed endpoint's label.
+fn outage_status() -> ExitCode {
+    const USAGE: &str = "usage: apex outage-status --report PATH --state PATH --keyed LABEL";
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let (Some(report), Some(state), Some(keyed)) = (flag("--report"), flag("--state"), flag("--keyed")) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match apex_runtime::outage::check(std::path::Path::new(&report), std::path::Path::new(&state), &keyed, now_s) {
+        Ok(status) => match serde_json::to_string(&status) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::from(3),
+        },
+        Err(e) => {
+            eprintln!("apex outage-status: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
