@@ -57,6 +57,7 @@ struct Chain {
     circuit_open: AtomicBool,
     revoked: Mutex<BTreeSet<Address>>,
     stops_asks: AtomicUsize,
+    head_asks: AtomicUsize,
 }
 
 impl Chain {
@@ -76,6 +77,7 @@ impl Chain {
             circuit_open: AtomicBool::new(false),
             revoked: Mutex::new(BTreeSet::new()),
             stops_asks: AtomicUsize::new(0),
+            head_asks: AtomicUsize::new(0),
         })
     }
 }
@@ -83,6 +85,7 @@ impl Chain {
 #[async_trait::async_trait]
 impl LiveChain for Chain {
     async fn head(&self) -> Result<u64, String> {
+        self.head_asks.fetch_add(1, Ordering::Relaxed);
         Ok(*self.head.lock().unwrap())
     }
     async fn nonce(&self, a: Address) -> Result<u64, String> {
@@ -1150,17 +1153,32 @@ async fn the_denim_report_carries_cadence_lag_and_skips() {
     assert_eq!(r.head_lag_ms, Some(266));
 }
 
-/// R41: each send in a batch is held to the head lag at its own time, not at
-/// the batch's start: a send that waits behind a slow one sees the feed as
-/// stale as it then is.
+/// R53: a batch's sends go out together, so none waits on another's answer.
+/// Sent one after another, the second went 1.1 s after the first, with no head
+/// since: 1,266 ms of lag, and R41's guard held it back. On the host 16
+/// renewals came in lockstep and the last went out about 0.4 s late.
 #[tokio::test]
-async fn a_late_send_in_a_batch_is_held_to_the_lag_at_its_own_time() {
+async fn a_slow_answer_holds_back_none_of_the_batch_s_other_sends() {
     let f = fixture(denim_policy(), vec![], vec![]);
     start_denim(&f).await;
     f.script.delay_ms.store(1_100, Ordering::Relaxed);
     let batch = [ArmedLine::Arm(Box::new(arm(1, 0, 1_000_000, 600_000))), ArmedLine::Arm(Box::new(arm(2, 1, 1_000_000, 600_000)))];
     f.live.on_lines(&batch, 0, NOW).await;
-    assert_eq!(sent(&f), 1, "the second send came 1.1 s after the first, with no head since: 1,266 ms of lag");
+    assert_eq!(sent(&f), 2);
+    let answered = records(&f.ledger).iter().filter(|r| matches!(r, LiveRecord::Answered { accepted: Some(true), .. })).count();
+    assert_eq!(answered, 2, "each answer is still recorded");
+}
+
+/// R53: one head read bounds a whole batch: its sends go out together.
+#[tokio::test]
+async fn a_batch_reads_the_head_once() {
+    let f = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&f).await;
+    let before = f.chain.head_asks.load(Ordering::Relaxed);
+    let lines: Vec<ArmedLine> = (0..16).map(|i| ArmedLine::Arm(Box::new(arm(i, i as u16, 1_000_000, 600_000)))).collect();
+    f.live.on_lines(&lines, 0, NOW).await;
+    assert_eq!(sent(&f), 16);
+    assert_eq!(f.chain.head_asks.load(Ordering::Relaxed) - before, 1);
 }
 
 // ------------------------------------------------------------- R43: spike tiers

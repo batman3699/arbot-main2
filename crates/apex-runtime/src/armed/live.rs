@@ -20,6 +20,9 @@
 //! sent. An answer is the endpoint's word on that one hash: an acceptance or
 //! a silence leaves it pending, and a refusal ends it alone.
 //!
+//! **Together.** A batch's sends go out as each is written down, none waiting
+//! on another's answer, and one head read bounds them all (R53).
+//!
 //! **Replacement.** A refused replacement is re-signed at an eighth more, at
 //! most twice and never over the cap, and the transaction it would have
 //! replaced stays tracked. A refusal for a used nonce is a landing to look
@@ -277,6 +280,36 @@ impl std::fmt::Debug for ArmedLive {
 }
 
 /// An arm's fields, read for sending.
+/// R53: one arm's send, checked and priced: what it is signed from, and
+/// re-signed from if refused as an underpriced replacement.
+struct Attempt {
+    arm_id: u64,
+    slot: usize,
+    sender: Address,
+    read: Readable,
+    /// The batch's head, and the block bound taken from it.
+    head: u64,
+    to_block: u64,
+    validity: Value,
+    nonce: u64,
+    gas_limit: u64,
+    /// The most it may bid a gas.
+    cap: u128,
+    priority: u128,
+    max_fee: u128,
+    /// The gas it holds of the day's budget.
+    reserved_gas: u64,
+    /// Re-signings so far.
+    bump: usize,
+}
+
+/// R53: an attempt signed, written down, and on its way.
+struct InFlight {
+    attempt: Attempt,
+    tx: B256,
+    send: tokio::task::JoinHandle<SendAnswer>,
+}
+
 struct Readable {
     pools: [Address; 2],
     size: U256,
@@ -462,14 +495,23 @@ impl ArmedLive {
     }
 
     /// Submit each arm and renewal, in order.
+    ///
+    /// R53: and send them together. Each goes out once it is written down,
+    /// without waiting on the answers to the ones before it; the answers are
+    /// then taken in the batch's order, and a refused replacement re-signed.
+    /// Sent one by one, a batch of 16 renewals went out over about 0.4 s
+    /// (2026-11-21). One head read bounds the whole batch.
     pub async fn on_lines(&self, lines: &[ArmedLine], base_fee_wei: u128, now_ms: u64) {
         let _turn = self.turn.lock().await;
         // R41: each send is judged at its own time: the head lag and the
         // stops' freshness of a send behind a slow one are as stale as they
         // then are, not as they were when the batch began.
         let started = std::time::Instant::now();
-        let mut now = now_ms;
+        let at = || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let mut head = None;
+        let mut flying = Vec::new();
         for line in lines {
+            let now = at();
             let held = {
                 let mut inner = self.inner();
                 match line {
@@ -504,8 +546,21 @@ impl ArmedLive {
                     continue;
                 }
             };
-            self.submit_arm(&arm, base_fee_wei, now).await;
-            now = now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            if let Some(attempt) = self.check(&arm, base_fee_wei, &mut head, now).await {
+                flying.extend(self.dispatch(attempt, now).await);
+            }
+        }
+        while !flying.is_empty() {
+            let mut again = Vec::new();
+            for sent in flying {
+                // A send whose task ended without an answer may have been sent.
+                let answer = sent.send.await.unwrap_or_else(|e| SendAnswer::Silent(format!("the send ended unanswered: {e}")));
+                let now = at();
+                if let Some(next) = self.conclude(sent.attempt, sent.tx, &answer, now).await {
+                    again.extend(self.dispatch(next, now).await);
+                }
+            }
+            flying = again;
         }
     }
 
@@ -553,39 +608,41 @@ impl ArmedLive {
         self.check_ready();
     }
 
-    /// One arm or renewal: checked, then signed, recorded and sent; re-signed
-    /// at most twice when refused as an underpriced replacement.
-    async fn submit_arm(&self, arm: &Arm, base_fee_wei: u128, now_ms: u64) {
+    /// One arm or renewal, checked and priced; `None` when it is not to be
+    /// sent, with the reason written down. `head` is the batch's, read at
+    /// its first send (R53).
+    async fn check(&self, arm: &Arm, base_fee_wei: u128, head: &mut Option<u64>, now_ms: u64) -> Option<Attempt> {
         if !self.ready() || !self.cadence_ok(now_ms) || self.policy.kill_file.exists() || self.state(now_ms).halted.is_some() {
-            return;
+            return None;
         }
-        let Some(allowed) = self.stops_allow(now_ms) else { return };
-        let Some(key) = self.keys.get(usize::from(arm.sender_slot)) else {
-            return self.skip(arm, Address::ZERO, "slot", now_ms);
+        let allowed = self.stops_allow(now_ms)?;
+        let slot = usize::from(arm.sender_slot);
+        let Some(key) = self.keys.get(slot) else {
+            return self.skip(arm.arm_id, Address::ZERO, "slot", now_ms);
         };
         let sender = key.address();
-        if !allowed.get(usize::from(arm.sender_slot)).copied().unwrap_or(false) {
-            return self.skip(arm, sender, "revoked", now_ms);
+        if !allowed.get(slot).copied().unwrap_or(false) {
+            return self.skip(arm.arm_id, sender, "revoked", now_ms);
         }
         // R37: only to the executor it was built for: another's calldata
         // reverts there, and pays its gas.
         if arm.executor != Some(self.executor) {
-            return self.skip(arm, sender, "executor", now_ms);
+            return self.skip(arm.arm_id, sender, "executor", now_ms);
         }
         let Some(read) = readable(arm) else {
-            return self.skip(arm, sender, "unreadable", now_ms);
+            return self.skip(arm.arm_id, sender, "unreadable", now_ms);
         };
         // With nothing to wait for, it would land in the next block.
         if arm.predicates.iter().all(is_bound) {
-            return self.skip(arm, sender, "unconditional", now_ms);
+            return self.skip(arm.arm_id, sender, "unconditional", now_ms);
         }
         // R43: a sender is funded for one tier's cap, so a sized arm goes out
         // only from its own tier's senders, and under that tier's limits.
         let tier = arm.sized.as_ref().map(|s| s.tier);
         let spike = tier.and_then(|t| self.policy.senders.spike(t));
         if let Some(t) = tier.filter(|_| !self.policy.senders.tiers.is_empty()) {
-            if !self.policy.senders.slots(t).contains(&usize::from(arm.sender_slot)) {
-                return self.skip(arm, sender, "tier", now_ms);
+            if !self.policy.senders.slots(t).contains(&slot) {
+                return self.skip(arm.arm_id, sender, "tier", now_ms);
             }
         }
         // R37: a USDC arm's size is USDC's units, held to USDC's cap. R40.1: a
@@ -601,31 +658,34 @@ impl ArmedLive {
         let held = match &arm.sized {
             Some(s) => match U256::from_dec_str(&s.cap) {
                 Ok(plan_cap) => plan_cap,
-                Err(_) => return self.skip(arm, sender, "unreadable", now_ms),
+                Err(_) => return self.skip(arm.arm_id, sender, "unreadable", now_ms),
             },
             None => read.size,
         };
         if held > cap {
-            return self.skip(arm, sender, "size", now_ms);
+            return self.skip(arm.arm_id, sender, "size", now_ms);
         }
-        let head = match self.chain.head().await {
-            Ok(head) => head,
-            Err(e) => {
-                warn!(error = %e, "armed live: no head");
-                return self.skip(arm, sender, "chain", now_ms);
-            }
+        let head = match *head {
+            Some(head) => head,
+            None => match self.chain.head().await {
+                Ok(read) => *head.insert(read),
+                Err(e) => {
+                    warn!(error = %e, "armed live: no head");
+                    return self.skip(arm.arm_id, sender, "chain", now_ms);
+                }
+            },
         };
         let to_block = head.saturating_add(self.policy.window_blocks).min(arm.to_block);
         if to_block <= head {
-            return self.skip(arm, sender, "expired", now_ms);
+            return self.skip(arm.arm_id, sender, "expired", now_ms);
         }
         let Ok(validity) = serde_json::to_value(bounded(&arm.predicates, to_block)) else {
-            return self.skip(arm, sender, "unreadable", now_ms);
+            return self.skip(arm.arm_id, sender, "unreadable", now_ms);
         };
         let nonce = self.inner().nonces[&sender];
         let cap = spike.map_or(self.policy.max_priority_wei_per_gas, |t| t.cap_wei_per_gas);
-        let mut priority = read.bid.min(cap);
-        let mut max_fee = base_fee_wei.saturating_mul(2).saturating_add(priority);
+        let priority = read.bid.min(cap);
+        let max_fee = base_fee_wei.saturating_mul(2).saturating_add(priority);
         // R43: the gas a pending arm holds of the day's budget. A fixed-size
         // arm can spend its whole limit on a trade that does not pay. A spike
         // tier's arm trades only above its floor, and holds what `reserve`
@@ -638,82 +698,116 @@ impl ArmedLive {
             _ => crate::live::gas::SIZED.no_trade_ceiling(),
         };
         let reserved_gas = if spike.is_some() { self.policy.reserve.gas(no_trade).min(arm.gas_limit) } else { arm.gas_limit };
-        for bump in 0..=MAX_BUMPS {
-            // The sender's balance is held to the whole limit: the protocol's rule.
-            let worst = u128::from(arm.gas_limit).saturating_mul(max_fee).saturating_add(self.policy.l1_fee_bound_wei);
-            let reserved = u128::from(reserved_gas).saturating_mul(max_fee).saturating_add(self.policy.l1_fee_bound_wei);
-            match self.balance(sender, now_ms).await {
-                Ok(balance) if balance >= worst.saturating_add(self.policy.sender_reserve_wei) => {}
-                Ok(_) => return self.skip(arm, sender, "balance", now_ms),
-                Err(e) => {
-                    warn!(error = %e, %sender, "armed live: no balance");
-                    return self.skip(arm, sender, "chain", now_ms);
-                }
+        Some(Attempt {
+            arm_id: arm.arm_id,
+            slot,
+            sender,
+            read,
+            head,
+            to_block,
+            validity,
+            nonce,
+            gas_limit: arm.gas_limit,
+            cap,
+            priority,
+            max_fee,
+            reserved_gas,
+            bump: 0,
+        })
+    }
+
+    /// An attempt held to its sender's balance and the day's budget, then
+    /// signed, recorded and sent: the send runs on its own while the batch
+    /// goes on (R53).
+    async fn dispatch(&self, attempt: Attempt, now_ms: u64) -> Option<InFlight> {
+        let Some(key) = self.keys.get(attempt.slot) else {
+            return self.skip(attempt.arm_id, Address::ZERO, "slot", now_ms);
+        };
+        let sender = attempt.sender;
+        // The sender's balance is held to the whole limit: the protocol's rule.
+        let worst = u128::from(attempt.gas_limit).saturating_mul(attempt.max_fee).saturating_add(self.policy.l1_fee_bound_wei);
+        let reserved = u128::from(attempt.reserved_gas).saturating_mul(attempt.max_fee).saturating_add(self.policy.l1_fee_bound_wei);
+        match self.balance(sender, now_ms).await {
+            Ok(balance) if balance >= worst.saturating_add(self.policy.sender_reserve_wei) => {}
+            Ok(_) => return self.skip(attempt.arm_id, sender, "balance", now_ms),
+            Err(e) => {
+                warn!(error = %e, %sender, "armed live: no balance");
+                return self.skip(attempt.arm_id, sender, "chain", now_ms);
             }
-            if !self.admits(sender, nonce, reserved, now_ms) {
-                return self.skip(arm, sender, "budget", now_ms);
-            }
-            let tx = Eip1559Tx {
-                chain_id: self.chain_id,
-                nonce,
-                max_priority_fee_per_gas: priority,
-                max_fee_per_gas: max_fee,
-                gas_limit: arm.gas_limit,
-                to: self.executor,
-                data: read.data.clone(),
-            };
-            let Ok(signed) = key.sign_eip1559(&tx) else {
-                return self.skip(arm, sender, "unsignable", now_ms);
-            };
-            let submitting = LiveRecord::Submitting {
-                arm_id: arm.arm_id,
-                pools: read.pools,
-                sender,
-                nonce,
-                tx: signed.hash,
-                to_block,
-                gas_limit: arm.gas_limit,
-                max_fee_per_gas: max_fee,
-                max_priority_fee_per_gas: priority,
-                worst_case_wei: reserved,
-                at_ms: now_ms,
-                start: read.start,
-                start_per_eth: read.start_per_eth.clone(),
-            };
-            if let Err(e) = self.ledger.append(&submitting) {
-                error!(error = %e, arm = arm.arm_id, "armed live: the submission could not be recorded, so it was not sent");
-                return;
-            }
-            self.apply(&submitting, now_ms);
-            let answer = self.submit.send(&signed.raw, &validity).await;
-            // Only a refusal that says what was refused sent nothing; any other
-            // error may have, and keeps its reservation.
-            let (said, accepted) = match &answer {
-                SendAnswer::Accepted(_) => ("accepted".to_string(), Some(true)),
-                SendAnswer::Refused(why) if refused_for_certain(why) => (why.clone(), Some(false)),
-                SendAnswer::Refused(why) | SendAnswer::Silent(why) => (why.clone(), None),
-            };
-            self.record(LiveRecord::Answered { tx: signed.hash, answer: said.clone(), accepted, at_ms: now_ms }, now_ms);
-            if accepted != Some(false) {
-                if accepted.is_none() {
-                    warn!(arm = arm.arm_id, tx = %signed.hash, answer = %said, "armed live: no clear answer, so it may have been sent");
-                }
-                return;
-            }
-            let why = said;
-            let why = why.to_ascii_lowercase();
-            if why.contains("nonce too low") {
-                return self.landing_check(sender, head, now_ms).await;
-            }
-            if !why.contains("underpriced") {
-                return;
-            }
-            let (next_priority, next_fee) = (bumped(priority), bumped(max_fee));
-            if bump == MAX_BUMPS || next_priority > cap {
-                return self.skip(arm, sender, "underpriced", now_ms);
-            }
-            (priority, max_fee) = (next_priority, next_fee);
         }
+        if !self.admits(sender, attempt.nonce, reserved, now_ms) {
+            return self.skip(attempt.arm_id, sender, "budget", now_ms);
+        }
+        let tx = Eip1559Tx {
+            chain_id: self.chain_id,
+            nonce: attempt.nonce,
+            max_priority_fee_per_gas: attempt.priority,
+            max_fee_per_gas: attempt.max_fee,
+            gas_limit: attempt.gas_limit,
+            to: self.executor,
+            data: attempt.read.data.clone(),
+        };
+        let Ok(signed) = key.sign_eip1559(&tx) else {
+            return self.skip(attempt.arm_id, sender, "unsignable", now_ms);
+        };
+        let submitting = LiveRecord::Submitting {
+            arm_id: attempt.arm_id,
+            pools: attempt.read.pools,
+            sender,
+            nonce: attempt.nonce,
+            tx: signed.hash,
+            to_block: attempt.to_block,
+            gas_limit: attempt.gas_limit,
+            max_fee_per_gas: attempt.max_fee,
+            max_priority_fee_per_gas: attempt.priority,
+            worst_case_wei: reserved,
+            at_ms: now_ms,
+            start: attempt.read.start,
+            start_per_eth: attempt.read.start_per_eth.clone(),
+        };
+        if let Err(e) = self.ledger.append(&submitting) {
+            error!(error = %e, arm = attempt.arm_id, "armed live: the submission could not be recorded, so it was not sent");
+            return None;
+        }
+        self.apply(&submitting, now_ms);
+        let submit = Arc::clone(&self.submit);
+        let validity = attempt.validity.clone();
+        let raw = signed.raw;
+        let send = tokio::spawn(async move { submit.send(&raw, &validity).await });
+        Some(InFlight { attempt, tx: signed.hash, send })
+    }
+
+    /// A send's answer, recorded: the attempt to re-sign at an eighth more
+    /// when it was refused as an underpriced replacement, at most twice and
+    /// never over the cap.
+    async fn conclude(&self, attempt: Attempt, tx: B256, answer: &SendAnswer, now_ms: u64) -> Option<Attempt> {
+        // Only a refusal that says what was refused sent nothing; any other
+        // error may have, and keeps its reservation.
+        let (said, accepted) = match answer {
+            SendAnswer::Accepted(_) => ("accepted".to_string(), Some(true)),
+            SendAnswer::Refused(why) if refused_for_certain(why) => (why.clone(), Some(false)),
+            SendAnswer::Refused(why) | SendAnswer::Silent(why) => (why.clone(), None),
+        };
+        self.record(LiveRecord::Answered { tx, answer: said.clone(), accepted, at_ms: now_ms }, now_ms);
+        if accepted != Some(false) {
+            if accepted.is_none() {
+                warn!(arm = attempt.arm_id, tx = %tx, answer = %said, "armed live: no clear answer, so it may have been sent");
+            }
+            return None;
+        }
+        let why = said.to_ascii_lowercase();
+        if why.contains("nonce too low") {
+            self.landing_check(attempt.sender, attempt.head, now_ms).await;
+            return None;
+        }
+        if !why.contains("underpriced") {
+            return None;
+        }
+        let (priority, max_fee) = (bumped(attempt.priority), bumped(attempt.max_fee));
+        if attempt.bump == MAX_BUMPS || priority > attempt.cap {
+            return self.skip(attempt.arm_id, attempt.sender, "underpriced", now_ms);
+        }
+        Some(Attempt { priority, max_fee, bump: attempt.bump + 1, ..attempt })
     }
 
     /// A refusal said `sender`'s nonce is used: find out by what, at once.
@@ -924,8 +1018,10 @@ impl ArmedLive {
         Ok(wei)
     }
 
-    fn skip(&self, arm: &Arm, sender: Address, reason: &str, now_ms: u64) {
-        self.record(LiveRecord::Skipped { arm_id: arm.arm_id, sender, reason: reason.to_string(), at_ms: now_ms }, now_ms);
+    /// Writes the skip down; `None`, for a check or a send to return.
+    fn skip<T>(&self, arm_id: u64, sender: Address, reason: &str, now_ms: u64) -> Option<T> {
+        self.record(LiveRecord::Skipped { arm_id, sender, reason: reason.to_string(), at_ms: now_ms }, now_ms);
+        None
     }
 
     /// Append, then apply. The state takes the record even when the file
