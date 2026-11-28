@@ -137,7 +137,7 @@ fn an_adverse_band_on_reserves_holds_each_reserve_on_the_adverse_edge_s_side() {
     let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
     let p = cp::snapshot(&spec, loaded, Default::default(), 100);
     let edges = [p.moved(Move::Bps { up: false, bps: 5 }).unwrap(), p.moved(Move::Bps { up: true, bps: 5 }).unwrap()];
-    let r = |e: &PoolSnapshot| e.reserves.clone().unwrap();
+    let r = |e: &PoolSnapshot| e.reserves.unwrap();
     for (adverse_up, edge) in [(true, &edges[1]), (false, &edges[0])] {
         let v = serde_json::to_value(adverse_band(&p, &edges, adverse_up, 9_800).unwrap()).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
