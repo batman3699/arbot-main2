@@ -1324,6 +1324,9 @@ impl Shadow {
         self.book.mark_rebuilding();
         self.reloads.request_full();
 
+        // R56: a frozen book asks the feed for a new session.
+        let restart = feed.restarter();
+        let mut restarts = liveness::Restarts::new(self.liveness.window());
         let (task, mut rx) = feed.spawn(stopped);
         let mut handler = FeedHandler::new(ChainId::BASE).with_clock(self.config.armed.block_time_ms, self.config.denim());
         loop {
@@ -1348,6 +1351,14 @@ impl Shadow {
             if let Notification::Head(h) = &n {
                 self.heads.send_replace(Some(h.clone()));
                 self.note_liveness(h.number);
+                if restarts.due(h.number, self.liveness.live()) {
+                    warn!(
+                        head = h.number,
+                        events = self.liveness.events(),
+                        "the book is frozen: the capture feed reconnects, for a session that sends the pools' events"
+                    );
+                    restart.request();
+                }
             }
             self.apply(bus, handler.handle(&self.book, n, SystemClock.now()));
             // Tier 2 simulates in the block being built: published as the feed

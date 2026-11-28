@@ -12,6 +12,11 @@
 //!
 //! An event is one burst of applied log writes (`live::feed`'s `Effect::Event`);
 //! reloads write the book without one, so a reload alone never reads as live.
+//!
+//! R56: a frozen book also reconnects the feed ([`Restarts`]). On 2026-11-28
+//! a publicnode session sent every head and none of the logs from 07:22 UTC,
+//! and its socket never dropped; the session before it had sent them for 25
+//! minutes, so a new session is worth asking for.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -91,5 +96,48 @@ impl Liveness {
     /// The events counted in the window as of the last head.
     pub fn events(&self) -> usize {
         self.inner().events.len()
+    }
+}
+
+/// R56: windows waited after the first reconnect, if the book is still frozen.
+pub const RESTART_FIRST_WAIT_WINDOWS: u64 = 2;
+/// R56: the longest wait between reconnects, in windows: 15 is the full
+/// reload's half hour at 200 ms blocks. Each reconnect reloads the whole book.
+pub const RESTART_MAX_WAIT_WINDOWS: u64 = 15;
+
+/// R56: when the feed is reconnected while the book is frozen: at the head it
+/// is judged frozen, then after 2, 4 and 8 windows, then every 15. A live book
+/// starts the count over.
+#[derive(Debug)]
+pub struct Restarts {
+    window: u64,
+    wait: u64,
+    next: Option<u64>,
+}
+
+impl Restarts {
+    /// `window`: the liveness window, in blocks ([`Liveness::window`]).
+    pub const fn new(window: u64) -> Self {
+        Self { window, wait: window * RESTART_FIRST_WAIT_WINDOWS, next: None }
+    }
+
+    /// At head `head`, with the book `live` or not: whether to reconnect now.
+    pub fn due(&mut self, head: u64, live: bool) -> bool {
+        if live {
+            *self = Self::new(self.window);
+            return false;
+        }
+        match self.next {
+            Some(at) if head < at => false,
+            Some(_) => {
+                self.wait = (self.wait * 2).min(self.window * RESTART_MAX_WAIT_WINDOWS);
+                self.next = Some(head.saturating_add(self.wait));
+                true
+            }
+            None => {
+                self.next = Some(head.saturating_add(self.wait));
+                true
+            }
+        }
     }
 }

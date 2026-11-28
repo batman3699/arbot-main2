@@ -825,8 +825,21 @@ fallback.
     book is frozen" once, and "arming resumes" when it moves again.
   - The report's `armed.book_live`, `armed.book_events` (the last 600 blocks)
     and `armed.frozen_passes` show the same.
-  - A frozen book while BlockPI is out is expected: top BlockPI up. Nothing
-    else restores it today.
+  - A frozen book while BlockPI is out is expected: top BlockPI up.
+- R56: a frozen book also reconnects the feed, for a new session.
+  - Why: on 2026-11-28 a publicnode session sent every head and no logs
+    from 07:22 UTC, and its socket never dropped. The session before it had
+    sent the logs for 25 minutes.
+  - When: at the head the book is judged frozen. If it stays frozen, again
+    after 4, 8 and 16 minutes, then every 30 (the full reload's half hour).
+    Each reconnect reloads the whole book. A live book starts the count over.
+  - Where: BlockPI first, then the fallback when BlockPI's session delivers
+    nothing (R43).
+  - What to watch: the journal says "the book is frozen: the capture feed
+    reconnects", then "websocket session ended … restart asked for". The
+    report's `feed.sessions` counts each session.
+  - A reconnect is a new session, not a cure: publicnode may send no logs on
+    the next one either.
 - The evaluator records an arm whose start words missed a write as stale, not
   as a fire. Such a write is one to its pools between a minute and five
   seconds before it was armed. The verdict line carries `stale_start` (that

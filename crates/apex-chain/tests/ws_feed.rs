@@ -476,3 +476,50 @@ fn a_fallback_that_is_not_a_websocket_is_refused() {
     let feed = WsFeed::new("wss://example.invalid/ws", subs(), fast()).unwrap();
     assert!(feed.with_fallbacks(&["https://example.invalid".to_string()]).is_err());
 }
+
+// ------------------------------------------------------ R56: a restart asked for
+
+/// R56: the consumer can ask for a fresh session. On 2026-11-28 a publicnode
+/// session sent every head and none of the logs from 07:22 UTC, and its socket
+/// never dropped, so nothing reconnected it. The session ends, the gap is
+/// said, and the next session subscribes again.
+#[tokio::test]
+async fn a_restart_ends_the_session_and_says_the_gap() {
+    let node = WsNode::start(vec![heads(1), heads(2)]).await;
+    let feed = WsFeed::new(&node.url("/"), subs(), fast()).unwrap();
+    let restart = feed.restarter();
+    let stats = feed.stats();
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let (handle, mut rx) = feed.spawn(stop);
+
+    assert!(matches!(recv(&mut rx).await, Notification::Head(h) if h.number == 1));
+    restart.request();
+    assert!(matches!(recv(&mut rx).await, Notification::Reconnected { .. }), "the gap is said first");
+    assert!(matches!(recv(&mut rx).await, Notification::Head(h) if h.number == 2));
+    assert_eq!(node.connections(), 2);
+    assert_eq!(node.requests().len(), 6, "subscribed to all three again");
+    assert_eq!(stats.last_failure().as_deref(), Some("restart asked for"));
+
+    stop_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}
+
+/// R56: a restart ends the session it was asked of. One asked for before a
+/// session opened ends nothing: that session is already a fresh one.
+#[tokio::test]
+async fn a_restart_asked_before_a_session_opens_does_not_end_it() {
+    let node = WsNode::start(vec![heads(1), heads(2)]).await;
+    let feed = WsFeed::new(&node.url("/"), subs(), fast()).unwrap();
+    let restart = feed.restarter();
+    restart.request();
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let (handle, mut rx) = feed.spawn(stop);
+
+    assert!(matches!(recv(&mut rx).await, Notification::Head(h) if h.number == 1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(node.connections(), 1, "the session was not ended");
+    assert!(rx.try_recv().is_err(), "and no gap was said");
+
+    stop_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}

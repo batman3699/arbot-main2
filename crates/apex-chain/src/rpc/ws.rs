@@ -36,6 +36,10 @@
 //! falls behind reports stale state as fresh), and the loss is announced the same
 //! way, as [`Notification::Gap`].
 //!
+//! R56: the consumer can also end a session that delivers but is not whole
+//! ([`WsFeed::restarter`]). On 2026-11-28 a publicnode session sent every head
+//! and none of the logs for over an hour, and its socket never dropped.
+//!
 //! # INV-46: the key is the URL path
 //!
 //! Held as a `Secret` and named by [`endpoint_label`]. Failures are recorded by
@@ -361,6 +365,20 @@ pub struct WsFeed {
     subs: Vec<Subscription>,
     settings: WsSettings,
     stats: Arc<WsStats>,
+    /// R56: a restart asked for: each one a new value.
+    restart: Arc<watch::Sender<u64>>,
+}
+
+/// R56: a handle that ends the feed's current session ([`WsFeed::restarter`]).
+#[derive(Clone, Debug)]
+pub struct Restart(Arc<watch::Sender<u64>>);
+
+impl Restart {
+    /// End the session running now. The next one is a new session, with its
+    /// gap said, on the endpoint [`next_endpoint`] picks.
+    pub fn request(&self) {
+        self.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 impl std::fmt::Debug for WsFeed {
@@ -406,6 +424,7 @@ impl WsFeed {
             subs,
             settings,
             stats: Arc::new(WsStats::default()),
+            restart: Arc::new(watch::channel(0).0),
         })
     }
 
@@ -434,6 +453,12 @@ impl WsFeed {
 
     pub fn stats(&self) -> Arc<WsStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// R56: the handle that ends the current session, for a consumer that sees
+    /// it deliver but not whole: heads and no logs.
+    pub fn restarter(&self) -> Restart {
+        Restart(Arc::clone(&self.restart))
     }
 
     /// Run until `stop` is set, reconnecting as needed. The receiver gets every
@@ -497,6 +522,8 @@ impl WsFeed {
             Ok(Ok((ws, _))) => ws,
         };
         self.stats.sessions.fetch_add(1, Ordering::Relaxed);
+        // R56: only a restart asked for from here on ends this session.
+        let mut restart = self.restart.subscribe();
 
         // The gap comes first: nothing from this session may be read as
         // continuous with the last one.
@@ -523,6 +550,10 @@ impl WsFeed {
                         return SessionEnd::Stopped;
                     }
                     continue;
+                }
+                Ok(()) = restart.changed() => {
+                    let _ = ws.close(None).await;
+                    return SessionEnd::Ended("restart asked for".to_string());
                 }
                 next = tokio::time::timeout(self.settings.stall_after, ws.next()) => next,
             };

@@ -6,7 +6,7 @@
 //! prices up to 27 minutes old. Healthy, the feed applied 131 to 544 events
 //! every 600 blocks (11-22..26, every hour); frozen, 1 to 3.
 
-use apex_runtime::shadow::liveness::Liveness;
+use apex_runtime::shadow::liveness::{Liveness, Restarts};
 
 #[test]
 fn the_window_is_two_minutes_of_blocks() {
@@ -67,4 +67,40 @@ fn the_healthy_minimum_stays_live_and_the_frozen_feed_does_not() {
         frozen.head(b);
     }
     assert!(!frozen.live());
+}
+
+// ------------------------------------------- R56: reconnecting a frozen feed
+
+/// R56: on 2026-11-28 a publicnode session sent every head and none of the
+/// logs from 07:22 UTC, and its socket never dropped: the book stayed frozen
+/// until something reconnected the feed. It is reconnected at the head the
+/// book is judged frozen, once.
+#[test]
+fn a_frozen_book_reconnects_the_feed_at_once() {
+    let mut r = Restarts::new(600);
+    assert!(!r.due(1_000, true));
+    assert!(r.due(1_600, false));
+    assert!(!r.due(1_601, false), "once, not at every head");
+}
+
+/// While the book stays frozen: again after 2, 4 and 8 windows, then every 15,
+/// the full reload's half hour. Each reconnect reloads the whole book.
+#[test]
+fn while_the_book_stays_frozen_the_reconnects_back_off_to_half_an_hour() {
+    let mut r = Restarts::new(600);
+    let at: Vec<u64> = (1_600..60_000u64).filter(|&head| r.due(head, false)).collect();
+    assert_eq!(at, vec![1_600, 2_800, 5_200, 10_000, 19_000, 28_000, 37_000, 46_000, 55_000]);
+}
+
+/// A book that moves again starts the count over: the next freeze reconnects
+/// at once, and the one after two windows later.
+#[test]
+fn a_live_book_starts_the_back_off_over() {
+    let mut r = Restarts::new(600);
+    assert!(r.due(1_600, false));
+    assert!(r.due(2_800, false));
+    assert!(!r.due(3_000, true));
+    assert!(r.due(3_001, false), "a new freeze: at once");
+    assert!(!r.due(4_200, false));
+    assert!(r.due(4_201, false), "two windows after it, not four");
 }
