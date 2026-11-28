@@ -750,11 +750,23 @@ The protocol holds a sender to its gas limit at its fee, whatever it then
 uses, and the worker to `armed.sender_reserve_wei` beside it:
 
 ```
-balance >= 1,000,000 x (2 x base fee + max_priority_wei_per_gas) + l1_fee_bound_wei + sender_reserve_wei
+balance >= arm's gas limit x (2 x base fee + max_priority_wei_per_gas) + l1_fee_bound_wei + sender_reserve_wei
 ```
 
-A 20 gwei tier needs about 0.0205 ETH a sender; a 157 gwei tier about 0.158
-ETH. A sender short of that is skipped as `balance`, every time. The slots
+R57: an arm's gas limit is its route's own (the arm line's `gas_limit`). It
+is the plan's reads, swaps and overhead, then every step the plan allows (8)
+at the dearer pool's upward crossing plus the walk's 15k step, and a quarter
+more for refunds. That is about:
+
+- 1.03M for Uniswap v3 with Aerodrome v2 or v4;
+- 1.06-1.07M for Uniswap v3 with PancakeSwap;
+- 1.33-1.35M for a pair with Slipstream;
+- 1.56M for a pair with a hooked Slipstream pool.
+
+Before R57 every arm carried 1,000,000, short of eight steps on the last two.
+So fund a sender for the dearest route its tier arms on: at 1.56M, a 20 gwei
+tier needs about 0.031 ETH a sender and a 157 gwei tier about 0.245 ETH. A
+sender short of its arm's figure is skipped as `balance`, every time. The slots
 are positions in the key file; take the addresses from
 `ops/armed-senders.json`, in its order.
 

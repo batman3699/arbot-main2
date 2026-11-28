@@ -32,7 +32,7 @@ use super::predicate;
 use super::threshold::{expected_net, sized_points, spike_point, trigger_up, Pricing, SizedArmPoint, SpikeTier, BAND_WIDTHS, SPIKE_TIER_BASE, TIER1_BID_STEPS};
 use crate::live::book::PoolSnapshot;
 use crate::live::frontier::Cycle;
-use crate::live::gas::{LEAN, SIZED};
+use crate::live::gas::{SettlementGas, LEAN, SIZED};
 use alloy_primitives::{keccak256, Address};
 use apex_exec::lean2::Lean2Lender;
 use apex_search::frontier::RouteId;
@@ -91,10 +91,11 @@ pub enum Reserve {
 
 impl Reserve {
     /// The gas a pending spike arm holds at its fee, `no_trade` being what a
-    /// `NoTrade` on its route uses ([`crate::live::gas::SizedGas::no_trade`]).
-    pub const fn gas(self, no_trade: u64) -> u64 {
+    /// `NoTrade` on its route uses ([`crate::live::gas::SizedGas::no_trade`])
+    /// and `limit` the arm's own gas limit (R57).
+    pub const fn gas(self, no_trade: u64, limit: u64) -> u64 {
         match self {
-            Self::WorstCase => SIZED.limit,
+            Self::WorstCase => limit,
             Self::NoTrade => no_trade,
         }
     }
@@ -666,7 +667,7 @@ impl SizedEngine {
                     group: (pool, up),
                     other,
                     ev: self.value(point, p, base_fee_wei, &chance),
-                    worst_wei: self.worst(point, p, base_fee_wei, l1_upper_wei),
+                    worst_wei: self.worst(c, point, p, &px.gas, base_fee_wei, l1_upper_wei),
                     rank,
                 });
             }
@@ -771,13 +772,16 @@ impl SizedEngine {
     /// What the arm holds of the day's budget while it is pending
     /// ([`Reserve`]), at twice the base fee and its bid under its tier's cap:
     /// the live worker's own figure.
-    fn worst(&self, point: &SizedArmPoint, p: &Priced, base_fee_wei: u128, l1_upper_wei: u128) -> u128 {
+    fn worst(&self, c: &Cycle, point: &SizedArmPoint, p: &Priced, gas: &SettlementGas, base_fee_wei: u128, l1_upper_wei: u128) -> u128 {
         let s = &self.settings;
         let fee = base_fee_wei.saturating_mul(2).saturating_add(point.bid.sent.per_gas.min(s.cap_for(point.tier)));
         // R43.1: the reserve is the spike tiers' alone; an ordinary arm holds
         // its whole limit, as before them.
         // R44: a NoTrade's gas is the route's own: its two venues' reads.
-        let gas = if point.tier >= SPIKE_TIER_BASE { s.reserve.gas(p.plan(point.tier).0.read_gas) } else { SIZED.limit };
+        // R57: and the limit is the route's own.
+        let terms = p.plan(point.tier).0;
+        let limit = terms.gas_limit(c, gas);
+        let gas = if point.tier >= SPIKE_TIER_BASE { s.reserve.gas(terms.read_gas, limit) } else { limit };
         u128::from(gas).saturating_mul(fee).saturating_add(s.l1_fee_bound_wei.max(l1_upper_wei.saturating_mul(2)))
     }
 
@@ -926,7 +930,7 @@ impl SizedEngine {
             surplus_wei: pxc.in_start(U256::from(point.grid[0].1.max(0.0) as u128)).to_string(),
             cost_wei: "0".into(),
             gas_expected: point.gas,
-            gas_limit: SIZED.limit,
+            gas_limit: terms.gas_limit(c, &px.gas),
             base_fee_wei: base_fee_wei.to_string(),
             other_wei: pxc.costs.other_wei.to_string(),
             deadline,

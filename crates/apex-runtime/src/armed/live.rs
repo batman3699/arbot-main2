@@ -692,7 +692,7 @@ impl ArmedLive {
         // says; R43.1: an ordinary sized arm holds its whole limit, as it did
         // before the tiers.
         // R44: a NoTrade's gas is the route's own ([`Arm::no_trade_gas`]).
-        let reserved_gas = if spike.is_some() { self.policy.reserve.gas(arm.no_trade_gas()).min(arm.gas_limit) } else { arm.gas_limit };
+        let reserved_gas = if spike.is_some() { self.policy.reserve.gas(arm.no_trade_gas(), arm.gas_limit).min(arm.gas_limit) } else { arm.gas_limit };
         Some(Attempt {
             arm_id: arm.arm_id,
             slot,

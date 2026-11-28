@@ -21,6 +21,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// R57: the engine's arms on its Uniswap v3 / PancakeSwap pair under
+/// Balancer's loan: their reads, hops, the loan's extra and the overhead, then
+/// eight steps at PancakeSwap's upward crossing and the walk's step, and a
+/// quarter more.
+const fn limit() -> u64 {
+    let most = SIZED.read.uniswap_v3
+        + SIZED.read.pancake_v3
+        + LEAN.hop.uniswap_v3
+        + LEAN.hop.pancake_v3
+        + apex_runtime::live::lenders::BALANCER_EXTRA_GAS
+        + SIZED.overhead
+        + 8 * (LEAN.crossing_up.pancake_v3 + SIZED.step);
+    (most * 5).div_ceil(4)
+}
+
 fn route(n: u8) -> RouteId {
     RouteId(u64::from(n))
 }
@@ -126,10 +141,16 @@ fn the_budget_term_prefers_the_cheaper_reservation_at_equal_value() {
 }
 
 #[test]
+fn a_worst_case_reserve_holds_the_arm_s_own_limit() {
+    assert_eq!(Reserve::WorstCase.gas(81_700, limit()), limit());
+    assert_eq!(Reserve::NoTrade.gas(81_700, limit()), 81_700);
+}
+
+#[test]
 fn sixty_four_tier_one_arms_reserve_under_a_tenth_of_the_budget() {
     // The spec's table: a tier-1 arm at 0.01 gwei, base fee 0.0003 gwei, the
-    // fork-measured limit, and the L1 bound of 1e12.
-    let worst = u128::from(SIZED.limit) * (2 * 300_000 + 10_000_000) + 1_000_000_000_000;
+    // route's limit (R57), and the L1 bound of 1e12.
+    let worst = u128::from(limit()) * (2 * 300_000 + 10_000_000) + 1_000_000_000_000;
     assert!(64 * worst < 1_000_000_000_000_000, "{} wei", 64 * worst);
 }
 
@@ -431,7 +452,7 @@ fn it_arms_every_slot_for_the_sized_executor() {
         let sized = a.sized.as_ref().expect("a sized arm");
         assert_eq!(sized.tier, 1);
         assert_eq!(a.executor, Some(EXECUTOR3));
-        assert_eq!(a.gas_limit, SIZED.limit);
+        assert_eq!(a.gas_limit, limit(), "the route's own limit (R57)");
         assert_eq!(sized.cap, (5 * 10u128.pow(18)).to_string());
         assert_eq!(sized.l1_bound, 3_000_000_000, "twice the oracle's bound");
         assert!(a.calldata.starts_with("0x3a276523"), "run(bytes)");
@@ -482,9 +503,12 @@ fn the_senders_and_the_budget_bound_what_is_armed() {
     let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
     assert_eq!(arms(&lines).len(), 2, "two senders");
     let (e, snap) = engine(16);
-    let worst = u128::from(SIZED.limit) * (2 * 300_000) + 1_000_000_000_000;
+    let worst = u128::from(limit()) * (2 * 300_000) + 1_000_000_000_000;
     let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, worst * 3 + 1, 1_500_000_000);
     assert_eq!(arms(&lines).len(), 3, "the budget holds three worst cases");
+    let (e, snap) = engine(16);
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, worst * 3 - 1, 1_500_000_000);
+    assert_eq!(arms(&lines).len(), 2, "a wei short of three at the route's limit (R57)");
 }
 
 #[test]
@@ -665,7 +689,7 @@ fn a_usdc_arm_s_surplus_is_written_in_usdc_units() {
 
 /// An ordinary arm's worst case at a 300,000 wei base fee and no bid, and what
 /// it would hold if it reserved a NoTrade's cost.
-const ORDINARY_WORST: u128 = 1_000_000 * 600_000 + 1_000_000_000_000;
+const ORDINARY_WORST: u128 = limit() as u128 * 600_000 + 1_000_000_000_000;
 const ORDINARY_NO_TRADE: u128 = 81_700 * 600_000 + 1_000_000_000_000;
 
 /// What the two spike arms of `engine_with(6, [tier(2)], NoTrade)` hold.

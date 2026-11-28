@@ -263,3 +263,63 @@ fn a_spike_tier_starts_no_earlier_than_asked() {
     let held = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, free.step + 7, &BidInputs::winners(NONE)).unwrap();
     assert_eq!(held.step, free.step + 7);
 }
+
+// ------------------------------------------------------------ R57 gas limit
+
+/// R57: a sized arm's gas limit is what its own route can use: the plan's
+/// reads, swaps and overhead, then every step the plan allows at the dearer
+/// of the two pools' crossings (either way) plus the walk's own step, and a
+/// quarter more for refunds. Before R57 every sized arm carried 1,000,000,
+/// short of eight steps on a Slipstream or hooked pool.
+#[test]
+fn a_sized_arm_s_limit_is_its_route_s_steps_and_a_quarter_more() {
+    use apex_runtime::live::gas::SIZED;
+    let (_, c) = slot(L);
+    // Uniswap v3 and PancakeSwap: PancakeSwap's upward crossing is dearest.
+    let step = LEAN.crossing_up.pancake_v3 + SIZED.step;
+    assert_eq!(step, 36_300 + 15_000);
+    let most = 30_000 + 250_000 + 60_000 + 8 * step;
+    assert_eq!(terms().gas_limit(&c, &LEAN), (most * 5).div_ceil(4));
+}
+
+#[test]
+fn the_limit_grows_by_each_step_the_plan_allows() {
+    use apex_runtime::live::gas::SIZED;
+    let (_, c) = slot(L);
+    let at = |max_steps| SizedTerms { max_steps, ..terms() }.gas_limit(&c, &LEAN);
+    let step = LEAN.crossing_up.pancake_v3 + SIZED.step;
+    assert_eq!(at(16) - at(8), (8 * step * 5).div_ceil(4));
+    assert!(at(1) < at(8));
+}
+
+#[test]
+fn a_slipstream_route_s_limit_is_above_the_old_fixed_million() {
+    use apex_runtime::live::gas::SIZED;
+    let a = pool(UNI, Venue::UniswapV3, -197_350, 500, L);
+    let b = pool(CAKE, Venue::Slipstream, -197_350, 100, L);
+    let snap: BTreeMap<Address, Arc<PoolSnapshot>> = [(UNI, Arc::new(a)), (CAKE, Arc::new(b))].into_iter().collect();
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let c = cycles.into_values().next().unwrap();
+    // The engine's own figures for this pair: its venues' reads and hops.
+    let t = SizedTerms {
+        read_gas: SIZED.read.uniswap_v3 + SIZED.read.slipstream,
+        swap_gas: u32::try_from(LEAN.hop.uniswap_v3 + LEAN.hop.slipstream).unwrap(),
+        overhead: u32::try_from(SIZED.overhead).unwrap(),
+        ..terms()
+    };
+    let limit = t.gas_limit(&c, &LEAN);
+    let most = SIZED.read.uniswap_v3 + SIZED.read.slipstream + LEAN.hop.uniswap_v3 + LEAN.hop.slipstream + SIZED.overhead
+        + 8 * (LEAN.crossing_up.slipstream + SIZED.step);
+    assert_eq!(limit, (most * 5).div_ceil(4));
+    assert!(limit > 1_000_000, "{limit}");
+}
+
+/// R57's limit prices every step at the upward crossing: on every venue it
+/// is the dearer way. If a table ever says otherwise, the limit must take the
+/// larger of the two.
+#[test]
+fn every_venue_s_upward_crossing_is_its_dearer() {
+    for v in [Venue::UniswapV3, Venue::Slipstream, Venue::SlipstreamV3, Venue::SlipstreamHook, Venue::PancakeV3, Venue::AerodromeV2, Venue::UniswapV4] {
+        assert!(LEAN.crossing_up.of(v) >= LEAN.crossing_down.of(v), "{v:?}");
+    }
+}

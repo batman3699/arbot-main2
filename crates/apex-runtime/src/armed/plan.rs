@@ -3,7 +3,7 @@
 
 use crate::live::book::PoolSnapshot;
 use crate::live::calls::{lean2_hop, lean3_hop, lean_hop};
-use crate::live::gas::SettlementGas;
+use crate::live::gas::{SettlementGas, SIZED};
 use crate::live::frontier::Cycle;
 use crate::live::lenders::LenderChoice;
 use crate::live::pricing::LiveCycle;
@@ -106,6 +106,23 @@ pub struct SizedTerms {
 pub const RATE_CUSHION_PERCENT: u64 = 5;
 
 impl SizedTerms {
+    /// R57: the gas limit a sized arm on `cycle` carries: the plan's reads,
+    /// swaps and overhead, then each of its `max_steps` at the dearer of the
+    /// two pools' upward crossings (every venue's dearer way), plus the walk's
+    /// own step ([`SIZED`]`.step`), and a quarter more for refunds. The executor sizes
+    /// at execution and may take every step, so the limit covers them all.
+    /// Before R57 every sized arm carried 1,000,000: eight steps on a
+    /// Slipstream pair need about 1.33M, on a hooked pool about 1.56M.
+    pub fn gas_limit(&self, cycle: &Cycle, gas: &SettlementGas) -> u64 {
+        let step = gas.crossing_up.of(cycle.legs[0].venue).max(gas.crossing_up.of(cycle.legs[1].venue)).saturating_add(SIZED.step);
+        let most = self
+            .read_gas
+            .saturating_add(u64::from(self.swap_gas))
+            .saturating_add(u64::from(self.overhead))
+            .saturating_add(u64::from(self.max_steps).saturating_mul(step));
+        most.saturating_mul(5).div_ceil(4)
+    }
+
     /// The plan's rate: start units per 1e18 wei, the book's plus
     /// [`RATE_CUSHION_PERCENT`], rounded up. None for WETH, which the plan
     /// carries as 0.

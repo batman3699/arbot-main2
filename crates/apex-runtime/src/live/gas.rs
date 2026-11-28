@@ -141,8 +141,6 @@ pub struct SizedGas {
     /// `gasOverhead`: the intrinsic gas and calldata, the lender's own work,
     /// and what follows the floor.
     pub overhead: u64,
-    /// The gas limit every sized arm carries.
-    pub limit: u64,
 }
 
 impl SizedGas {
@@ -176,9 +174,10 @@ impl SizedGas {
 /// module more, as its hop does, and v4's is estimated from its trade (350k at
 /// one step). `step` is the trades' gas per boundary (about 55k at seven on
 /// PancakeSwap's spacing-1 pool) less the pool's own crossing. `overhead` left
-/// 13.7k to spare on every priced trade under Morpho. `limit` covers eight
-/// steps on that pool (683k; 730k with sixteen allowed) with a quarter for
-/// refunds.
+/// 13.7k to spare on every priced trade under Morpho. An arm's gas limit is
+/// its route's own (R57, [`crate::armed::plan::SizedTerms::gas_limit`]); the
+/// fixed 1,000,000 before it covered eight steps on that pool (683k; 730k with
+/// sixteen allowed) with a quarter for refunds, and not a Slipstream pair's.
 pub const SIZED: SizedGas = SizedGas {
     read: PerVenue {
         uniswap_v3: 39_800,
@@ -195,7 +194,6 @@ pub const SIZED: SizedGas = SizedGas {
     },
     step: 15_000,
     overhead: 110_000,
-    limit: 1_000_000,
 };
 
 /// A slot written from zero, 22,100 cold, over one already non-zero, 5,000.

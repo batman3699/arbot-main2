@@ -30,6 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// A sized arm's gas limit as its line carries it: the live worker holds
+/// whatever the arm says (R57 sets it per route).
+const SIZED_LIMIT: u64 = 1_000_000;
+
 const ETH: u128 = 1_000_000_000_000_000_000;
 const EXECUTOR: Address = Address::repeat_byte(0xe1);
 const RECIPIENT: Address = Address::repeat_byte(0xe2);
@@ -1197,7 +1201,7 @@ fn sized_arm(arm_id: u64, slot: u16, tier: u8, bid: u128, cap: u128) -> Arm {
         min_net: 1,
         max_steps: 8,
     };
-    Arm { rung: tier, sized: Some(sized), ..arm(arm_id, slot, bid, SIZED.limit) }
+    Arm { rung: tier, sized: Some(sized), ..arm(arm_id, slot, bid, SIZED_LIMIT) }
 }
 
 /// Sixteen senders: eight ordinary, six for a tier capped at 25 gwei and 50
@@ -1289,6 +1293,18 @@ async fn a_sized_arm_holds_what_the_reserve_says_of_the_budget() {
     assert_eq!(f.live.state(NOW).reserved_wei, 4 * each);
 }
 
+/// R57: under the worst-case reserve a spike arm holds its own gas limit, the
+/// route's, at its fee: a Slipstream pair's 1,333,375, not the old 1,000,000.
+#[tokio::test]
+async fn a_worst_case_reserve_holds_the_arm_s_own_gas_limit() {
+    let f = fixture(spike_policy(100 * ETH, Reserve::WorstCase), vec![], vec![]);
+    start(&f).await;
+    let arm = Arm { gas_limit: 1_333_375, ..sized_arm(1, 8, SPIKE_TIER_BASE, 20 * GWEI, ETH) };
+    f.live.on_lines(&send(arm), 0, NOW).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "{:?}", skipped(&f.ledger));
+    assert_eq!(f.live.state(NOW).reserved_wei, 1_333_375 * 20 * GWEI);
+}
+
 /// R44: an arm through the third Slipstream factory holds that venue's dearer
 /// read: 190,700 gas with Uniswap's. A venue this build does not know by name
 /// holds the dearest pair's.
@@ -1319,7 +1335,7 @@ async fn an_ordinary_sized_arm_holds_its_worst_case_under_a_no_trade_reserve() {
     start(&f).await;
     f.live.on_lines(&send(sized_arm(1, 0, 2, 5 * GWEI, ETH)), 0, NOW).await;
     assert_eq!(f.script.sent.lock().unwrap().len(), 1, "{:?}", skipped(&f.ledger));
-    assert_eq!(f.live.state(NOW).reserved_wei, u128::from(SIZED.limit) * 5 * GWEI);
+    assert_eq!(f.live.state(NOW).reserved_wei, u128::from(SIZED_LIMIT) * 5 * GWEI);
 }
 
 /// R43: the reserve is the budget's, not the sender's: the protocol holds a
@@ -1327,7 +1343,7 @@ async fn an_ordinary_sized_arm_holds_its_worst_case_under_a_no_trade_reserve() {
 #[tokio::test]
 async fn a_no_trade_reserve_still_needs_the_whole_gas_limit_in_the_sender() {
     let f = fixture(spike_policy(ETH, Reserve::NoTrade), vec![], vec![]);
-    *f.chain.balance.lock().unwrap() = u128::from(SIZED.limit) * 20 * GWEI - 1;
+    *f.chain.balance.lock().unwrap() = u128::from(SIZED_LIMIT) * 20 * GWEI - 1;
     start(&f).await;
     f.live.on_lines(&send(sized_arm(1, 8, SPIKE_TIER_BASE, 20 * GWEI, ETH)), 0, NOW).await;
     assert!(f.script.sent.lock().unwrap().is_empty());
