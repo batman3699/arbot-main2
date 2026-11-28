@@ -144,9 +144,9 @@ fn where_a_sized_pass_spends_its_time() {
         let ts = tiers();
         let from = sized_points(&c, &pair, 0, &px(), &terms, 5, 10, &BidInputs::winners(none), 20_000_000_000).last().map_or(1, |p| p.step);
         for (k, t) in ts.iter().enumerate() {
-            let p = spike_point(&c, &pair, 0, &px(), &big, 5, SPIKE_TIER_BASE + k as u8, t, from, &BidInputs::winners(none));
+            let p = spike_point(&c, &pair, 0, &px(), &big, 5, SPIKE_TIER_BASE + k as u8, t, from, &BidInputs::winners(none), &|_| 0.0);
             eprintln!("  spike tier {k}: from {from}, step {:?}", p.as_ref().map(|p| p.step));
-            timed(&format!("spike_point tier {k}"), 100, || spike_point(&c, &pair, 0, &px(), &big, 5, SPIKE_TIER_BASE + k as u8, t, from, &BidInputs::winners(none)));
+            timed(&format!("spike_point tier {k}"), 100, || spike_point(&c, &pair, 0, &px(), &big, 5, SPIKE_TIER_BASE + k as u8, t, from, &BidInputs::winners(none), &|_| 0.0));
         }
         for (label, tiers) in [("no tiers", Vec::new()), ("two tiers", tiers())] {
             let settings = SizedSettings {

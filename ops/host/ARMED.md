@@ -718,8 +718,16 @@ tiers:
 ```
 
 - A tier's threshold is the smallest move whose net reaches `least_net_wei`.
-  Its bid is the larger of the model's and `bid_share_bps` of that net over
-  the trade's gas, under the tier's own cap.
+  Its bid is the larger of the model's and `bid_share_bps` of the net a fire
+  there is expected to open, over the trade's gas at the threshold, under the
+  tier's own cap. The threshold then moves out until a fire still pays that
+  bid with the other pool at the band's adverse edge.
+- R57.1: the expected net is read at one, one and a half, two, four and
+  eight times the threshold's move. Each point is weighted by the chance,
+  from the trigger's move record, that a move which reached the threshold
+  ends there. A pool with no record bids from the threshold's own net, as
+  before R57.1. On 11-21 all four spike fires lost to same-block rivals
+  bidding 102 to 231 gwei; the arms bid 9 to 67, a share of the least net.
 - Senders: the ordinary tiers arm on the first slots, each spike tier on its
   own after them, in the tiers' order. With `max_senders: 16` and tiers of 6
   and 2: slots 0-7, 8-13, 14-15. A tier's senders go to the routes the census

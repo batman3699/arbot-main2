@@ -510,7 +510,8 @@ pub const SPIKE_TIER_BASE: u8 = 3;
 pub struct SpikeTier {
     /// What the move must open before any tip, in wei.
     pub least_net_wei: u128,
-    /// The share of that net the arm tips, in basis points: a floor under
+    /// The share the arm tips, in basis points, of the net a fire is
+    /// expected to open (R57.1; before it, of the least net): a floor under
     /// the model's bid.
     pub bid_share_bps: u32,
     /// The tier's own priority cap, wei per gas.
@@ -522,16 +523,51 @@ pub struct SpikeTier {
     pub max_size_usdc: u128,
 }
 
+/// R57.1: where a fire's expected net is read, as multiples of the
+/// threshold's move: the threshold, half again, twice, four and eight times.
+pub const FIRE_GRID: [(u32, u32); 5] = [(1, 1), (3, 2), (2, 1), (4, 1), (8, 1)];
+
+/// R57.1: what a fire at `reach` is expected to net, before any tip and with
+/// the other pool where it is. Each step of [`FIRE_GRID`] counts at its own
+/// net (`net`), by the chance the move ends between it and the next once it
+/// reached `reach`; `chance(step)` is the share of windows that moved at least
+/// `step`, and the last step holds the tail. A step no net is read at ends the
+/// grid. `at_reach` when the record says nothing: no chance at `reach`, or
+/// none falling past it (a pool never observed answers one share at every
+/// move).
+pub fn fire_net(reach: u32, at_reach: U256, chance: &dyn Fn(u32) -> f64, net: impl Fn(u32) -> Option<U256>) -> U256 {
+    let mut points = vec![(chance(reach), at_reach.as_u128() as f64)];
+    let mut last = reach;
+    for (num, den) in &FIRE_GRID[1..] {
+        let s = (reach.saturating_mul(*num) / den).min(MAX_STEP);
+        if s <= last {
+            continue;
+        }
+        let Some(n) = net(s) else { break };
+        points.push((chance(s), n.as_u128() as f64));
+        last = s;
+    }
+    let (p0, p_last) = (points[0].0, points[points.len() - 1].0);
+    if p0 > 0.0 && p_last < p0 {
+        let sum: f64 = points.iter().enumerate().map(|(i, (p, n))| (p - points.get(i + 1).map_or(0.0, |x| x.0)) * n).sum();
+        U256::from((sum / p0) as u128)
+    } else {
+        at_reach
+    }
+}
+
 /// R43: `spec`'s point for the slot (`cycle`, trigger `leg`), numbered
 /// `tier`, no earlier than `from`. `terms` are the tier's own: its size cap
 /// and lender.
 ///
 /// It sits at the smallest move whose net, with the other pool where it is
 /// and nothing tipped, reaches the tier's least; its bid is the larger of the
-/// model's and the tier's share of that net over the gas the trade uses, under
-/// the tier's cap; and, as tier 1's, the threshold then moves out to where the
-/// bid is still paid with the other pool at the band's adverse edge. None when
-/// no move up to [`MAX_STEP`] reaches the least net.
+/// model's and the tier's share of the net a fire there is expected to open
+/// (R57.1, [`fire_net`], `chance` being the trigger's move record) over the
+/// gas the trade uses at the threshold, under the tier's cap; and, as tier
+/// 1's, the threshold then moves out to where the bid is still paid with the
+/// other pool at the band's adverse edge. None when no move up to
+/// [`MAX_STEP`] reaches the least net.
 #[allow(clippy::too_many_arguments)]
 pub fn spike_point(
     cycle: &Cycle,
@@ -544,6 +580,7 @@ pub fn spike_point(
     spec: &SpikeTier,
     from: u32,
     inputs: &crate::armed::engine::BidInputs,
+    chance: &dyn Fn(u32) -> f64,
 ) -> Option<SizedArmPoint> {
     use crate::armed::bid::{arm_bid, share_below, ArmBid, Bid, BidChoice};
     let other = 1 - leg;
@@ -556,7 +593,9 @@ pub fn spike_point(
     let surplus = at(&pair[other], reach, 0)?;
     let winners = inputs.winners_at(surplus.net_wei);
     let model = arm_bid(winners, inputs.sample, inputs.model, surplus.net_wei, surplus.gas, spec.cap_wei_per_gas);
-    let share = surplus.net_wei.saturating_mul(U256::from(spec.bid_share_bps)) / U256::from(10_000u32) / U256::from(surplus.gas.max(1));
+    // R57.1: the share is of what a fire is expected to net, not of the least.
+    let fire = fire_net(reach, surplus.net_wei, chance, |s| at(&pair[other], s, 0).map(|n| n.net_wei));
+    let share = fire.saturating_mul(U256::from(spec.bid_share_bps)) / U256::from(10_000u32) / U256::from(surplus.gas.max(1));
     let share = if share > U256::from(spec.cap_wei_per_gas) { spec.cap_wei_per_gas } else { share.as_u128() };
     let bid = if share > model.sent.per_gas {
         ArmBid { sent: Bid { per_gas: share, p_win: share_below(winners, share) }, alt: Some(model.sent), choice: BidChoice::TierShare }

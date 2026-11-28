@@ -624,6 +624,31 @@ fn the_worker_holds_every_arm_the_sized_engine_renews() {
     }
 }
 
+/// R57.1: the engine reads a spike bid's expected net against the trigger's
+/// move record. With a record of moves up to 2,000 ticks the spike arms bid
+/// more than with none, where a never-observed pool answers one share at
+/// every move and the bid stays on the threshold's net.
+#[test]
+fn a_spike_arm_bids_from_its_trigger_s_move_record() {
+    use apex_runtime::armed::moves::{spread_key, MovesSnapshot};
+    let spike_bids = |history: Option<&MovesSnapshot>| {
+        let (e, snap) = engine_with(6, vec![tier(2)], Reserve::NoTrade);
+        if let Some(h) = history {
+            e.restore_moves(h).unwrap();
+        }
+        let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+        let bids: Vec<u128> = arms(&lines).iter().filter(|a| a.rung >= SPIKE_TIER_BASE).map(|a| a.bid_wei_per_gas.parse().unwrap()).collect();
+        bids
+    };
+    let wide: Vec<(f64, f64)> = (1..=400).map(|i| (f64::from(i) * 5.0, f64::from(i) * 5.0)).collect();
+    let pools = [(spread_key(UNI, CAKE), wide.clone()), (spread_key(CAKE, UNI), wide)];
+    let history = MovesSnapshot { window_ns: 10_000_000_000, saved_at_ns: 0, pools: pools.into_iter().collect() };
+    let (none, record) = (spike_bids(None), spike_bids(Some(&history)));
+    assert!(!none.is_empty() && !record.is_empty(), "{none:?} {record:?}");
+    let most = |b: &[u128]| b.iter().copied().max().unwrap();
+    assert!(most(&record) > most(&none), "{record:?} against {none:?}");
+}
+
 /// R43: a spike tier whose senders are all pending holds nothing else up.
 /// The census's rank moves to another route while both spike senders carry
 /// the first route's arms, and a third pool's slots appear with ordinary

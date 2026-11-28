@@ -77,6 +77,8 @@ fn slot(liquidity: u128) -> ([Arc<PoolSnapshot>; 2], Cycle) {
 }
 
 const NONE: &[u128] = &[];
+/// A move record that says nothing: a spike bid falls back to its threshold's net.
+const NO_RECORD: fn(u32) -> f64 = |_| 0.0;
 
 #[test]
 fn the_threshold_pays_at_the_adverse_edge_and_not_a_step_before() {
@@ -209,7 +211,7 @@ fn a_spike_tier_sits_where_the_net_reaches_its_least_and_tips_its_share() {
     let (pair, c) = slot(L);
     let least = 10u128.pow(16);
     let tier = spike(least, 2_500, 200 * GWEI);
-    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &BidInputs::winners(NONE)).expect("within reach");
+    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &BidInputs::winners(NONE), &NO_RECORD).expect("within reach");
     assert_eq!(p.tier, SPIKE_TIER_BASE);
     let (at, net) = reach(&pair, &c, least);
     assert!(p.step >= at, "never before the least net: {} against {at}", p.step);
@@ -227,7 +229,7 @@ fn a_spike_tier_sits_where_the_net_reaches_its_least_and_tips_its_share() {
 #[test]
 fn a_spike_tiers_bid_stops_at_its_own_cap() {
     let (pair, c) = slot(L);
-    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(10u128.pow(16), 2_500, GWEI), 1, &BidInputs::winners(NONE)).unwrap();
+    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(10u128.pow(16), 2_500, GWEI), 1, &BidInputs::winners(NONE), &NO_RECORD).unwrap();
     assert_eq!(p.bid.sent.per_gas, GWEI);
 }
 
@@ -236,7 +238,7 @@ fn a_spike_tiers_bid_stops_at_its_own_cap() {
 #[test]
 fn a_spike_tier_out_of_reach_is_no_point() {
     let (pair, c) = slot(L);
-    assert!(spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(10u128.pow(20), 2_500, 200 * GWEI), 1, &BidInputs::winners(NONE)).is_none());
+    assert!(spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(10u128.pow(20), 2_500, 200 * GWEI), 1, &BidInputs::winners(NONE), &NO_RECORD).is_none());
 }
 
 /// R43: the share is a floor under the model's bid, not a ceiling over it:
@@ -246,7 +248,7 @@ fn a_spike_tier_keeps_the_models_bid_when_it_is_higher() {
     let (pair, c) = slot(L);
     let least = 10u128.pow(16);
     let winners: Vec<u128> = (1u128..=40).map(|i| i * 50_000_000).collect();
-    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(least, 1, 200 * GWEI), 1, &BidInputs::winners(&winners)).unwrap();
+    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(least, 1, 200 * GWEI), 1, &BidInputs::winners(&winners), &NO_RECORD).unwrap();
     let (_, net) = reach(&pair, &c, least);
     let share = net.net_wei.as_u128() / 10_000 / u128::from(net.gas);
     assert!(p.bid.sent.per_gas > share, "{} against the share's {share}", p.bid.sent.per_gas);
@@ -259,8 +261,8 @@ fn a_spike_tier_keeps_the_models_bid_when_it_is_higher() {
 fn a_spike_tier_starts_no_earlier_than_asked() {
     let (pair, c) = slot(L);
     let tier = spike(10u128.pow(16), 2_500, 200 * GWEI);
-    let free = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &BidInputs::winners(NONE)).unwrap();
-    let held = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, free.step + 7, &BidInputs::winners(NONE)).unwrap();
+    let free = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &BidInputs::winners(NONE), &NO_RECORD).unwrap();
+    let held = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, free.step + 7, &BidInputs::winners(NONE), &NO_RECORD).unwrap();
     assert_eq!(held.step, free.step + 7);
 }
 
@@ -321,5 +323,51 @@ fn a_slipstream_route_s_limit_is_above_the_old_fixed_million() {
 fn every_venue_s_upward_crossing_is_its_dearer() {
     for v in [Venue::UniswapV3, Venue::Slipstream, Venue::SlipstreamV3, Venue::SlipstreamHook, Venue::PancakeV3, Venue::AerodromeV2, Venue::UniswapV4] {
         assert!(LEAN.crossing_up.of(v) >= LEAN.crossing_down.of(v), "{v:?}");
+    }
+}
+
+// ------------------------------------------------------ R57.1 the fire's net
+
+/// R57.1: a spike tier tips its share of the net a fire is expected to open:
+/// the net at the threshold and at half again, twice, four and eight times
+/// its move, each weighted by the chance the move ends there once it reached
+/// the threshold. On 11-21 every spike fire lost to rivals bidding 102 to 231
+/// gwei a gas while the arms bid 9 to 67, a share of the least net.
+#[test]
+fn a_spike_tier_bids_its_share_of_the_net_expected_once_it_fires() {
+    let (pair, c) = slot(L);
+    let least = 10u128.pow(16);
+    let (at, net) = reach(&pair, &c, least);
+    // Two windows in five reach `at`; a move that did reaches `s` with the
+    // chance at / s.
+    let chance = move |s: u32| 0.4 * if s <= at { 1.0 } else { f64::from(at) / f64::from(s) };
+    let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(least, 2_500, 1_000 * GWEI), 1, &BidInputs::winners(NONE), &chance)
+        .expect("within reach");
+    let steps = [at, at * 3 / 2, at * 2, at * 4, at * 8];
+    let nets: Vec<f64> = steps.iter().map(|s| net_at(&c, &pair, 0, &pair[1], *s, &px(), &terms(), 0).unwrap().net_wei.as_u128() as f64).collect();
+    let ps: Vec<f64> = steps.iter().map(|s| chance(*s)).collect();
+    let fire = (0..5).map(|i| (ps[i] - ps.get(i + 1).copied().unwrap_or(0.0)) * nets[i]).sum::<f64>() / ps[0];
+    let share = (fire as u128) * 2_500 / 10_000 / u128::from(net.gas);
+    assert_eq!(p.bid.sent.per_gas, share);
+    assert!(share > net.net_wei.as_u128() / 4 / u128::from(net.gas), "above the threshold net's quarter");
+    assert_eq!(p.bid.choice.label(), "tier_share");
+    // The threshold moves out until the fire still pays that bid with the
+    // other pool at the band's adverse edge.
+    let edge = adverse_edge(&c, &pair, 0, 5).unwrap();
+    assert!(net_at(&c, &pair, 0, &edge, p.step, &px(), &terms(), share).is_some());
+    assert!(net_at(&c, &pair, 0, &edge, p.step - 1, &px(), &terms(), share).is_none(), "and not a step before");
+}
+
+/// A record that says nothing, no chance of the threshold or one share at
+/// every move (a pool never observed), leaves the bid on the threshold's net.
+#[test]
+fn a_move_record_that_says_nothing_bids_from_the_threshold_net() {
+    let (pair, c) = slot(L);
+    let least = 10u128.pow(16);
+    let (_, net) = reach(&pair, &c, least);
+    let threshold = net.net_wei.as_u128() / 4 / u128::from(net.gas);
+    for chance in [(|_| 0.0) as fn(u32) -> f64, |_| 0.5] {
+        let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(least, 2_500, 1_000 * GWEI), 1, &BidInputs::winners(NONE), &chance).unwrap();
+        assert_eq!(p.bid.sent.per_gas, threshold);
     }
 }

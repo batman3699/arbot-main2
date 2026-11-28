@@ -545,12 +545,17 @@ impl SizedEngine {
         // R43: each spike tier past the points before it, on its own terms. A
         // slot no ordinary move pays has no spike arm either.
         let mut spike = Vec::with_capacity(self.settings.tiers.len());
+        // R57.1: the trigger's move record, which a spike bid's expected net
+        // is read against; the candidates' chance of a fire reads the same.
+        let (trigger, across) = (c.legs[l].pool, c.legs[1 - l].pool);
+        let up = trigger_up(c, l);
+        let chance = |s: u32| moves.p_at_least(spread_key(trigger, across), up, s);
         for (k, tier) in self.settings.tiers.iter().enumerate() {
             let max = U256::from(if c.start == apex_exec::lean2::USDC { tier.max_size_usdc } else { tier.max_size_wei });
             let plan = self.terms_for(c, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
             if let Some(from) = points.last().map(|p| p.step) {
                 let number = SPIKE_TIER_BASE.saturating_add(u8::try_from(k).unwrap_or(u8::MAX));
-                points.extend(spike_point(c, &pair, l, &pxc, &plan.0, band, number, tier, from, &inputs));
+                points.extend(spike_point(c, &pair, l, &pxc, &plan.0, band, number, tier, from, &inputs, &chance));
             }
             spike.push(plan);
         }
