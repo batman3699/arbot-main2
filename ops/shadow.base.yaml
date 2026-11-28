@@ -103,24 +103,26 @@ armed:
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
     # R43: tiers for large moves, in shadow: they arm and record, and nothing
-    # is sent. Over 2026-11-03..09, 41 trades of $100 or more held 56% of
-    # this lane's routes' value; their winners paid a median 15 gwei, at most
-    # 157. Eight spike senders beside the ordinary sixteen (shadow needs no
-    # keys), so gate C's lane is as it was: slots 16-21 wait for a net of
-    # 0.047 ETH (about $100) and tip a quarter of it, slots 22-23 for 0.47 ETH
-    # and tip a fifth. Each cap is what its sender would be funded for at the
-    # lane's 1,000,000 gas limit: 0.0205 and 0.158 ETH (ops/host/ARMED.md §6).
+    # is sent. Eight spike senders beside the ordinary sixteen (shadow needs
+    # no keys), so gate C's lane is as it was: slots 16-21 wait for a net of
+    # 0.047 ETH, slots 22-23 for 0.47 ETH. R57.1/R57.2 (the operator,
+    # 2026-11-29): each tips 45% of the net a fire there is expected to open,
+    # under 300 and 500 gwei; on 11-21 all four spike fires lost to rivals
+    # bidding 102 to 231 gwei against our 9 to 67. A sender would be funded
+    # for its cap at its arm's gas limit, the route's own (R57): about 0.32
+    # and 0.54 ETH on Uniswap with PancakeSwap, 0.47 and 0.78 ETH on a hooked
+    # pool (ops/host/ARMED.md §6b).
     # A pending spike arm holds a NoTrade's cost of the lane's own day's
     # budget. R43.1: the ordinary tiers hold their worst cases inside armed's
     # budget, as before the tiers (the first boot applied both to the whole
     # lane, and the ordinary tier 2 armed at 5 to 10 gwei).
     max_senders: 24
     reserve: no_trade
-    daily_loss_budget_wei: 100000000000000000  # 0.1 ETH, the spike tiers': the eight hold about 0.06 pending
+    daily_loss_budget_wei: 400000000000000000  # 0.4 ETH (R57.2), the spike tiers': the eight hold up to about 0.3 pending
     tiers:
       - least_net_wei: 47000000000000000
-        bid_share_bps: 2500
-        max_priority_wei_per_gas: 20000000000      # 20 gwei
+        bid_share_bps: 4500
+        max_priority_wei_per_gas: 300000000000     # 300 gwei
         senders: 6
         # 18 WETH: a first setting, and the most whole WETH a 64-bit integer
         # holds, which this file's generic readers need. `beyond_cap_usd` in
@@ -128,8 +130,8 @@ armed:
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000                # 100,000 USDC
       - least_net_wei: 470000000000000000
-        bid_share_bps: 2000
-        max_priority_wei_per_gas: 157000000000     # 157 gwei
+        bid_share_bps: 4500
+        max_priority_wei_per_gas: 500000000000     # 500 gwei
         senders: 2
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000

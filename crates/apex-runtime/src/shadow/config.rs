@@ -580,6 +580,12 @@ const fn twelve_thousand_usdc() -> u128 {
 /// R37: `max_size_usdc`'s ceiling, as `ARMED_CAPS` holds the wei caps.
 pub const MAX_SIZE_USDC_CEILING: u128 = 100_000_000_000;
 
+/// R57.2: the sized lane's own day's loss ceiling, above `armed`'s 0.1 ETH. At
+/// 300 and 500 gwei its eight pending spike arms hold up to about 0.3 ETH of
+/// NoTrade reserve. The operator's choice, 2026-11-29; R39's lane keeps
+/// `ARMED_CAPS`'s.
+pub const SIZED_DAILY_LOSS_CEILING_WEI: u128 = 500_000_000_000_000_000;
+
 const fn fifty_microeth() -> u128 {
     50_000_000_000_000
 }
@@ -695,7 +701,7 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         ));
     }
     if let Some(budget) = sz.daily_loss_budget_wei {
-        let most = ARMED_CAPS.iter().find(|(n, _)| *n == "daily_loss_budget_wei").map_or(0, |(_, most)| *most);
+        let most = SIZED_DAILY_LOSS_CEILING_WEI;
         if budget == 0 || budget > most {
             return Err(invalid(format!("armed.sized.daily_loss_budget_wei {budget} is outside 1..={most} wei")));
         }

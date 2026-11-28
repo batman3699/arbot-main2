@@ -138,23 +138,26 @@ armed:
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
-    # R43: tiers for large moves. Over 2026-11-03..09, 41 trades of $100 or
-    # more held 56% of this lane's routes' value; their winners paid a median
-    # 15 gwei, at most 157. Live, the lane is its eight spike senders alone
-    # (no ordinary slots): its slots 0-5 wait for a net of 0.047 ETH (about
-    # $85) and tip a quarter of it, slots 6-7 for 0.47 ETH and tip a fifth.
-    # Each cap is what its sender is funded for at the lane's 1,000,000 gas
-    # limit: 0.0203 and 0.1575 ETH (ops/host/ARMED.md §6b). A pending spike
-    # arm holds a NoTrade's cost of the lane's own day's budget; a fire that
-    # finds no paying size returns without trading and still pays its gas at
-    # its bid (up to ~$6 at 20 gwei, ~$48 at 157), which this budget caps.
+    # R43: tiers for large moves. Live, the lane is its eight spike senders
+    # alone (no ordinary slots): slots 0-5 wait for a net of 0.047 ETH, slots
+    # 6-7 for 0.47 ETH. R57.1/R57.2 (the operator, 2026-11-29): each tips 45%
+    # of the net a fire there is expected to open (the trigger's move record,
+    # one to eight times the threshold's move), under 300 and 500 gwei. On
+    # 11-21 all four spike fires lost to same-block rivals bidding 102 to 231
+    # gwei; the arms bid 9 to 67, a quarter or a fifth of the least net. A
+    # sender is funded for its cap at its arm's gas limit, the route's own
+    # (R57): about 0.32 and 0.54 ETH on Uniswap with PancakeSwap, 0.47 and
+    # 0.78 ETH on a hooked pool (ops/host/ARMED.md §6b). A pending spike arm
+    # holds a NoTrade's cost of the lane's own day's budget; a fire that finds
+    # no paying size returns without trading and still pays its gas at its
+    # bid (about 0.03 ETH at 300 gwei, 0.05 at 500), which this budget caps.
     max_senders: 8
     reserve: no_trade
-    daily_loss_budget_wei: 100000000000000000  # 0.1 ETH, the spike tiers': the eight hold about 0.06 pending
+    daily_loss_budget_wei: 400000000000000000  # 0.4 ETH (R57.2), the spike tiers': the eight hold up to about 0.3 pending
     tiers:
       - least_net_wei: 47000000000000000
-        bid_share_bps: 2500
-        max_priority_wei_per_gas: 20000000000      # 20 gwei
+        bid_share_bps: 4500
+        max_priority_wei_per_gas: 300000000000     # 300 gwei
         senders: 6
         # 18 WETH: a first setting, and the most whole WETH a 64-bit integer
         # holds, which this file's generic readers need. `beyond_cap_usd` in
@@ -162,8 +165,8 @@ armed:
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000                # 100,000 USDC
       - least_net_wei: 470000000000000000
-        bid_share_bps: 2000
-        max_priority_wei_per_gas: 157000000000     # 157 gwei
+        bid_share_bps: 4500
+        max_priority_wei_per_gas: 500000000000     # 500 gwei
         senders: 2
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000

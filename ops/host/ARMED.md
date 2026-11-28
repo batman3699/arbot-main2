@@ -750,7 +750,10 @@ tiers:
   stops the lane only afterwards. A sender can never lose more than its
   balance.
 - The ceilings are `armed`'s own: 1,000 gwei, 100 WETH, 100,000 USDC, 0.1 ETH
-  a day, at most half the net tipped, at most three tiers.
+  a day, at most half the net tipped, at most three tiers. R57.2: the lane's
+  own day's budget (`armed.sized.daily_loss_budget_wei`) may be up to 0.5
+  ETH. At 300 and 500 gwei its eight pending spike arms hold up to about 0.3
+  ETH. `armed`'s own budget, R39's, keeps the 0.1 ETH ceiling.
 
 ### b. Funding a tier's senders (the owner)
 
