@@ -165,3 +165,30 @@ async fn a_refused_connection_is_failing() {
     drop(listener);
     assert!(!keyed_ok(&url, 8453, 2, PAUSE).await);
 }
+
+/// 11-28 on the host: the heartbeat reads `apex outage-status`'s standard
+/// output as JSON, and the probe's WARNs came first. The readings are its only
+/// line; the log goes to standard error, and from there to the journal.
+#[test]
+fn outage_status_prints_its_readings_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/canary.base.yaml")).unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let config = base
+        .replace("https://base.blockpi.network/v1/rpc/${APEX_SECRET_BLOCKPI_KEY}", &format!("http://{dead}/v1/rpc/key"))
+        .replace("wss://base.blockpi.network/v1/ws/${APEX_SECRET_BLOCKPI_KEY}", &format!("ws://{dead}/v1/ws/key"));
+    assert!(!config.contains("${"), "the canary's config names no other secret");
+    let path = dir.path().join("canary.base.yaml");
+    std::fs::write(&path, config).unwrap();
+    let report = dir.path().join("shadow.report.jsonl");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_apex"))
+        .args(["outage-status", "--report", report.to_str().unwrap(), "--config", path.to_str().unwrap()])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "standard output: {stdout}");
+    let readings: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(readings, serde_json::json!({ "canary_up": false, "book_live": null, "keyed_ok": false }));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("did not answer"), "the log is kept, on standard error");
+}

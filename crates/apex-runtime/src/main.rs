@@ -76,12 +76,16 @@ const DEFAULT_CANARY_CONFIG: &str = "ops/canary.base.yaml";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    // R55.1: `outage-status`'s standard output is its readings alone, which
+    // the heartbeat parses; its log (the probe's WARNs) goes to the journal.
+    if std::env::args().nth(1).as_deref() == Some("outage-status") {
+        log.with_writer(std::io::stderr).init();
+    } else {
+        log.init();
+    }
 
     if std::env::args().nth(1).as_deref() == Some("armed-eval") {
         return armed_eval().await;
