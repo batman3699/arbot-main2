@@ -17,8 +17,8 @@
 #     heartbeat counts as down, so a host that stops is caught.
 #   - apex-book-frozen: BookLive under 1 for 2 periods. A missing reading
 #     leaves the alarm as it is.
-#   - apex-blockpi-failing: KeyedRpcOk under 1 for 2 periods. A missing
-#     reading leaves the alarm as it is.
+#   - apex-blockpi-failing: KeyedRpcOk under 1 for 2 periods: the heartbeat
+#     asks BlockPI itself (R55.1). A missing reading leaves the alarm as it is.
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH" AWS_PAGER=""
 aws() { command aws --profile apex-us --region us-east-1 "$@"; }
@@ -41,7 +41,7 @@ alarm apex-canary-down CanaryUp 3 2 breaching \
 alarm apex-book-frozen BookLive 2 2 ignore \
   "APEX book frozen: the feed applies no pool events, so nothing arms on either lane. Usually BlockPI is out (ops/host/ARMED.md 6e, 6g)."
 alarm apex-blockpi-failing KeyedRpcOk 2 2 ignore \
-  "APEX keyed endpoint failing: half or more of BlockPI's calls faulted for 10 minutes. Top up BlockPI (ops/host/ARMED.md 6g)."
+  "APEX keyed endpoint failing: BlockPI did not answer the heartbeat (three tries) in each of the last two 5-minute periods. Top up BlockPI (ops/host/ARMED.md 6g)."
 if [ -n "${1:-}" ]; then
   aws sns subscribe --topic-arn "$topic" --protocol email --notification-endpoint "$1" --query SubscriptionArn --output text
   echo "subscribed: confirm from the email AWS sends"

@@ -9,6 +9,8 @@ Type=oneshot
 User=apex
 Group=apex
 WorkingDirectory=/opt/apex
+# R55.1: the keyed endpoint's key, to ask it directly.
+EnvironmentFile=/etc/apex/shadow.env
 ExecStart=/opt/apex/ops/host/outage-heartbeat.sh
 UMask=0027
 NoNewPrivileges=true

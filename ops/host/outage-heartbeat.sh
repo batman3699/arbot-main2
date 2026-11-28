@@ -2,18 +2,20 @@
 # R55: the outage alert's heartbeat (ops/host/ARMED.md §6g). apex-outage.timer
 # runs it every two minutes.
 #
-# `apex outage-status` judges the canary's newest report line. Its readings go
-# to CloudWatch as APEX/CanaryUp, APEX/BookLive and APEX/KeyedRpcOk: 1 good,
-# 0 bad, and a reading it cannot judge is left out. Three alarms on them email
-# the operator through the SNS topic apex-outage, once when one starts and
-# once when it clears; a heartbeat that stops (the host down) is a canary down.
+# `apex outage-status` judges the canary's newest report line, and asks the
+# canary's keyed endpoint (rpc.http[0], from /etc/apex/shadow.env) directly
+# (R55.1). Its readings go to CloudWatch as APEX/CanaryUp, APEX/BookLive and
+# APEX/KeyedRpcOk: 1 good, 0 bad, and a reading it cannot judge is left out.
+# Three alarms on them email the operator through the SNS topic apex-outage,
+# once when one starts and once when it clears; a heartbeat that stops (the
+# host down) is a canary down.
 #
 # The call is signed with the instance role's credentials from IMDSv2. They
 # reach curl on its standard input, never its arguments, and nothing prints
 # them.
 set -euo pipefail
 cd /opt/apex
-status="$(bin/apex outage-status --report var/apex/shadow.report.jsonl --state var/apex/outage.json --keyed https://base.blockpi.network)"
+status="$(bin/apex outage-status --report var/apex/shadow.report.jsonl --config ops/canary.base.yaml)"
 body="$(python3 -c '
 import json, sys
 s = json.loads(sys.argv[1])

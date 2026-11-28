@@ -111,7 +111,7 @@ async fn main() -> ExitCode {
         return keys();
     }
     if std::env::args().nth(1).as_deref() == Some("outage-status") {
-        return outage_status();
+        return outage_status().await;
     }
     if std::env::args().nth(1).as_deref() == Some("denim-check") {
         return denim_check().await;
@@ -230,20 +230,29 @@ async fn denim_detect() -> ExitCode {
     }
 }
 
-/// `apex outage-status --report PATH --state PATH --keyed LABEL` (R55): the
-/// outage alert's three readings from the canary's newest report line, as one
-/// JSON line (`outage::Status`); `ops/host/outage-heartbeat.sh` pushes them to
-/// CloudWatch. `--keyed` is the start of the keyed endpoint's label.
-fn outage_status() -> ExitCode {
-    const USAGE: &str = "usage: apex outage-status --report PATH --state PATH --keyed LABEL";
+/// `apex outage-status --report PATH --config PATH` (R55, R55.1): the outage
+/// alert's three readings, as one JSON line (`outage::Status`):
+/// the canary and its book from the canary's newest report line, and whether
+/// the configuration's first endpoint (the keyed one) answers, asked three
+/// times five seconds apart. `ops/host/outage-heartbeat.sh` pushes them to
+/// CloudWatch.
+async fn outage_status() -> ExitCode {
+    const USAGE: &str = "usage: apex outage-status --report PATH --config PATH";
     let args: Vec<String> = std::env::args().skip(2).collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let (Some(report), Some(state), Some(keyed)) = (flag("--report"), flag("--state"), flag("--keyed")) else {
+    let (Some(report), Some(config)) = (flag("--report"), flag("--config")) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let keyed = match apex_runtime::shadow::config::ShadowConfig::load_canary(&config, &Env::secrets_only()) {
+        Ok(c) => Some(apex_runtime::outage::keyed_ok(c.rpc_http[0].expose(), c.chain_id, 3, std::time::Duration::from_secs(5)).await),
+        Err(e) => {
+            eprintln!("apex outage-status: the configuration did not load, so the keyed endpoint is not judged: {e}");
+            None
+        }
+    };
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    match apex_runtime::outage::check(std::path::Path::new(&report), std::path::Path::new(&state), &keyed, now_s) {
+    match apex_runtime::outage::check(std::path::Path::new(&report), now_s, keyed) {
         Ok(status) => match serde_json::to_string(&status) {
             Ok(text) => {
                 println!("{text}");

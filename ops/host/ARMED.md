@@ -895,16 +895,22 @@ once when it clears.
 |---|---|---|
 | `apex-canary-down` | no fresh report for 10 minutes, or no heartbeat at all (the host down) | `systemctl status apex-canary`; the journal |
 | `apex-book-frozen` | `armed.book_live` false for 10 minutes: nothing arms on either lane | usually BlockPI is out (§6e) |
-| `apex-blockpi-failing` | half or more of the keyed endpoint's calls faulted, for 10 minutes | top BlockPI up |
+| `apex-blockpi-failing` | the keyed endpoint did not answer the heartbeat (three tries), in each of two 5-minute periods | top BlockPI up; its OK mail is the top-up taking |
 
 - **The heartbeat (the host).** `apex-outage.timer` runs
   `ops/host/outage-heartbeat.sh` every 2 minutes, as apex.
-  - `apex outage-status` reads the canary's newest report line, judged
-    against the reading the run before it left in `var/apex/outage.json`.
+  - `apex outage-status` reads the canary's newest report line for the
+    canary and its book.
+  - R55.1: it asks the keyed endpoint (`rpc.http[0]` of
+    `ops/canary.base.yaml`, its key from `/etc/apex/shadow.env`) for its
+    chain id and a head, up to three tries five seconds apart. The canary's
+    own calls cannot say: once BlockPI faults, the canary reads from
+    publicnode and asks BlockPI almost nothing (11-28: 3 calls in 5
+    minutes). This costs two calls a try, a few hundred a day.
   - The script pushes `APEX/CanaryUp`, `APEX/BookLive` and
     `APEX/KeyedRpcOk` (1 good, 0 bad) with the instance role's credentials.
     A reading that cannot be judged is left out, and its alarm keeps its
-    state; the BlockPI reading needs 10 calls since the last.
+    state.
 - **The AWS side.** `ops/host/outage-alarms.sh [EMAIL]`, from the
   operator's machine with profile apex-us, makes:
   - the SNS topic `apex-outage`;
