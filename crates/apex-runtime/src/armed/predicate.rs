@@ -159,6 +159,39 @@ pub fn band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], floor_bps: u32) -> Opti
     }
 }
 
+/// R58: the other pool no further than its adverse edge (`edges[1]` when the
+/// adverse way is up, `edges[0]` when down), and its liquidity at least
+/// `floor_bps` of what it holds. A sized arm sizes at execution, so a move the
+/// other way only widens its gap: on 2026-11-21 three spike arms whose trigger
+/// held 36 to 65 bps past its threshold never fired, each other pool 0.8 to 3.2
+/// bps past [`band`]'s favourable edge. On a reserves pool each reserve is held
+/// on the adverse edge's side: together they bound its price, and a mint or a
+/// burn can only make them stricter.
+pub fn adverse_band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], adverse_up: bool, floor_bps: u32) -> Option<Vec<Predicate>> {
+    let l = layout_of(p);
+    let pool = l.address;
+    let (edge, away) = if adverse_up { (&edges[1], &edges[0]) } else { (&edges[0], &edges[1]) };
+    let toward = |mine: U256, theirs: U256| if mine < theirs { Op::AtLeast } else { Op::AtMost };
+    match (&p.reserves, l.reserve_slots, l.price_slot, l.liquidity_slot) {
+        (Some(_), Some((s0, s1)), _, _) => {
+            let (e, a) = (edge.reserves.as_ref()?, away.reserves.as_ref()?);
+            Some(vec![
+                storage(pool, s0, None, toward(e.reserve0, a.reserve0), e.reserve0),
+                storage(pool, s1, None, toward(e.reserve1, a.reserve1), e.reserve1),
+            ])
+        }
+        (None, _, Some(price), Some(liquidity)) => {
+            let floor = U256::from(p.state.liquidity) * U256::from(floor_bps) / U256::from(10_000u32);
+            let op = if adverse_up { Op::AtMost } else { Op::AtLeast };
+            Some(vec![
+                storage(pool, price, Some(price_mask()), op, edge.state.sqrt_price_x96),
+                storage(pool, liquidity, Some(liquidity_mask()), Op::AtLeast, floor),
+            ])
+        }
+        _ => None,
+    }
+}
+
 /// No later than `to_block`.
 pub fn expiry(to_block: u64) -> Predicate {
     Predicate::BlockNumber { op: Op::AtMost, value: format!("{to_block:#x}") }

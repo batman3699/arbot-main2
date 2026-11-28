@@ -728,6 +728,25 @@ tiers:
   ends there. A pool with no record bids from the threshold's own net, as
   before R57.1. On 11-21 all four spike fires lost to same-block rivals
   bidding 102 to 231 gwei; the arms bid 9 to 67, a share of the least net.
+- R58: a sized arm (every tier) bounds its other pool only on the side that
+  closes the gap, the edge its threshold is priced at, beside the liquidity
+  floor. On a reserves pool each reserve is held on that edge's side. A move
+  the other way only widens the gap, and the executor sizes at execution.
+  R39's fixed-size arms keep both edges.
+  - Why: on 2026-11-21 (block 60,217,546) three spike arms on 0x7aea had
+    their trigger 36 to 65 bps past its threshold and never fired. Each
+    other pool sat 0.8 to 3.2 bps past the band's favourable edge. Rivals
+    took $7.9k on those routes.
+  - The week's $50+ trades with a spike arm in place, by what the arm did:
+    | What the arm did | Rival value |
+    |---|---|
+    | Trigger reached, band missed | $10.4k |
+    | Fired | $5.7k |
+    | Trigger never reached | $1.45k |
+    | Trade began on the other leg | $1.4k |
+  - The rest of the band misses ($2.5k, arm 246) were 0.9 bps past the
+    adverse edge with the trigger 25 bps past its threshold. That is still
+    open.
 - R57.3: a tier may name its own `max_steps`, up to LeanExecutor3's 16, and
   otherwise walks the lane's (8). The shipped tiers walk 16. On 11-21 three
   of the four spike fires stopped at eight steps: $1,970 traded, with $2,438

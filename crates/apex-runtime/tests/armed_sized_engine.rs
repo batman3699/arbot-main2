@@ -625,6 +625,28 @@ fn the_worker_holds_every_arm_the_sized_engine_renews() {
     }
 }
 
+/// R58: a sized arm bounds its other pool on the side that closes the gap
+/// alone, beside the floor. Both pools quote one pair, so that bound points
+/// the other way from the trigger's: a trigger waiting for its price to rise
+/// is undone by the other pool rising after it.
+#[test]
+fn a_sized_arm_bounds_its_other_pool_on_the_adverse_side_alone() {
+    let (e, snap) = engine_with(6, vec![tier(2)], Reserve::NoTrade);
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let armed = arms(&lines);
+    assert!(armed.iter().any(|a| a.rung >= SPIKE_TIER_BASE) && armed.iter().any(|a| a.rung < SPIKE_TIER_BASE));
+    for a in &armed {
+        let v = serde_json::to_value(&a.predicates).unwrap();
+        let on = |pool: &str| -> Vec<serde_json::Value> {
+            v.as_array().unwrap().iter().filter(|p| p["params"]["address"].as_str().map(str::to_lowercase).as_deref() == Some(pool)).cloned().collect()
+        };
+        let (trigger, other) = (on(&a.pools[usize::from(a.trigger_leg)].to_lowercase()), on(&a.pools[1 - usize::from(a.trigger_leg)].to_lowercase()));
+        assert_eq!(other.len(), 2, "one price bound and the floor: {other:?}");
+        assert_eq!(trigger.len(), 1, "{trigger:?}");
+        assert_ne!(other[0]["params"]["op"], trigger[0]["params"]["op"], "arm {}: {other:?} against {trigger:?}", a.arm_id);
+    }
+}
+
 /// R57.3: a spike tier's plan walks its own steps. On 11-21 three of the four
 /// spike fires stopped at the lane's eight, with $2,438 beyond them against
 /// $1,970 traded. The ordinary tiers keep the lane's, and each arm's gas

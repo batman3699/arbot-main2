@@ -896,7 +896,9 @@ impl SizedEngine {
         let trigger_pool = snapshot.get(&c.legs[t].pool)?;
         let other_pool = snapshot.get(&c.legs[o].pool)?;
         let mut predicates = predicate::trigger(trigger_pool, &point.trigger, trigger_up(c, t))?;
-        predicates.extend(predicate::band(other_pool, &point.edges, s.liquidity_floor_bps)?);
+        // R58: the other pool bounded on the side that closes the gap alone,
+        // as `adverse_edge` prices it: the executor sizes at execution.
+        predicates.extend(predicate::adverse_band(other_pool, &point.edges, !trigger_up(c, o), s.liquidity_floor_bps)?);
         predicates.push(predicate::expiry(to_block));
         let deadline = now_ns / 1_000_000_000 + s.window_s + 1;
         let pxc = px.for_cycle(c)?;

@@ -104,6 +104,55 @@ fn the_band_is_two_bounds_and_a_floor() {
     assert_eq!(v[2]["params"]["value"], format!("{:#x}", U256::from(L) * U256::from(9_800) / U256::from(10_000)));
 }
 
+/// R58: a sized arm bounds its other pool only on the side that closes the
+/// gap, and keeps the floor. On 2026-11-21 three spike arms on 0x7aea had
+/// their trigger 36 to 65 bps past its threshold in block 60,217,546, and
+/// none fired: each other pool sat 0.8 to 3.2 bps past the band's other
+/// edge, the side that widens the gap. Their routes' rivals took $7.9k.
+#[test]
+fn an_adverse_band_bounds_the_other_pool_on_the_side_that_closes_the_gap() {
+    use apex_runtime::armed::predicate::adverse_band;
+    let p = pool(UNI, Venue::UniswapV3, -197_350, 500);
+    let edges = [p.moved(Move::Tick(-197_355)).unwrap(), p.moved(Move::Tick(-197_345)).unwrap()];
+    for (adverse_up, op, edge) in [(true, "<=", &edges[1]), (false, ">=", &edges[0])] {
+        let v = serde_json::to_value(adverse_band(&p, &edges, adverse_up, 9_800).unwrap()).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v[0]["params"]["op"].as_str(), Some(op));
+        assert_eq!(v[0]["params"]["value"], format!("{:#x}", edge.state.sqrt_price_x96));
+        assert_eq!(v[1]["params"]["slot"], "0x4", "the liquidity floor stays");
+        assert_eq!(v[1]["params"]["value"], format!("{:#x}", U256::from(L) * U256::from(9_800) / U256::from(10_000)));
+    }
+}
+
+/// On a reserves pool the adverse bound is one bound a reserve, each on the
+/// adverse edge's side: together they bound the price there, and a mint or a
+/// burn can only make them stricter.
+#[test]
+fn an_adverse_band_on_reserves_holds_each_reserve_on_the_adverse_edge_s_side() {
+    use apex_runtime::armed::predicate::adverse_band;
+    use apex_runtime::live::cp::{self, Loaded, Reserves};
+    const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
+    let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
+    let reserves = Reserves { reserve0: U256::from(1_823_383_892_520_317_644_689u128), reserve1: U256::from(4_541_987_609_188u128) };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let p = cp::snapshot(&spec, loaded, Default::default(), 100);
+    let edges = [p.moved(Move::Bps { up: false, bps: 5 }).unwrap(), p.moved(Move::Bps { up: true, bps: 5 }).unwrap()];
+    let r = |e: &PoolSnapshot| e.reserves.clone().unwrap();
+    for (adverse_up, edge) in [(true, &edges[1]), (false, &edges[0])] {
+        let v = serde_json::to_value(adverse_band(&p, &edges, adverse_up, 9_800).unwrap()).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+        // The adverse edge's reserves, each bounded on the side the other edge
+        // lies: up moves reserve0 down and reserve1 up.
+        let (e, other) = (r(edge), r(if adverse_up { &edges[0] } else { &edges[1] }));
+        let want = |mine: U256, theirs: U256| if mine < theirs { ">=" } else { "<=" };
+        assert_eq!(v[0]["params"]["op"].as_str(), Some(want(e.reserve0, other.reserve0)));
+        assert_eq!(v[0]["params"]["value"], format!("{:#x}", e.reserve0));
+        assert_eq!(v[1]["params"]["op"].as_str(), Some(want(e.reserve1, other.reserve1)));
+        assert_eq!(v[1]["params"]["value"], format!("{:#x}", e.reserve1));
+        assert_ne!(v[0]["params"]["op"], v[1]["params"]["op"], "one reserve held down, the other up");
+    }
+}
+
 /// An armed cycle closing on Aerodrome v2 asks the pool for the armed output,
 /// not the loan plus one (R29 review): the lean executor asks an Aerodrome
 /// pool for exactly the hop's minimum, so a break-even ask would leave all of
