@@ -690,6 +690,57 @@ async fn a_request_before_the_wait_is_not_lost() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap(), Work::Full);
 }
 
+/// R56.1: a failed reload is asked for again after a wait of half a second,
+/// doubling to ten. On 2026-11-28 the canary's boot asked again at every head,
+/// about twice a second, for two minutes, and each try met publicnode's 429s.
+#[test]
+fn a_failed_reload_waits_half_a_second_doubling_to_ten() {
+    let q = ReloadQueue::default();
+    let waits: Vec<Duration> = (0..7).map(|_| q.failed(Work::Full)).collect();
+    let ms = |n| Duration::from_millis(n);
+    assert_eq!(waits, [ms(500), ms(1_000), ms(2_000), ms(4_000), ms(8_000), ms(10_000), ms(10_000)]);
+}
+
+/// The failed work is asked for again, and what is asked for meanwhile goes
+/// with it.
+#[test]
+fn a_failed_reload_keeps_its_work_and_new_requests_join_it() {
+    let q = ReloadQueue::default();
+    q.failed(Work::Pools(vec![B]));
+    q.request([A]);
+    assert_eq!(q.take(), Some(Work::Pools(vec![A, B])));
+
+    q.failed(Work::Full);
+    q.request([A]);
+    assert_eq!(q.take(), Some(Work::Full));
+}
+
+/// Nothing is taken until the wait has passed.
+#[tokio::test(start_paused = true)]
+async fn the_next_reload_waits_out_the_gap() {
+    let q = ReloadQueue::default();
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(q.failed(Work::Pools(vec![A])), Duration::from_millis(500));
+    assert!(tokio::time::timeout(Duration::from_millis(499), q.next()).await.is_err(), "taken inside the wait");
+    assert_eq!(q.next().await, Work::Pools(vec![A]));
+    assert_eq!(t0.elapsed(), Duration::from_millis(500));
+}
+
+/// A reload that succeeds ends the wait, and the next failure waits half a
+/// second again.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_succeeds_starts_the_waits_over() {
+    let q = ReloadQueue::default();
+    for _ in 0..3 {
+        q.failed(Work::Full);
+    }
+    q.succeeded();
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(q.next().await, Work::Full);
+    assert_eq!(t0.elapsed(), Duration::ZERO, "no wait after a success");
+    assert_eq!(q.failed(Work::Full), Duration::from_millis(500));
+}
+
 // ------------------------------------------------------------------ nothing sent
 
 /// **Recovery says what is true of a shadow journal**: nothing was sent, at

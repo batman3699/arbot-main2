@@ -840,6 +840,12 @@ fallback.
     report's `feed.sessions` counts each session.
   - A reconnect is a new session, not a cure: publicnode may send no logs on
     the next one either.
+  - R56.1: a failed reload waits before it is asked for again. The wait is
+    half a second, doubling to ten, and starts over once a reload succeeds.
+    Before, it was asked for again at the next head, about twice a second. On
+    2026-11-28 the boot after R56's deploy drew two minutes of that against
+    publicnode's 429s, and every reconnect asks for a full reload. The journal
+    says "reload failed; asked for again after a wait" with `retry_in_ms`.
 - The evaluator records an arm whose start words missed a write as stale, not
   as a fire. Such a write is one to its pools between a minute and five
   seconds before it was armed. The verdict line carries `stale_start` (that

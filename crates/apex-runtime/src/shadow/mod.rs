@@ -1520,6 +1520,7 @@ impl Shadow {
             let held = self.book.snapshot();
             match self.book.reload(&self.reads, &pools, block).await {
                 Ok(refused) => {
+                    self.reloads.succeeded();
                     bump(if work == Work::Full { &self.stats.reloads_full } else { &self.stats.reloads_partial });
                     for u in &refused {
                         bump(&self.stats.pools_refused);
@@ -1554,11 +1555,10 @@ impl Shadow {
                 }
                 Err(e) => {
                     bump(&self.stats.reload_failures);
-                    warn!(error = %e, block, "reload failed; asked for again at the next head");
-                    match work {
-                        Work::Full => self.reloads.request_full(),
-                        Work::Pools(p) => self.reloads.request(p),
-                    }
+                    // R56.1: asked for again after a wait, not at the next head.
+                    let wait = self.reloads.failed(work);
+                    let retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                    warn!(error = %e, block, retry_in_ms, "reload failed; asked for again after a wait");
                 }
             }
         }
