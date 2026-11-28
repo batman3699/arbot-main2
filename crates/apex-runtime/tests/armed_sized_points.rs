@@ -193,7 +193,7 @@ fn expected_net_weights_each_bucket_by_its_chance() {
 const GWEI: u128 = 1_000_000_000;
 
 fn spike(least_net_wei: u128, bid_share_bps: u32, cap_wei_per_gas: u128) -> SpikeTier {
-    SpikeTier { least_net_wei, bid_share_bps, cap_wei_per_gas, senders: 1, max_size_wei: 5 * 10u128.pow(18), max_size_usdc: 12_000_000_000 }
+    SpikeTier { least_net_wei, bid_share_bps, cap_wei_per_gas, senders: 1, max_size_wei: 5 * 10u128.pow(18), max_size_usdc: 12_000_000_000, max_steps: 8 }
 }
 
 /// The smallest move whose net, before any tip and with the other pool where

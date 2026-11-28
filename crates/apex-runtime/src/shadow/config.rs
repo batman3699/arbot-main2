@@ -463,6 +463,10 @@ pub struct SpikeTierConfig {
     pub max_size_wei: Option<u128>,
     #[serde(default)]
     pub max_size_usdc: Option<u128>,
+    /// R57.3: the most boundaries its plan may walk, up to the executor's 16;
+    /// `armed.sized.max_steps` when unset.
+    #[serde(default)]
+    pub max_steps: Option<u8>,
 }
 
 impl SizedConfig {
@@ -478,6 +482,7 @@ impl SizedConfig {
                 senders: t.senders,
                 max_size_wei: t.max_size_wei.unwrap_or(a.max_size_wei),
                 max_size_usdc: t.max_size_usdc.unwrap_or(a.max_size_usdc),
+                max_steps: t.max_steps.unwrap_or(self.max_steps),
             })
             .collect()
     }
@@ -732,6 +737,9 @@ fn spike_tiers(a: &ArmedConfig, sz: &SizedConfig) -> Result<(), ShadowConfigErro
         }
         if t.max_size_usdc == 0 || t.max_size_usdc > MAX_SIZE_USDC_CEILING {
             return Err(invalid(format!("{at}.max_size_usdc {} is outside 1..={MAX_SIZE_USDC_CEILING} USDC units", t.max_size_usdc)));
+        }
+        if !(1..=apex_exec::lean3::MAX_STEPS_LIMIT).contains(&t.max_steps) {
+            return Err(invalid(format!("{at}: max_steps 1-16, the most LeanExecutor3 walks; {} named", t.max_steps)));
         }
     }
     let tiers = sz.spike_tiers(a);

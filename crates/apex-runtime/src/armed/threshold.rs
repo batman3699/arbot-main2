@@ -521,6 +521,8 @@ pub struct SpikeTier {
     /// The most its plan may size to, in WETH's and USDC's units.
     pub max_size_wei: u128,
     pub max_size_usdc: u128,
+    /// R57.3: the most boundaries its plan may walk.
+    pub max_steps: u8,
 }
 
 /// R57.1: where a fire's expected net is read, as multiples of the

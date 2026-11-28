@@ -1215,6 +1215,7 @@ fn spike_policy(budget_wei: u128, reserve: Reserve) -> LivePolicy {
         senders,
         max_size_wei: weth * ETH,
         max_size_usdc: 100_000_000_000,
+        max_steps: 8,
     };
     LivePolicy { senders: Senders { total: 16, tiers: vec![tier(25, 6, 50), tier(200, 2, 80)] }, reserve, ..policy(budget_wei, 20 * GWEI) }
 }

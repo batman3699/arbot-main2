@@ -480,6 +480,8 @@ fn the_shipped_canary_config_parses() {
     assert_eq!(sz.daily_loss_budget_wei, Some(400_000_000_000_000_000));
     let tiers: Vec<_> = sz.spike_tiers(a).iter().map(|t| (t.least_net_wei, t.bid_share_bps, t.cap_wei_per_gas, t.senders)).collect();
     assert_eq!(tiers, [(47_000_000_000_000_000, 4_500, 300_000_000_000, 6), (470_000_000_000_000_000, 4_500, 500_000_000_000, 2)]);
+    // R57.3: the spike tiers walk the executor's sixteen steps.
+    assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's
     // revision, which composes a v4 pool's protocol fee, before the owner
     // deploys it: the placeholder address and its runtime code, as before
@@ -1112,7 +1114,7 @@ fn the_spike_tiers_load_and_their_checks_hold() {
     let tier = |least: &str, share: u32, cap: &str, senders: usize, more: &str| {
         format!("      - least_net_wei: {least}\n        bid_share_bps: {share}\n        max_priority_wei_per_gas: {cap}\n        senders: {senders}\n{more}")
     };
-    let hundred = tier("47000000000000000", 2_500, "25000000000", 6, "        max_size_wei: 50000000000000000000\n");
+    let hundred = tier("47000000000000000", 2_500, "25000000000", 6, "        max_size_wei: 50000000000000000000\n        max_steps: 16\n");
     let thousand = tier("470000000000000000", 2_000, "200000000000", 2, "");
     let two = format!("{sized}    reserve: no_trade\n    tiers:\n{hundred}{thousand}");
     let c = ShadowConfig::from_yaml_str(&with(&two), &e).unwrap();
@@ -1123,6 +1125,9 @@ fn the_spike_tiers_load_and_their_checks_hold() {
     assert_eq!((tiers[0].least_net_wei, tiers[0].bid_share_bps, tiers[0].cap_wei_per_gas, tiers[0].senders), (47_000_000_000_000_000, 2_500, 25_000_000_000, 6));
     assert_eq!(tiers[0].max_size_wei, 50 * 10u128.pow(18), "its own size cap");
     assert_eq!((tiers[1].max_size_wei, tiers[1].max_size_usdc), (c.armed.max_size_wei, c.armed.max_size_usdc), "armed's where it names none");
+    // R57.3: a tier walks its own steps, the lane's where it names none.
+    assert_eq!((tiers[0].max_steps, tiers[1].max_steps), (16, s.max_steps));
+    assert_eq!(s.max_steps, 8);
     let plain = ShadowConfig::from_yaml_str(&with(sized), &e).unwrap().armed.sized.unwrap();
     assert!(plain.tiers.is_empty(), "absent, R40.1's lane");
     assert_eq!(plain.reserve, Reserve::WorstCase);
@@ -1139,6 +1144,8 @@ fn the_spike_tiers_load_and_their_checks_hold() {
     refused(tier("47000000000000000", 2_500, "0", 6, ""), "max_priority_wei_per_gas");
     refused(tier("47000000000000000", 2_500, "25000000000", 6, "        max_size_wei: 100000000000000000001\n"), "max_size_wei");
     refused(tier("47000000000000000", 2_500, "25000000000", 6, "        max_size_usdc: 100000000001\n"), "max_size_usdc");
+    refused(tier("47000000000000000", 2_500, "25000000000", 6, "        max_steps: 17\n"), "max_steps 1-16");
+    refused(tier("47000000000000000", 2_500, "25000000000", 6, "        max_steps: 0\n"), "max_steps 1-16");
     refused(format!("{thousand}{hundred}"), "above the one before");
     refused(format!("{hundred}{}", tier("470000000000000000", 2_000, "24999999999", 2, "")), "its cap is no lower");
     refused(format!("{hundred}{}", tier("470000000000000000", 2_000, "200000000000", 11, "")), "hold 17 senders");

@@ -252,6 +252,7 @@ fn tier(senders: usize) -> SpikeTier {
         senders,
         max_size_wei: 50 * 10u128.pow(18),
         max_size_usdc: 120_000_000_000,
+        max_steps: 8,
     }
 }
 
@@ -622,6 +623,25 @@ fn the_worker_holds_every_arm_the_sized_engine_renews() {
         }
         assert!(armed > max_senders && renewed > 0, "{max_senders} senders: {armed} arms, {renewed} renewals");
     }
+}
+
+/// R57.3: a spike tier's plan walks its own steps. On 11-21 three of the four
+/// spike fires stopped at the lane's eight, with $2,438 beyond them against
+/// $1,970 traded. The ordinary tiers keep the lane's, and each arm's gas
+/// limit covers its own steps (R57).
+#[test]
+fn a_spike_arm_walks_its_own_tier_s_steps() {
+    let (e, snap) = engine_with(6, vec![SpikeTier { max_steps: 16, ..tier(2) }], Reserve::NoTrade);
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let armed = arms(&lines);
+    let of = |spike: bool| -> Vec<(u8, u64)> {
+        armed.iter().filter(|a| (a.rung >= SPIKE_TIER_BASE) == spike).map(|a| (a.sized.as_ref().unwrap().max_steps, a.gas_limit)).collect()
+    };
+    let (spike, ordinary) = (of(true), of(false));
+    assert!(!spike.is_empty() && !ordinary.is_empty(), "{spike:?} {ordinary:?}");
+    assert!(spike.iter().all(|(s, _)| *s == 16), "{spike:?}");
+    assert!(ordinary.iter().all(|(s, g)| *s == 8 && *g == limit()), "{ordinary:?}");
+    assert!(spike.iter().all(|(_, g)| *g > limit()), "the limit covers sixteen steps: {spike:?}");
 }
 
 /// R57.1: the engine reads a spike bid's expected net against the trigger's

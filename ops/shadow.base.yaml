@@ -109,9 +109,9 @@ armed:
     # 2026-11-29): each tips 45% of the net a fire there is expected to open,
     # under 300 and 500 gwei; on 11-21 all four spike fires lost to rivals
     # bidding 102 to 231 gwei against our 9 to 67. A sender would be funded
-    # for its cap at its arm's gas limit, the route's own (R57): about 0.32
-    # and 0.54 ETH on Uniswap with PancakeSwap, 0.47 and 0.78 ETH on a hooked
-    # pool (ops/host/ARMED.md §6b).
+    # for its cap at its arm's gas limit, the route's own at the tiers' 16
+    # steps (R57, R57.3): about 0.47 and 0.78 ETH on Uniswap with PancakeSwap,
+    # 0.66 and 1.10 ETH on a hooked pool (ops/host/ARMED.md §6b).
     # A pending spike arm holds a NoTrade's cost of the lane's own day's
     # budget. R43.1: the ordinary tiers hold their worst cases inside armed's
     # budget, as before the tiers (the first boot applied both to the whole
@@ -129,12 +129,17 @@ armed:
         # the verdicts says what it leaves.
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000                # 100,000 USDC
+        # R57.3: the executor's sixteen steps. On 11-21 three of the four
+        # spike fires stopped at the lane's eight: $1,970 traded, $2,438
+        # beyond the steps, $259 beyond the size caps.
+        max_steps: 16
       - least_net_wei: 470000000000000000
         bid_share_bps: 4500
         max_priority_wei_per_gas: 500000000000     # 500 gwei
         senders: 2
         max_size_wei: 18000000000000000000
         max_size_usdc: 100000000000
+        max_steps: 16
   max_size_usdc: 12000000000                 # 12,000 USDC, about max_size_wei's 5 WETH
   # R37: armed-eval simulates this many fires a run (an even sample, every
   # fire still quoted): 2 a run every 5 minutes is at most 576 a day. All

@@ -728,6 +728,10 @@ tiers:
   ends there. A pool with no record bids from the threshold's own net, as
   before R57.1. On 11-21 all four spike fires lost to same-block rivals
   bidding 102 to 231 gwei; the arms bid 9 to 67, a share of the least net.
+- R57.3: a tier may name its own `max_steps`, up to LeanExecutor3's 16, and
+  otherwise walks the lane's (8). The shipped tiers walk 16. On 11-21 three
+  of the four spike fires stopped at eight steps: $1,970 traded, with $2,438
+  beyond the steps and $259 beyond the size caps.
 - Senders: the ordinary tiers arm on the first slots, each spike tier on its
   own after them, in the tiers' order. With `max_senders: 16` and tiers of 6
   and 2: slots 0-7, 8-13, 14-15. A tier's senders go to the routes the census
@@ -775,9 +779,23 @@ more for refunds. That is about:
 - 1.56M for a pair with a hooked Slipstream pool.
 
 Before R57 every arm carried 1,000,000, short of eight steps on the last two.
-So fund a sender for the dearest route its tier arms on: at 1.56M, a 20 gwei
-tier needs about 0.031 ETH a sender and a 157 gwei tier about 0.245 ETH. A
-sender short of its arm's figure is skipped as `balance`, every time. The slots
+
+R57.3: the spike tiers walk 16 steps, so their arms' limits are:
+
+- about 1.45M for Uniswap v3 with Aerodrome v2 or v4;
+- 1.57M for Uniswap v3 with PancakeSwap;
+- 1.97-1.98M for a pair with Slipstream;
+- 2.20M for a pair with a hooked pool.
+
+Fund a sender for the dearest route its tier arms on. At R57.2's caps:
+
+| Tier cap | Uniswap v3 with PancakeSwap | Hooked pool |
+|---|---|---|
+| 300 gwei | about 0.47 ETH a sender | 0.66 ETH |
+| 500 gwei | about 0.78 ETH | 1.10 ETH |
+
+A sender short of its arm's figure is skipped as `balance` for that arm, so
+a lighter float arms only the cheaper routes. The slots
 are positions in the key file; take the addresses from
 `ops/armed-senders.json`, in its order.
 

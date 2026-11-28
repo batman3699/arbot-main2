@@ -552,7 +552,9 @@ impl SizedEngine {
         let chance = |s: u32| moves.p_at_least(spread_key(trigger, across), up, s);
         for (k, tier) in self.settings.tiers.iter().enumerate() {
             let max = U256::from(if c.start == apex_exec::lean2::USDC { tier.max_size_usdc } else { tier.max_size_wei });
-            let plan = self.terms_for(c, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
+            let mut plan = self.terms_for(c, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
+            // R57.3: and its own steps.
+            plan.0.max_steps = tier.max_steps;
             if let Some(from) = points.last().map(|p| p.step) {
                 let number = SPIKE_TIER_BASE.saturating_add(u8::try_from(k).unwrap_or(u8::MAX));
                 points.extend(spike_point(c, &pair, l, &pxc, &plan.0, band, number, tier, from, &inputs, &chance));
