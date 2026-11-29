@@ -21,6 +21,11 @@ const AXIS: Address = address!("5be75e3b0aff5d1a042a5363ae36acb1d6d755ea");
 const USDC: Address = address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
 const ALPHA: Address = address!("b0b24b89db0dafbe43c5b40226b63a179f592880");
 const HOOK_CODE: [u8; 4] = [0x60, 0x80, 0x60, 0x40];
+/// PoolManager's code, as the scripted node serves it.
+const MANAGER_CODE: [u8; 3] = [0x60, 0x01, 0x00];
+const WETH: Address = address!("4200000000000000000000000000000000000006");
+/// Multicall3's `getEthBalance(address)`.
+const GET_ETH_BALANCE: [u8; 4] = [0x4d, 0x23, 0x01, 0xcc];
 const L: u128 = 1_400_000_000_000_000_000;
 const TICK: i32 = -197_355;
 const SPACING: i32 = 10;
@@ -79,7 +84,11 @@ fn decode_request(data: &[u8]) -> Vec<(Address, Vec<u8>)> {
 impl RpcTransport for Chain {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
-            "eth_getCode" => Ok(json!(format!("0x{}", hex::encode(&*self.hook_code.lock().unwrap())))),
+            "eth_getCode" => {
+                let at: Address = params[0].as_str().unwrap().parse().unwrap();
+                let code = if at == POOL_MANAGER { MANAGER_CODE.to_vec() } else { self.hook_code.lock().unwrap().clone() };
+                Ok(json!(format!("0x{}", hex::encode(code))))
+            }
             "eth_call" => {
                 let to: Address = params[0]["to"].as_str().unwrap().parse().unwrap();
                 let data = hex::decode(params[0]["data"].as_str().unwrap()).unwrap();
@@ -107,7 +116,7 @@ impl RpcTransport for Chain {
 }
 
 fn key() -> V4Key {
-    let mut k = V4Key { pool_id: B256::ZERO, fee: 100, tick_spacing: SPACING, hooks: ALPHA };
+    let mut k = V4Key { pool_id: B256::ZERO, fee: 100, tick_spacing: SPACING, hooks: ALPHA, native: false };
     k.pool_id = pool_id_of(AXIS, USDC, &k);
     k
 }
@@ -125,6 +134,12 @@ fn slot0(tick: i32, protocol_fee: u32, lp_fee: u32) -> U256 {
 /// Liquidity `L` over [lower, upper], set in the ticks and the bitmap.
 fn chain(protocol_fee: u32) -> (Arc<Chain>, V4Key, i32, i32) {
     let k = key();
+    let (c, lower, upper) = chain_for(k, protocol_fee);
+    (c, k, lower, upper)
+}
+
+/// `chain`'s node for the pool `k`, its currencies AXIS and USDC.
+fn chain_for(k: V4Key, protocol_fee: u32) -> (Arc<Chain>, i32, i32) {
     let c = Chain::default();
     let (lower, upper) = ((TICK - 2_000).div_euclid(SPACING) * SPACING, (TICK + 2_000).div_euclid(SPACING) * SPACING);
     {
@@ -149,7 +164,7 @@ fn chain(protocol_fee: u32) -> (Arc<Chain>, V4Key, i32, i32) {
         t.insert((USDC, abi::call0(selector::DECIMALS)), word(U256::from(6)));
     }
     *c.hook_code.lock().unwrap() = HOOK_CODE.to_vec();
-    (Arc::new(c), k, lower, upper)
+    (Arc::new(c), lower, upper)
 }
 
 fn allow() -> HookAllowlist {
@@ -247,6 +262,26 @@ async fn a_hook_whose_code_changed_is_refused() {
     assert_eq!(refused[0].why, Unloadable::V4Refused { why: "hook code changed" });
 }
 
+/// R59: a pool with no hook runs PoolManager's code alone, so that is the
+/// code its admission holds: the empty code at its key address made every
+/// hookless pool "not admitted: NoBytecode" at each reload.
+#[tokio::test]
+async fn a_hookless_pool_holds_pool_managers_code_and_is_admitted() {
+    use apex_runtime::live::admission::admit_book;
+    use apex_runtime::live::inventory::UniverseFilter;
+    use apex_types::ids::ChainId;
+    let mut k = V4Key { pool_id: B256::ZERO, fee: 100, tick_spacing: SPACING, hooks: Address::ZERO, native: false };
+    k.pool_id = pool_id_of(AXIS, USDC, &k);
+    let (c, _, _) = chain_for(k, 0);
+    let (book, refused) = load(c, spec(k), &allow()).await;
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(book.get(key_address(k.pool_id)).unwrap().code_hash, keccak256(MANAGER_CODE), "PoolManager's code");
+    let filter = UniverseFilter { max_fee_ppm: 3_000, min_depth_usd: 50_000.0 };
+    let (admitted, refused) = admit_book(&book, ChainId::BASE, BLOCK, &filter, &Default::default());
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(admitted.len(), 1);
+}
+
 /// The inventory is not trusted: a key that does not hash to its pool ID is
 /// another pool's, or none.
 #[tokio::test]
@@ -254,5 +289,56 @@ async fn a_record_whose_key_does_not_hash_to_its_id_is_refused() {
     let (c, mut k, _, _) = chain(0);
     k.fee = 500;
     let (_, refused) = load(c, spec(k), &allow()).await;
+    assert_eq!(refused[0].why, Unloadable::V4Refused { why: "pool id is not its key's" });
+}
+
+/// R60: a pool of native ETH and USDC. The book names ETH as WETH, so its
+/// decimals are WETH's; but its key hashes with `address(0)`, and its outer
+/// cap is PoolManager's own ETH, read through Multicall3's `getEthBalance`.
+fn native_key() -> V4Key {
+    let mut k = V4Key { pool_id: B256::ZERO, fee: 500, tick_spacing: SPACING, hooks: Address::ZERO, native: true };
+    k.pool_id = pool_id_of(Address::ZERO, USDC, &k);
+    k
+}
+
+fn native_chain(k: V4Key) -> Arc<Chain> {
+    let (c, _, _) = chain_for(k, 0);
+    {
+        let mut t = c.table.lock().unwrap();
+        t.insert((MULTICALL3, abi::call_address(GET_ETH_BALANCE, POOL_MANAGER)), word(U256::from(7u128 * 10u128.pow(21))));
+        // WETH's own holding at PoolManager is another pool's: never the cap.
+        t.insert((WETH, abi::call_address(selector::BALANCE_OF, POOL_MANAGER)), word(U256::from(1u64)));
+        t.insert((WETH, abi::call0(selector::DECIMALS)), word(U256::from(18)));
+    }
+    c
+}
+
+fn native_spec(k: V4Key) -> PoolSpec {
+    PoolSpec { pool: key_address(k.pool_id), venue: Venue::UniswapV4, token0: WETH, token1: USDC, fee_ppm: 500, depth_usd: 1e6, v4: Some(k) }
+}
+
+#[tokio::test]
+async fn a_native_eth_pool_loads_as_weth_capped_by_pool_managers_eth() {
+    let k = native_key();
+    let (book, refused) = load(native_chain(k), native_spec(k), &allow()).await;
+    assert!(refused.is_empty(), "{refused:?}");
+    let p = book.get(key_address(k.pool_id)).expect("loaded");
+    assert_eq!((p.spec.token0, p.decimals), (WETH, (18, 6)));
+    assert_eq!(p.state.balance0, Some(ethers_core::types::U256::from(7u128 * 10u128.pow(21))), "PoolManager's ETH");
+    assert_eq!(p.state.balance1, Some(ethers_core::types::U256::from(10u128.pow(12))));
+    assert_eq!(p.code_hash, keccak256(MANAGER_CODE));
+}
+
+/// The key's `native` decides what it hashes with: a native key whose ID
+/// was hashed over WETH, or a WETH key over `address(0)`, is another pool's.
+#[tokio::test]
+async fn a_native_key_hashes_with_address_zero_and_nothing_else() {
+    let mut k = native_key();
+    k.pool_id = pool_id_of(WETH, USDC, &k);
+    let (_, refused) = load(native_chain(k), native_spec(k), &allow()).await;
+    assert_eq!(refused[0].why, Unloadable::V4Refused { why: "pool id is not its key's" });
+    let mut k = native_key();
+    k.native = false;
+    let (_, refused) = load(native_chain(k), native_spec(k), &allow()).await;
     assert_eq!(refused[0].why, Unloadable::V4Refused { why: "pool id is not its key's" });
 }

@@ -413,7 +413,7 @@ fn v4_pool(fee_ppm: u32) -> PoolSnapshot {
     use apex_runtime::live::v4::{key_address, V4Key};
     let id = alloy_primitives::B256::repeat_byte(0x22);
     let mut p = pool(key_address(id), Venue::UniswapV4, -197_350, 500);
-    p.spec.v4 = Some(V4Key { pool_id: id, fee: 500, tick_spacing: 10, hooks: Address::ZERO });
+    p.spec.v4 = Some(V4Key { pool_id: id, fee: 500, tick_spacing: 10, hooks: Address::ZERO, native: false });
     p.state.fee_ppm = fee_ppm;
     p
 }
@@ -441,6 +441,26 @@ fn a_v4_pool_with_a_protocol_fee_adds_its_fee_write_to_the_swap_gas() {
     assert!(!with_fee.is_empty(), "the route arms with its protocol fee on");
     let want = hops + u32::try_from(PROTOCOL_FEE_WRITE).unwrap();
     assert!(with_fee.iter().all(|g| *g == want), "{with_fee:?}: the hops and the fee's write ({want})");
+}
+
+/// R60: a native-ETH v4 leg unwraps WETH to pay the pool or wraps the ETH it
+/// pays: its swap gas carries `NATIVE_WRAP`, once a native leg.
+#[test]
+fn a_native_eth_v4_leg_adds_its_wrap_to_the_swap_gas() {
+    use apex_runtime::live::gas::NATIVE_WRAP;
+    let mut native = v4_pool(500);
+    if let Some(k) = native.spec.v4.as_mut() {
+        k.native = true;
+    }
+    let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
+        [pool(UNI, Venue::UniswapV3, -197_350, 500), native].into_iter().map(|p| (p.spec.pool, Arc::new(p))).collect();
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let e = SizedEngine::new(cycles, sized_settings(16, Vec::new(), Reserve::WorstCase), BTreeSet::new());
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+    let gas: Vec<u32> = arms(&lines).iter().map(|a| a.sized.as_ref().expect("a sized arm").swap_gas).collect();
+    assert!(!gas.is_empty(), "the route arms");
+    let want = u32::try_from(LEAN.hop.uniswap_v3 + LEAN.hop.uniswap_v4 + NATIVE_WRAP).unwrap();
+    assert!(gas.iter().all(|g| *g == want), "{gas:?}: the hops and the native leg's wrap ({want})");
 }
 
 #[test]

@@ -680,7 +680,7 @@ fn v4_read_pool() -> apex_runtime::live::book::PoolSnapshot {
     p.spec.pool = key_address(AXIS_ID);
     p.spec.venue = Venue::UniswapV4;
     p.spec.token0 = address!("5be75e3b0aff5d1a042a5363ae36acb1d6d755ea");
-    p.spec.v4 = Some(V4Key { pool_id: AXIS_ID, fee: 100, tick_spacing: 1, hooks: Address::ZERO });
+    p.spec.v4 = Some(V4Key { pool_id: AXIS_ID, fee: 100, tick_spacing: 1, hooks: Address::ZERO, native: false });
     p.state.sqrt_price_x96 = apex_math::cl_math::get_sqrt_ratio_at_tick(tick).unwrap();
     p.state.tick = tick;
     p.state.tick_spacing = 1;

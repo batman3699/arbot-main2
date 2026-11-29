@@ -41,6 +41,23 @@ pub struct V4Key {
     pub fee: u32,
     pub tick_spacing: i32,
     pub hooks: Address,
+    /// R60: the key's currency0 is native ETH, `address(0)`. The book names it
+    /// WETH (the pool's `token0`), so its cycles meet WETH's, and
+    /// `LeanExecutor3` unwraps and wraps around it (hop kind 5); the key and
+    /// its ID hash with `address(0)`.
+    pub native: bool,
+}
+
+impl V4Key {
+    /// The key's currency0 as PoolManager hashes it: `address(0)` for a
+    /// native pool, else the book's `token0`.
+    pub fn currency0(&self, token0: Address) -> Address {
+        if self.native {
+            Address::ZERO
+        } else {
+            token0
+        }
+    }
 }
 
 /// A pool's slot0 word, decoded.
@@ -140,12 +157,16 @@ pub fn hook_flags(hooks: Address) -> u16 {
     u16::from_be_bytes([hooks[18], hooks[19]]) & 0x3fff
 }
 
-/// Why a v4 pool is refused, or `None` when it is admissible: no native
-/// currency, a static fee, no hook that returns a delta, and any hook on the
-/// reviewed allowlist.
+/// Why a v4 pool is refused, or `None` when it is admissible: a static fee,
+/// no hook that returns a delta, and any hook on the reviewed allowlist.
+/// R60: native ETH is admitted as currency0, which sorts first, against any
+/// token but WETH (whose name the book gives it).
 pub fn refusal(key: &V4Key, currency0: Address, currency1: Address, allowed_hooks: &BTreeSet<Address>) -> Option<&'static str> {
-    if currency0 == Address::ZERO || currency1 == Address::ZERO {
-        return Some("native currency");
+    if currency1 == Address::ZERO {
+        return Some("native currency1");
+    }
+    if currency0 == Address::ZERO && currency1 == crate::live::frontier::WETH {
+        return Some("native ETH against WETH");
     }
     if key.fee & DYNAMIC_FEE_FLAG != 0 {
         return Some("dynamic fee");

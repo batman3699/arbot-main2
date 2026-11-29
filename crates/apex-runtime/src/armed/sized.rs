@@ -496,7 +496,9 @@ impl SizedEngine {
         let read = SIZED.read.of(c.legs[0].venue) + SIZED.read.of(c.legs[1].venue);
         // R51: and PoolManager's write of each v4 swap's protocol fee.
         let fee_writes = pools.iter().filter(|p| p.v4_protocol_fee_on()).count() as u64 * crate::live::gas::PROTOCOL_FEE_WRITE;
-        let swap = LEAN.hop.of(c.legs[0].venue) + LEAN.hop.of(c.legs[1].venue) + extra + fee_writes;
+        // R60: and each native-ETH leg's unwrap or wrap.
+        let wraps = pools.iter().filter(|p| p.spec.v4.is_some_and(|k| k.native)).count() as u64 * crate::live::gas::NATIVE_WRAP;
+        let swap = LEAN.hop.of(c.legs[0].venue) + LEAN.hop.of(c.legs[1].venue) + extra + fee_writes + wraps;
         // The plan's L1 bound is twice the oracle's; the reservation's never
         // less than the configured bound (`worst`).
         let terms = SizedTerms {

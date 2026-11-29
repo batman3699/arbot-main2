@@ -765,7 +765,8 @@ async fn read_dynamic_fees(
 
 /// What a v4 pool's read returned (R37): its two storage words, PoolManager's
 /// holdings of its currencies (the most it can pay: an outer cap, the ladder
-/// the binding one), their decimals, and its hook's code hash.
+/// the binding one; R60: its own ETH for a native pool), their decimals, and
+/// its hook's code hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V4Read {
     pub slot0: U256,
@@ -773,6 +774,8 @@ pub struct V4Read {
     pub balance0: Option<ethers_core::types::U256>,
     pub balance1: Option<ethers_core::types::U256>,
     pub decimals: (u8, u8),
+    /// The hook's code hash, held to the allowlist's; R59: PoolManager's for
+    /// a pool with no hook, the code its swaps run and its admission holds.
     pub hook_code_hash: B256,
 }
 
@@ -795,7 +798,7 @@ pub async fn v4_snapshot<S: apex_venues::cl_ticks::TickDataSource + ?Sized>(
     use crate::live::v4::{decode_slot0, pool_id_of, POOL_MANAGER};
     let refuse = |why| Err(Unloadable::V4Refused { why });
     let Some(key) = spec.v4 else { return refuse("no v4 key") };
-    if pool_id_of(spec.token0, spec.token1, &key) != key.pool_id {
+    if pool_id_of(key.currency0(spec.token0), spec.token1, &key) != key.pool_id {
         return refuse("pool id is not its key's");
     }
     if key.hooks != Address::ZERO {
@@ -866,8 +869,15 @@ async fn read_v4(
     let calls: Vec<(Address, Vec<u8>)> = specs
         .iter()
         .flat_map(|s| {
+            // R60: a native pool's currency0 is PoolManager's own ETH, not its
+            // WETH (another pool's holding): Multicall3's `getEthBalance`.
+            let held0 = if s.v4.is_some_and(|k| k.native) {
+                (abi::MULTICALL3, abi::call_address(selector::GET_ETH_BALANCE, POOL_MANAGER))
+            } else {
+                (s.token0, abi::call_address(selector::BALANCE_OF, POOL_MANAGER))
+            };
             [
-                (s.token0, abi::call_address(selector::BALANCE_OF, POOL_MANAGER)),
+                held0,
                 (s.token1, abi::call_address(selector::BALANCE_OF, POOL_MANAGER)),
                 (s.token0, abi::call0(selector::DECIMALS)),
                 (s.token1, abi::call0(selector::DECIMALS)),
@@ -875,6 +885,13 @@ async fn read_v4(
         })
         .collect();
     let answers = reads.multicall(&calls, block).await?;
+    // R59: a pool with no hook runs PoolManager's code alone: the code its
+    // admission holds. Its key address has none.
+    let manager_code = if specs.iter().any(|s| s.v4.is_some_and(|k| k.hooks == Address::ZERO)) {
+        reads.code_hash(POOL_MANAGER, block).await?
+    } else {
+        EMPTY_CODE_HASH
+    };
     let source = V4TickSource::new(reads, specs);
     let mut out = Vec::with_capacity(specs.len());
     for (i, spec) in specs.iter().enumerate() {
@@ -886,7 +903,7 @@ async fn read_v4(
             continue;
         };
         let hooks_at = spec.v4.map_or(Address::ZERO, |k| k.hooks);
-        let hook_code_hash = if hooks_at == Address::ZERO { EMPTY_CODE_HASH } else { reads.code_hash(hooks_at, block).await? };
+        let hook_code_hash = if hooks_at == Address::ZERO { manager_code } else { reads.code_hash(hooks_at, block).await? };
         let read = V4Read {
             slot0: words[2 * i],
             liquidity: words[2 * i + 1],

@@ -393,8 +393,17 @@ v4 pools live in `data/base/uniswap_v4/pools.jsonl` (outside git, like every
 inventory), one record per pool, folded from PoolManager's `Initialize` logs by
 `scripts/data/v4_inventory.py`. Records carry no depth, so a v4 pool loads only
 when the census targets it (a targeted pool loads below the floor). The loader
-then applies the hook allowlist (`ops/v4-hooks.base.json`), and refuses native
-currency and dynamic fees.
+then applies the hook allowlist (`ops/v4-hooks.base.json`), and refuses dynamic
+fees. R60: a pool of native ETH (currency0 `address(0)`) loads under WETH's
+name, its key marked `native`, so its cycles meet WETH's; only an ETH/WETH pool
+is refused. Only the sized lane trades it, on R60's `LeanExecutor3` (§5e);
+R39's `LeanExecutor2` has no native hop and builds no arm through one.
+
+R59: a pool with no hook is admitted on PoolManager's code, which its swaps
+run. Its key address holds none, and until R59 every hookless pool logged "not
+admitted: NoBytecode" at boot and at each full reload. That admission is the
+reactive lane's alone, which trades no v4 pool, so nothing was lost but the
+warning; the boot's `admitted=` now equals its `pools=`.
 
 R50: a protocol fee is composed into the pool's fee at its read, as v4-core's
 `calculateSwapFee` does: the pool's swaps step on `pf + lp − pf·lp/1e6`, so
@@ -682,7 +691,8 @@ path are unchanged.
   in its swap gas (`PROTOCOL_FEE_WRITE`, 22,100: the slot written from zero,
   the dearer case).
 - Both shipped files name the placeholder address with the revision's
-  `forge inspect` code (`runtime_code`, hash 0x415f…082d), as in §5a; the deploy
+  `forge inspect` code (`runtime_code`, hash 0x415f…082d; R60's revision, §5e,
+  replaced it), as in §5a; the deploy
   installs `dist/LeanExecutor3.runtime.hex` over the host's copy before the
   restart. A mismatch leaves the sized lane out with a warning; R39 is
   untouched.
@@ -692,6 +702,35 @@ path are unchanged.
   ops/armed-senders-spike.json`, its `executor` set to the new address), the
   config takes its address and printed hash with `runtime_code` gone, and then
   §6f's flip. R43's `LeanExecutor3` stays deployed; nothing sends to it.
+
+### e. R60: the revision that trades native-ETH v4 pools (shadow first)
+
+On the targets of 2026-11-28, two routes of $1,176 a week ran through Uniswap
+v4 pools of native ETH: #17 (ETH/USDC, 0xfead…, against Slipstream's
+0x4e39) and #36 (ETH/cbBTC, 0x2fbe…, against Uniswap v3's 0x7aea). The loader
+refused them, and no executor could trade them. R60 adds hop kind 5 to
+`LeanExecutor3`: a v4 pool whose currency0 is native ETH, which the plan names
+WETH. Selling ETH there, the executor unwraps the WETH it pays and settles it
+by value; buying it, it takes the ETH and wraps it. Its `receive` takes ETH
+only from WETH and PoolManager, and a trade leaves none behind. The plan's
+bytes, the lenders, kinds 0 to 4 and the storage layout are unchanged; a kind
+5 hop, like kind 3, runs only under PoolManager's loan.
+
+- Proof: `LeanExecutor3Run.t.sol` trades a native route both ways, against a
+  token above WETH and one below it, on a WETH9 double that pays through
+  `transfer`'s 2,300 gas, and refuses a native hop with no WETH side and ETH
+  from anyone else. `test/fork/LeanExecutor3NativeFork.t.sol` trades route
+  #36 at Base block 63,570,000 both ways: the executor's size is the sizer's,
+  the pools pay its quote to the wei, and the recipient's WETH rises by the
+  gross (331,779 and 339,885 gas).
+- A native leg's calls cost about an ERC-20 leg's: 10,466 against a sync,
+  transfer and settle selling ETH; 30,116 against WETH's 29,289 take buying
+  it. A sized plan carries `NATIVE_WRAP`, 5,000, per native leg.
+- Both shipped files name the placeholder address with this revision's
+  `forge inspect` code (`runtime_code`), as for R51 (§5d), and the deploy
+  installs `dist/LeanExecutor3.runtime.hex` before the restart. Going live is
+  §5c with this revision: R51's code was never deployed, so the owner's one
+  deploy carries both.
 
 ## 6. R43: spike tiers on the sized lane
 

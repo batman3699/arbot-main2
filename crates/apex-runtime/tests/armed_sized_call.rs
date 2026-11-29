@@ -111,7 +111,7 @@ fn a_v4_hop_carries_its_key_and_the_route_borrows_from_pool_manager() {
     let id = B256::repeat_byte(0x11);
     let mut v4 = pool(key_address(id), Venue::UniswapV4, -289_960, 100);
     (v4.spec.token0, v4.factory) = (AXIS, POOL_MANAGER);
-    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 100, tick_spacing: 1, hooks: ALPHA });
+    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 100, tick_spacing: 1, hooks: ALPHA, native: false });
     let mut v3 = pool(UNI, Venue::UniswapV3, -289_900, 500);
     v3.spec.token0 = AXIS;
     let snap = book(vec![v4, v3]);
@@ -126,6 +126,29 @@ fn a_v4_hop_carries_its_key_and_the_route_borrows_from_pool_manager() {
     assert_eq!((h.kind, h.pool, h.fee, h.tick_spacing), (Hop3Kind::UniswapV4, ALPHA, 100, 1), "the key's hooks, fee and spacing");
 }
 
+/// R60: a v4 pool of native ETH, which the book names WETH, is hop kind 5:
+/// the executor unwraps and wraps around it. `LeanExecutor2` has no such hop,
+/// so R39's plan refuses it rather than swap a pool its key does not name.
+#[test]
+fn a_native_eth_v4_hop_is_kind_five_and_lean_executor_two_refuses_it() {
+    use apex_runtime::live::calls::lean2_hop;
+    use apex_runtime::live::v4::{key_address, V4Key, POOL_MANAGER};
+    let id = B256::repeat_byte(0x33);
+    let mut v4 = pool(key_address(id), Venue::UniswapV4, -197_350, 500);
+    v4.factory = POOL_MANAGER;
+    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 500, tick_spacing: 10, hooks: Address::ZERO, native: true });
+    let v3 = pool(UNI, Venue::UniswapV3, -197_300, 500);
+    let snap = book(vec![v4, v3]);
+    let (_, cycles) = frontier::build_starts(ChainId(8453), &[apex_runtime::live::frontier::WETH], &snap);
+    let c = cycles.into_values().find(|c| c.legs[0].venue == Venue::UniswapV4).expect("a route through the native pool");
+    let call = sized_call(&c, &snap, &terms(U256::from(10u64).pow(U256::from(19u64))), EXECUTOR3, 8453, 1_793_900_000, Lean2Lender::Morpho, &LEAN).unwrap();
+    let CallPlan::Lean3(plan) = call.plan() else { panic!("a LeanExecutor3 plan") };
+    assert_eq!(plan.lender, Lean2Lender::PoolManager, "inside PoolManager's unlock");
+    let h = plan.hops[0];
+    assert_eq!((h.kind, h.pool, h.fee, h.tick_spacing), (Hop3Kind::UniswapV4Native, Address::ZERO, 500, 10));
+    assert!(lean2_hop(&c.legs[0], alloy_primitives::U256::from(1), alloy_primitives::U256::from(1)).is_err(), "LeanExecutor2 has no native hop");
+}
+
 /// R51: `LeanExecutor3` composes a v4 pool's protocol fee at execution
 /// (`LeanPools3.load`), as the book does (R50), so the mirror sizes the route
 /// at the composed fee: a trade, and a smaller one than at the key's fee alone.
@@ -137,7 +160,7 @@ fn a_v4_pool_with_a_protocol_fee_is_sized_at_its_composed_fee() {
     let id = B256::repeat_byte(0x11);
     let mut v4 = pool(key_address(id), Venue::UniswapV4, -289_960, 100);
     (v4.spec.token0, v4.factory) = (AXIS, POOL_MANAGER);
-    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 100, tick_spacing: 1, hooks: ALPHA });
+    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 100, tick_spacing: 1, hooks: ALPHA, native: false });
     let mut v3 = pool(UNI, Venue::UniswapV3, -289_900, 500);
     v3.spec.token0 = AXIS;
     let mut t = terms(U256::from(12_000_000_000u64));

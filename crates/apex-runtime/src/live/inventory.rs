@@ -356,7 +356,8 @@ fn load_v4(
         }
         let r: V4Record = serde_json::from_str(line)
             .map_err(|e| InventoryError::Parse { path: shown.clone(), line: i + 1, detail: e.to_string() })?;
-        let key = V4Key { pool_id: r.pool_id, fee: r.fee, tick_spacing: r.tick_spacing, hooks: r.hooks };
+        let native = r.currency0 == Address::ZERO;
+        let key = V4Key { pool_id: r.pool_id, fee: r.fee, tick_spacing: r.tick_spacing, hooks: r.hooks, native };
         let pool = key_address(r.pool_id);
         if let Some(why) = refusal(&key, r.currency0, r.currency1, &allowed) {
             tracing::debug!(pool_id = %r.pool_id, why, "a v4 pool refused");
@@ -374,7 +375,8 @@ fn load_v4(
         out.push(PoolSpec {
             pool,
             venue: Venue::UniswapV4,
-            token0: r.currency0,
+            // R60: native ETH under WETH's name (`V4Key::native`).
+            token0: if native { crate::live::frontier::WETH } else { r.currency0 },
             token1: r.currency1,
             fee_ppm: r.fee,
             depth_usd: depth,

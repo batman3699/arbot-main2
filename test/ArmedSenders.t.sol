@@ -51,7 +51,7 @@ contract AuthorizeArmedSendersBatchTest is Test {
         vm.store(EXECUTOR, bytes32(0), bytes32(uint256(uint160(DEFAULT_SENDER))));
         vm.expectCall(EXECUTOR, abi.encodeWithSelector(LeanExecutor3.setExecutors.selector), 1);
         new AuthorizeArmedSenders().runBatchFrom("ops/armed-senders.example.json");
-        assertTrue(LeanExecutor3(EXECUTOR).executors(A));
-        assertTrue(LeanExecutor3(EXECUTOR).executors(B));
+        assertTrue(LeanExecutor3(payable(EXECUTOR)).executors(A));
+        assertTrue(LeanExecutor3(payable(EXECUTOR)).executors(B));
     }
 }

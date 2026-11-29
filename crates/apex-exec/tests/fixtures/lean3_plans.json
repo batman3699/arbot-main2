@@ -6,7 +6,8 @@
     "usdc_pool_manager_v4_v3",
     "usdc_pool_manager_v3_v4",
     "every_field_at_its_most",
-    "spacing_sign"
+    "spacing_sign",
+    "weth_pool_manager_native_v3"
   ],
   "cases": {
     "weth_balancer_v3_pancake": {
@@ -194,6 +195,37 @@
         }
       ],
       "encoded": "0x0100000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100d0b53d9277642d899df5c87a3966a349a798f224833589fcd6edb6e08f4c7c32d4f71b54bda02913000001ffffff000104b2cc224c1c9fee385f8ad6a55b4d94e92359dc5942000000000000000000000000000000000000060000008000000002"
+    },
+    "weth_pool_manager_native_v3": {
+      "lender": 2,
+      "start": 0,
+      "cap": "40000000000000000000",
+      "deadline": "1795000000",
+      "rate": "0",
+      "gas_overhead": 110000,
+      "swap_gas": 380000,
+      "l1_bound": "3000000000",
+      "min_net": "1",
+      "max_steps": 16,
+      "hops": [
+        {
+          "kind": 5,
+          "pool": "0x0000000000000000000000000000000000000000",
+          "token_out": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 25000
+        },
+        {
+          "kind": 0,
+          "pool": "0x7AeA2E8A3843516afa07293a10Ac8E49906dabD1",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 30000
+        }
+      ],
+      "encoded": "0x020000000000000000022b1c8c1227a00000006afd86c0000000000000000000000000000000000001adb00005cc6000000000b2d05e00000000000000000110050000000000000000000000000000000000000000cbb7c0000ab88b473b1f5afd9ef808440eed33bf0001f400000a61a8007aea2e8a3843516afa07293a10ac8e49906dabd142000000000000000000000000000000000000060001f400000a7530"
     }
   }
 }

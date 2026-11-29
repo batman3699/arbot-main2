@@ -73,7 +73,7 @@ fn the_alpha_hook_s_flags_are_before_initialize_add_liquidity_and_swap() {
 }
 
 fn key(fee: u32, hooks: Address) -> V4Key {
-    V4Key { pool_id: AXIS_POOL, fee, tick_spacing: 1, hooks }
+    V4Key { pool_id: AXIS_POOL, fee, tick_spacing: 1, hooks, native: false }
 }
 
 #[test]
@@ -82,7 +82,12 @@ fn refusals() {
     let none = BTreeSet::new();
     assert_eq!(refusal(&key(100, ALPHA_HOOK), AXIS, USDC, &allowed), None, "an allowlisted inert hook");
     assert_eq!(refusal(&key(3_000, Address::ZERO), AXIS, USDC, &none), None, "no hook");
-    assert_eq!(refusal(&key(3_000, Address::ZERO), Address::ZERO, USDC, &none), Some("native currency"));
+    // R60: native ETH as currency0 is admitted (the book names it WETH),
+    // unless the other side is WETH itself; currency1 is never native.
+    assert_eq!(refusal(&key(3_000, Address::ZERO), Address::ZERO, USDC, &none), None, "native ETH");
+    let weth = address!("4200000000000000000000000000000000000006");
+    assert_eq!(refusal(&key(3_000, Address::ZERO), Address::ZERO, weth, &none), Some("native ETH against WETH"));
+    assert_eq!(refusal(&key(3_000, Address::ZERO), USDC, Address::ZERO, &none), Some("native currency1"));
     assert_eq!(refusal(&key(0x80_0000, Address::ZERO), AXIS, USDC, &none), Some("dynamic fee"));
     // Low bits 0x2884: AFTER_SWAP_RETURNS_DELTA set on top of the Alpha hook's.
     let returns = address!("b0b24b89db0dafbe43c5b40226b63a179f592884");
@@ -117,7 +122,7 @@ fn a_protocol_fee_composes_with_the_lp_fee_as_v4_core_does() {
 #[test]
 fn the_axis_pool_id_is_its_key_s_hash() {
     use apex_runtime::live::v4::pool_id_of;
-    let k = V4Key { pool_id: B256::ZERO, fee: 100, tick_spacing: 1, hooks: ALPHA_HOOK };
+    let k = V4Key { pool_id: B256::ZERO, fee: 100, tick_spacing: 1, hooks: ALPHA_HOOK, native: false };
     assert_eq!(pool_id_of(AXIS, USDC, &k), AXIS_POOL);
     let wider = V4Key { tick_spacing: 10, ..k };
     assert_ne!(pool_id_of(AXIS, USDC, &wider), AXIS_POOL);

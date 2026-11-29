@@ -487,8 +487,9 @@ fn the_shipped_canary_config_parses() {
     // deploys it: the placeholder address and its runtime code, as before
     // R43's deploy, in the evaluator's file too. R43's deployed LeanExecutor3
     // (0xf7E3…17Da) refuses those pools, so the lane no longer names it.
+    // R60: the revision also trades native-ETH v4 pools (hop kind 5).
     assert_eq!(sz.executor3.address, address!("00000000000000000000000000000000000e3e03"));
-    assert_eq!(sz.executor3.code_hash, b256!("415fedee935a2b2d9be7e01315c59df56d6639320cf46461af24e622122c082d"));
+    assert_eq!(sz.executor3.code_hash, b256!("0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"));
     assert_eq!(sz.executor3.runtime_code.as_deref(), Some(std::path::Path::new("var/armed/LeanExecutor3.runtime.hex")));
     // Everything else is the shadow's.
     let shadow = ShadowConfig::load(&path.replace("canary", "shadow"), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();

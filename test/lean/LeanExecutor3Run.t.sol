@@ -8,7 +8,7 @@ import {Hop3} from "../../contracts/lean/LeanPlan3Codec.sol";
 import {Sized} from "../../contracts/lean/LeanSizer3.sol";
 import {MockMorphoFlash} from "../../contracts/mocks/MockMorphoFlash.sol";
 import {LeanToken, MockVault} from "./LeanMocks.sol";
-import {MockCl3Pool, MockPoolKey3, MockPoolManager3} from "./Lean3Mocks.sol";
+import {MockCl3Pool, MockPoolKey3, MockPoolManager3, MockWeth3} from "./Lean3Mocks.sol";
 import {Sizer3Harness} from "./LeanSizer3.t.sol";
 
 /// Task 8.5 R40.1: the third lean executor's run path, against pools that
@@ -57,7 +57,8 @@ contract LeanExecutor3RunTest is Test {
     }
 
     function setUp() public {
-        vm.etch(WETH, address(new LeanToken()).code);
+        // R60: WETH9's deposit and withdraw, for native-ETH v4 pools.
+        vm.etch(WETH, address(new MockWeth3()).code);
         vm.etch(USDC, address(new LeanToken()).code);
         weth = LeanToken(WETH);
         usdc = LeanToken(USDC);
@@ -72,6 +73,9 @@ contract LeanExecutor3RunTest is Test {
         weth.mint(POOL_MANAGER, 1e30);
         usdc.mint(POOL_MANAGER, 1e30);
         x.mint(POOL_MANAGER, 1e40);
+        // The ETH behind the WETH minted, and PoolManager's native holdings.
+        vm.deal(WETH, 1e30);
+        vm.deal(POOL_MANAGER, 1e30);
         lean = new LeanExecutor3(owner, trader, recipient);
         vm.txGasPrice(10_000_000);
     }
@@ -337,6 +341,108 @@ contract LeanExecutor3RunTest is Test {
         assertFalse(manager.unlocked());
     }
 
+    /// R60: a token at a chosen address, so a test can put it below WETH or
+    /// above: a native pool's ETH is currency0 either way.
+    function tokenAt(address at) internal returns (LeanToken t) {
+        vm.etch(at, address(new LeanToken()).code);
+        t = LeanToken(at);
+        t.mint(POOL_MANAGER, 1e40);
+    }
+
+    /// R60: a v4 pool of native ETH and `other`, and a v3 pool of WETH and
+    /// `other`. The plan names ETH as WETH. `nativeFirst`: hop 0 sells WETH,
+    /// as ETH, dear on the v4 pool; else it sells WETH dear on v3 and hop 1
+    /// buys ETH back cheap on v4.
+    function nativeRoute(bool nativeFirst, LeanToken other) internal returns (Hop3 memory a, Hop3 memory b) {
+        MockPoolKey3 memory key = MockPoolKey3(address(0), address(other), 3_000, 10, address(0));
+        // ETH is currency0 whatever `other` is: its price in `other` is the tick's.
+        manager.initialize(key, nativeFirst ? int24(6_120) : int24(6_000), L);
+        // An initialized tick just inside the move: the walk reads its net
+        // through PoolManager, as for any v4 pool.
+        manager.setTick(key, nativeFirst ? int24(6_110) : int24(6_010), int128(L / 10));
+        bool wethIsToken0 = WETH < address(other);
+        int24 tick = nativeFirst ? int24(6_000) : int24(6_120);
+        MockCl3Pool v3 = new MockCl3Pool(WETH, address(other), 0, wethIsToken0 ? tick : -tick, L, 500, 60);
+        other.mint(address(v3), 1e40);
+        weth.mint(address(v3), 1e40);
+        if (nativeFirst) {
+            a = Hop3(5, address(0), address(other), 3_000, 10, 25_000);
+            b = Hop3(0, address(v3), WETH, 500, 60, 30_000);
+        } else {
+            a = Hop3(0, address(v3), address(other), 500, 60, 30_000);
+            b = Hop3(5, address(0), WETH, 3_000, 10, 25_000);
+        }
+    }
+
+    function tradeNative(bool nativeFirst, address otherAt) internal {
+        (Hop3 memory a, Hop3 memory b) = nativeRoute(nativeFirst, tokenAt(otherAt));
+        Terms memory t = terms();
+        t.lender = 2;
+        Sized memory want = expected(t, a, b, WETH);
+        assertGt(want.size, 0, "a gap to size");
+        uint256 managerEth = POOL_MANAGER.balance;
+        Seen memory s = run(encode(t, a, b));
+        assertTrue(s.traded, "traded");
+        assertEq(s.amountIn, want.size, "the sizer's size");
+        assertEq(s.out, want.out, "the pools paid the sizer's quote");
+        assertEq(weth.balanceOf(recipient), s.out - s.amountIn, "the gross, in WETH");
+        assertEq(weth.balanceOf(address(lean)), 0, "no WETH left");
+        assertEq(address(lean).balance, 0, "no ETH left: every wei wrapped");
+        assertEq(manager.nonzeroDeltas(), 0, "PoolManager settled");
+        assertFalse(manager.unlocked());
+        assertTrue(POOL_MANAGER.balance != managerEth, "native ETH moved through PoolManager");
+        assertGt(want.steps, 0, "the walk crossed the v4 pool's tick");
+    }
+
+    function testANativeV4HopSellingEthTradesAndWraps() public {
+        tradeNative(true, address(0x9000000000000000000000000000000000000009));
+    }
+
+    function testANativeV4HopBuyingEthTradesAndWraps() public {
+        tradeNative(false, address(0x9000000000000000000000000000000000000009));
+    }
+
+    /// A token below WETH: on v3 WETH is then token1, but ETH is still
+    /// currency0 on v4.
+    function testANativeV4HopAgainstATokenBelowWethTradesBothWays() public {
+        uint256 snap = vm.snapshotState();
+        tradeNative(true, address(0x1000000000000000000000000000000000000001));
+        vm.revertToState(snap);
+        tradeNative(false, address(0x1000000000000000000000000000000000000001));
+    }
+
+    /// A native hop must have WETH on one side: the plan names ETH as WETH.
+    /// Both pools a misreading could name exist, so only the rule refuses it.
+    function testANativeV4HopWithoutWethIsUnsupported() public {
+        LeanToken other = tokenAt(address(0x9000000000000000000000000000000000000009));
+        manager.initialize(MockPoolKey3(address(0), address(other), 3_000, 60, address(0)), 6_120, L);
+        manager.initialize(MockPoolKey3(address(0), USDC, 3_000, 60, address(0)), 6_120, L);
+        MockCl3Pool v3 = new MockCl3Pool(USDC, address(other), 0, 6_000, L, 500, 60);
+        Hop3 memory a = Hop3(5, address(0), address(other), 3_000, 60, 25_000);
+        Hop3 memory b = Hop3(0, address(v3), USDC, 500, 60, 30_000);
+        Terms memory t = terms();
+        t.lender = 2;
+        t.start = 1;
+        Seen memory s = run(encode(t, a, b));
+        assertTrue(s.noTrade, "no trade");
+        assertEq(s.reason, lean.UNSUPPORTED());
+    }
+
+    /// ETH reaches the executor only from WETH's withdraw and PoolManager's
+    /// take, and WETH9 pays with `transfer`'s 2,300 gas.
+    function testOnlyWethAndPoolManagerMaySendEth() public {
+        vm.deal(address(this), 3 ether);
+        (bool ok,) = address(lean).call{value: 1}("");
+        assertFalse(ok, "a stranger's ETH is refused");
+        vm.deal(WETH, 1e30);
+        vm.prank(WETH);
+        (ok,) = address(lean).call{value: 1, gas: 2_300}("");
+        assertTrue(ok, "WETH's, under transfer's stipend");
+        vm.prank(POOL_MANAGER);
+        (ok,) = address(lean).call{value: 1}("");
+        assertTrue(ok, "PoolManager's");
+    }
+
     function testAV4DeltaOfTheWrongSignReverts() public {
         (Hop3 memory a, Hop3 memory b,) = v4Route(WETH);
         manager.setFlipDelta(true);
@@ -437,14 +543,14 @@ contract DoubleVault3 {
     {
         LeanToken(tokens[0]).transfer(recipient, amounts[0]);
         uint256[] memory fees = new uint256[](1);
-        LeanExecutor3(recipient).receiveFlashLoan(tokens, amounts, fees, userData);
-        LeanExecutor3(recipient).receiveFlashLoan(tokens, amounts, fees, userData);
+        LeanExecutor3(payable(recipient)).receiveFlashLoan(tokens, amounts, fees, userData);
+        LeanExecutor3(payable(recipient)).receiveFlashLoan(tokens, amounts, fees, userData);
     }
 }
 
 /// A Balancer vault that, lending, calls the executor's unlock path instead.
 contract HostileVault3 {
     function flashLoan(address recipient, address[] memory, uint256[] memory, bytes memory userData) external {
-        LeanExecutor3(recipient).unlockCallback(userData);
+        LeanExecutor3(payable(recipient)).unlockCallback(userData);
     }
 }

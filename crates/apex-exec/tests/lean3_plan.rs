@@ -48,6 +48,7 @@ fn plan_of(c: &Value) -> Lean3Plan {
             Some(2) => Hop3Kind::AerodromeV2,
             Some(3) => Hop3Kind::UniswapV4,
             Some(4) => Hop3Kind::Slipstream,
+            Some(5) => Hop3Kind::UniswapV4Native,
             other => panic!("kind {other:?}"),
         },
         pool: h["pool"].as_str().unwrap().parse().unwrap(),
@@ -101,7 +102,7 @@ fn axis_v4_then_v3() -> Lean3Plan {
 fn every_fixture_plan_encodes_to_its_bytes() {
     let f = fixture();
     let names = f["names"].as_array().unwrap();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 7);
     for n in names {
         let c = &f["cases"][n.as_str().unwrap()];
         let bytes = encode_plan3(&plan_of(c)).unwrap_or_else(|e| panic!("{n}: {e}"));
@@ -129,6 +130,19 @@ fn a_v4_hop_needs_the_pool_manager_lender() {
     let mut p = axis_v4_then_v3();
     p.lender = Lean2Lender::Morpho;
     assert_eq!(encode_plan3(&p), Err(Lean3Error::V4NeedsPoolManager));
+}
+
+/// R60: a native-ETH v4 hop runs inside PoolManager's unlock too.
+#[test]
+fn a_native_v4_hop_needs_the_pool_manager_lender() {
+    let f = fixture();
+    let mut p = plan_of(&f["cases"]["weth_pool_manager_native_v3"]);
+    assert_eq!(p.hops[0].kind, Hop3Kind::UniswapV4Native);
+    assert!(encode_plan3(&p).is_ok());
+    for lender in [Lean2Lender::Morpho, Lean2Lender::Balancer] {
+        p.lender = lender;
+        assert_eq!(encode_plan3(&p), Err(Lean3Error::V4NeedsPoolManager));
+    }
 }
 
 #[test]

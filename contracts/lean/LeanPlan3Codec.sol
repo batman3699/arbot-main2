@@ -44,10 +44,10 @@ struct Plan3 {
 /// | 47     | 8    | l1Bound, wei |
 /// | 55     | 8    | minNet, in the start token |
 /// | 63     | 1    | maxSteps: 1 to 16 |
-/// | 64 + 49i | 1  | hop kind: 0 Uniswap v3, 1 PancakeSwap v3, 2 Aerodrome v2, 3 Uniswap v4, 4 Slipstream |
-/// | +1     | 20   | hop pool; for kind 3 the pool key's hooks |
+/// | 64 + 49i | 1  | hop kind: 0 Uniswap v3, 1 PancakeSwap v3, 2 Aerodrome v2, 3 Uniswap v4, 4 Slipstream, 5 Uniswap v4 with native ETH as currency0 (named WETH) |
+/// | +1     | 20   | hop pool; for kinds 3 and 5 the pool key's hooks |
 /// | +21    | 20   | hop tokenOut; tokenIn is the start for hop 0, hop 0's tokenOut for hop 1 |
-/// | +41    | 3    | fee, ppm, for kinds 0, 1 and 3 (the key's) |
+/// | +41    | 3    | fee, ppm, for kinds 0, 1, 3 and 5 (the key's) |
 /// | +44    | 3    | tickSpacing, two's complement |
 /// | +47    | 2    | crossGas: one tick crossed on this hop |
 ///
@@ -60,7 +60,8 @@ library LeanPlan3Codec {
     uint256 internal constant MAX_STEPS_LIMIT = 16;
 
     /// The plan, its shape checked: a lender, a start token and kinds the
-    /// executor has, a v4 hop only under PoolManager, and a step limit in range.
+    /// executor has, a v4 hop (kind 3 or 5) only under PoolManager, and a step
+    /// limit in range.
     function decode(bytes calldata p) internal pure returns (Plan3 memory plan) {
         if (p.length != LENGTH) revert BadPlan();
         plan.lender = uint8(p[0]);
@@ -80,7 +81,7 @@ library LeanPlan3Codec {
             uint256 o = HEADER + HOP * i;
             Hop3 memory h = plan.hops[i];
             h.kind = uint8(p[o]);
-            if (h.kind > 4 || (h.kind == 3 && plan.lender != 2)) revert BadPlan();
+            if (h.kind > 5 || ((h.kind == 3 || h.kind == 5) && plan.lender != 2)) revert BadPlan();
             h.pool = address(bytes20(p[o + 1:o + 21]));
             h.tokenOut = address(bytes20(p[o + 21:o + 41]));
             h.fee = uint24(bytes3(p[o + 41:o + 44]));

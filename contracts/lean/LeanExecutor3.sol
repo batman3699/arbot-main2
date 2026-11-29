@@ -25,6 +25,12 @@ interface IAeroSwap3 {
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
 }
 
+/// R60: Base's WETH9 predeploy. `withdraw` pays with `transfer`: 2,300 gas.
+interface IWeth3 {
+    function deposit() external payable;
+    function withdraw(uint256 wad) external;
+}
+
 interface IMorphoFlashLoan3 {
     function flashLoan(address token, uint256 assets, bytes calldata data) external;
 }
@@ -157,6 +163,13 @@ contract LeanExecutor3 {
         // Morpho Blue pulls its flash loan's repayment, in either start token.
         IERC20Min3(WETH).approve(MORPHO_BLUE, type(uint256).max);
         IERC20Min3(USDC).approve(MORPHO_BLUE, type(uint256).max);
+    }
+
+    /// R60: ETH comes only from WETH's `withdraw` and PoolManager's `take`,
+    /// and a trade wraps every wei of it before it ends. WETH9 sends with
+    /// `transfer`'s 2,300 gas: this reads no storage.
+    receive() external payable {
+        if (msg.sender != WETH && msg.sender != POOL_MANAGER) revert UnexpectedCallback();
     }
 
     /// The owner's stop, read by the runtime and by every trade.
@@ -318,6 +331,7 @@ contract LeanExecutor3 {
                 amountIn
             );
         }
+        if (h.kind == 5) return _v4NativeHop(h, tokenIn, amountIn);
         bool zeroForOne = tokenIn < h.tokenOut;
         if (h.kind == 2) {
             // Aerodrome v2: paid first, then asked for exactly what it quotes.
@@ -343,16 +357,44 @@ contract LeanExecutor3 {
     /// settled, its output taken. Returns what it paid out.
     function _v4Hop(PoolKey3 memory key, address tokenIn, uint256 amountIn) private returns (uint256 out) {
         bool zeroForOne = tokenIn == key.currency0;
+        uint256 paid;
+        (paid, out) = _v4Swap(key, zeroForOne, amountIn);
+        _settle(tokenIn, paid);
+        IPoolManager3(POOL_MANAGER).take(zeroForOne ? key.currency1 : key.currency0, address(this), out);
+    }
+
+    /// R60: one exact-input swap on a v4 pool whose currency0 is native ETH,
+    /// which the plan names WETH. Selling it, the WETH paid is unwrapped and
+    /// settled as ETH; buying it, the ETH taken is wrapped. So the trade holds
+    /// WETH on either side of the hop, as it does of any other.
+    function _v4NativeHop(Hop3 memory h, address tokenIn, uint256 amountIn) private returns (uint256 out) {
+        bool zeroForOne = tokenIn == WETH;
+        PoolKey3 memory key = PoolKey3(address(0), zeroForOne ? h.tokenOut : tokenIn, h.fee, h.tickSpacing, h.pool);
+        uint256 paid;
+        (paid, out) = _v4Swap(key, zeroForOne, amountIn);
+        if (zeroForOne) {
+            IWeth3(WETH).withdraw(paid);
+            // No currency is synced (each `_settle` clears it): ETH by value.
+            IPoolManager3(POOL_MANAGER).settle{value: paid}();
+            IPoolManager3(POOL_MANAGER).take(key.currency1, address(this), out);
+        } else {
+            _settle(tokenIn, paid);
+            IPoolManager3(POOL_MANAGER).take(address(0), address(this), out);
+            IWeth3(WETH).deposit{value: out}();
+        }
+    }
+
+    /// The swap, and what it owes and pays: an input owed and an output
+    /// credited, or `V4Delta`.
+    function _v4Swap(PoolKey3 memory key, bool zeroForOne, uint256 amountIn) private returns (uint256 paid, uint256 got) {
         int256 delta = IPoolManager3(POOL_MANAGER).swap(
             key, SwapParams3(zeroForOne, -int256(amountIn), zeroForOne ? MIN_LIMIT : MAX_LIMIT), ""
         );
         int128 amount0 = int128(delta >> 128);
         int128 amount1 = int128(delta);
-        (int128 paid, int128 got) = zeroForOne ? (amount0, amount1) : (amount1, amount0);
-        if (paid > 0 || got <= 0) revert V4Delta();
-        _settle(tokenIn, uint256(int256(-paid)));
-        out = uint256(int256(got));
-        IPoolManager3(POOL_MANAGER).take(zeroForOne ? key.currency1 : key.currency0, address(this), out);
+        (int128 owed, int128 credited) = zeroForOne ? (amount0, amount1) : (amount1, amount0);
+        if (owed > 0 || credited <= 0) revert V4Delta();
+        (paid, got) = (uint256(int256(-owed)), uint256(int256(credited)));
     }
 
     /// Pay PoolManager `amount` of `token` against what is owed it.

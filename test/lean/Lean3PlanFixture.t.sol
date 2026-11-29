@@ -30,7 +30,7 @@ contract Lean3PlanFixtureTest is Test {
 
     function testEveryFixturePlanDecodesToItsFields() public view {
         string[] memory names = vm.parseJsonStringArray(json, ".names");
-        assertEq(names.length, 6);
+        assertEq(names.length, 7);
         for (uint256 n; n < names.length; n++) {
             string memory c = string.concat(".cases.", names[n]);
             Plan3 memory p = codec.decode(vm.parseJsonBytes(json, string.concat(c, ".encoded")));
@@ -96,7 +96,21 @@ contract Lean3PlanFixtureTest is Test {
         p[1] = 0x02;
         expectBad(p);
         p = base();
-        p[64 + 49] = 0x05;
+        p[64 + 49] = 0x06;
+        expectBad(p);
+    }
+
+    /// R60: kind 5 is a v4 pool whose currency0 is native ETH: PoolManager's
+    /// loan only, as kind 3.
+    function testANativeV4HopDecodesUnderPoolManagerOnly() public {
+        bytes memory p = vm.parseJsonBytes(json, ".cases.usdc_pool_manager_v4_v3.encoded");
+        p[64] = 0x05;
+        Plan3 memory plan = codec.decode(p);
+        assertEq(plan.hops[0].kind, 5);
+        assertEq(plan.lender, 2);
+        p[0] = 0x01;
+        expectBad(p);
+        p[0] = 0x00;
         expectBad(p);
     }
 

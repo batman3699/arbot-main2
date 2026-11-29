@@ -54,7 +54,33 @@ fn v4_records_load_under_their_key_address() {
     let s = &specs[0];
     assert_eq!((s.venue, s.pool, s.fee_ppm), (Venue::UniswapV4, key_address(AXIS_POOL), 100));
     assert_eq!((s.token0, s.token1), (AXIS.parse().unwrap(), USDC.parse().unwrap()));
-    assert_eq!(s.v4, Some(V4Key { pool_id: AXIS_POOL, fee: 100, tick_spacing: 1, hooks: ALPHA }));
+    assert_eq!(s.v4, Some(V4Key { pool_id: AXIS_POOL, fee: 100, tick_spacing: 1, hooks: ALPHA, native: false }));
+}
+
+/// R60: a pool of native ETH loads with WETH in currency0's place, the
+/// book's name for it (the executor wraps and unwraps), and its key says so.
+#[test]
+fn a_native_eth_record_loads_as_weth_with_its_key_marked_native() {
+    let weth: Address = address!("4200000000000000000000000000000000000006");
+    let id = "0x2fbe93bf7177596c5d04675bdcef7bacaf98bd954dc26829fcda39f122239459";
+    let line = format!(
+        r#"{{"pool_id":"{id}","currency0":"0x0000000000000000000000000000000000000000","currency1":"{USDC}","fee":500,"tick_spacing":10,"hooks":"0x0000000000000000000000000000000000000000","hub_usd_liquidity":250000.0}}"#
+    );
+    let dir = inventory(&[], Some(&[line]));
+    let specs = load(dir.path(), filter(), &BTreeSet::new(), &allow_alpha()).unwrap();
+    assert_eq!(specs.len(), 1);
+    let s = &specs[0];
+    assert_eq!((s.token0, s.token1), (weth, USDC.parse().unwrap()), "ETH is named WETH");
+    let k = s.v4.unwrap();
+    assert!(k.native, "the key's currency0 is native ETH");
+    assert_eq!(s.pool, key_address(k.pool_id));
+}
+
+#[test]
+fn a_native_eth_record_against_weth_is_dropped() {
+    let line = r#"{"pool_id":"0x3333333333333333333333333333333333333333333333333333333333333333","currency0":"0x0000000000000000000000000000000000000000","currency1":"0x4200000000000000000000000000000000000006","fee":100,"tick_spacing":1,"hooks":"0x0000000000000000000000000000000000000000","hub_usd_liquidity":250000.0}"#;
+    let dir = inventory(&[], Some(&[line.to_string()]));
+    assert!(load(dir.path(), filter(), &BTreeSet::new(), &allow_alpha()).unwrap().is_empty());
 }
 
 #[test]

@@ -37,7 +37,7 @@ fn word_u(v: U256) -> [u8; 32] {
 }
 
 fn book() -> PoolBook {
-    let key = V4Key { pool_id: ID, fee: 100, tick_spacing: 1, hooks: Address::ZERO };
+    let key = V4Key { pool_id: ID, fee: 100, tick_spacing: 1, hooks: Address::ZERO, native: false };
     let snap = PoolSnapshot {
         spec: PoolSpec { pool: key_address(ID), venue: Venue::UniswapV4, token0: AXIS, token1: USDC, fee_ppm: 100, depth_usd: 1e6, v4: Some(key) },
         state: ClPoolState {

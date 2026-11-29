@@ -74,6 +74,7 @@ async fn snapshot(f: &Value) -> PoolSnapshot {
         fee: k["fee"].as_u64().unwrap() as u32,
         tick_spacing: k["tick_spacing"].as_i64().unwrap() as i32,
         hooks,
+        native: false,
     };
     assert_eq!(pool_id_of(c0, c1, &key), key.pool_id, "the recorded key is the pool's");
     let s0 = &f["slot0"];

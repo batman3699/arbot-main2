@@ -410,22 +410,38 @@ contract MockPoolManager3 is MockClEngine {
         return (int256(a0) << 128) | int256(uint256(uint128(a1)));
     }
 
+    /// R60: native ETH is `address(0)`, as v4-core's `sync` takes it: it
+    /// only resets the synced currency.
     function sync(address currency) external {
         synced = currency;
-        syncedReserves = LeanToken(currency).balanceOf(address(this));
+        syncedReserves = currency == address(0) ? 0 : LeanToken(currency).balanceOf(address(this));
     }
 
+    /// v4-core's `settle`: with no currency synced, native ETH is settled by
+    /// `msg.value`; with one, its balance's rise, and no ETH.
     function settle() external payable returns (uint256 paid) {
         if (!unlocked) revert ManagerLocked();
-        paid = LeanToken(synced).balanceOf(address(this)) - syncedReserves;
+        if (synced == address(0)) {
+            paid = msg.value;
+        } else {
+            require(msg.value == 0, "NonzeroNativeValue");
+            paid = LeanToken(synced).balanceOf(address(this)) - syncedReserves;
+        }
         _account(synced, int128(int256(paid)));
         synced = address(0);
     }
 
+    /// Native ETH goes out by a call with all the gas, as v4-core's
+    /// `CurrencyLibrary.transfer` sends it.
     function take(address currency, address to, uint256 amount) external {
         if (!unlocked) revert ManagerLocked();
         _account(currency, -int128(int256(amount)));
-        pay(currency, to, amount);
+        if (currency == address(0)) {
+            (bool ok,) = to.call{value: amount}("");
+            require(ok, "NativeTransferFailed");
+        } else {
+            pay(currency, to, amount);
+        }
     }
 
     function _account(address currency, int128 d) private {
@@ -435,5 +451,19 @@ contract MockPoolManager3 is MockClEngine {
         if (before == 0) nonzeroDeltas++;
         if (next == 0) nonzeroDeltas--;
         delta[currency] = next;
+    }
+}
+
+/// R60: WETH9 as Base's predeploy runs it: `withdraw` pays with `transfer`,
+/// 2,300 gas, so whatever receives it must be that cheap.
+contract MockWeth3 is LeanToken {
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 wad) external {
+        require(balanceOf[msg.sender] >= wad, "balance");
+        balanceOf[msg.sender] -= wad;
+        payable(msg.sender).transfer(wad);
     }
 }

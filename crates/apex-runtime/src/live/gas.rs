@@ -205,6 +205,15 @@ pub const ZERO_SLOT_PREMIUM: u64 = 17_100;
 /// be written from zero, and an arm cannot know which, so it counts the dearer.
 pub const PROTOCOL_FEE_WRITE: u64 = 5_000 + ZERO_SLOT_PREMIUM;
 
+/// R60: what a native-ETH v4 leg adds to `LEAN.hop.uniswap_v4`'s ERC-20
+/// settle and take, from `test/fork/LeanExecutor3NativeFork.t.sol` at block
+/// 63,570,000 (route #36, ETH/cbBTC). Selling ETH: WETH's `withdraw` 9,193
+/// (the executor's `receive` 129) and `settle{value}` 1,273, at most an ERC-20
+/// leg's sync, transfer and settle. Buying it: `take` 8,314 and `deposit`
+/// 21,802, 827 over WETH's own `take` of 29,289. Rounded up for the cold
+/// cases a fork run's warm slots hide.
+pub const NATIVE_WRAP: u64 = 5_000;
+
 /// **Measured on Base, 2026-10-04** (blocks 52,155,662 and 52,155,833): the
 /// deployed executor's `startV2`, simulated by `eth_simulateV1` over every
 /// cycle of the live universe after a whale moved one of its pools — all three

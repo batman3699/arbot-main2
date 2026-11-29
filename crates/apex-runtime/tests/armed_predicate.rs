@@ -287,7 +287,7 @@ fn v4_pool(tick: i32) -> PoolSnapshot {
     p.spec.token0 = AXIS;
     // AXIS is worth ~5e-7 USDC a unit: a few ticks move ~1e21 of it.
     p.state.balance0 = Some(U256::exp10(30));
-    p.spec.v4 = Some(V4Key { pool_id: AXIS_POOL, fee: 100, tick_spacing: 1, hooks: address!("b0b24b89db0dafbe43c5b40226b63a179f592880") });
+    p.spec.v4 = Some(V4Key { pool_id: AXIS_POOL, fee: 100, tick_spacing: 1, hooks: address!("b0b24b89db0dafbe43c5b40226b63a179f592880"), native: false });
     p.factory = POOL_MANAGER;
     p
 }

@@ -21,10 +21,10 @@
 //! | 47     | 8    | l1Bound, wei |
 //! | 55     | 8    | minNet, in the start token |
 //! | 63     | 1    | maxSteps: 1 to 16 |
-//! | 64 + 49i | 1  | hop kind: 0 Uniswap v3, 1 PancakeSwap v3, 2 Aerodrome v2, 3 Uniswap v4, 4 Slipstream |
-//! | +1     | 20   | hop pool; for kind 3 the pool key's hooks |
+//! | 64 + 49i | 1  | hop kind: 0 Uniswap v3, 1 PancakeSwap v3, 2 Aerodrome v2, 3 Uniswap v4, 4 Slipstream, 5 Uniswap v4 with native ETH (named WETH) |
+//! | +1     | 20   | hop pool; for kinds 3 and 5 the pool key's hooks |
 //! | +21    | 20   | hop token out (in: the start for hop 0, else hop 0's out) |
-//! | +41    | 3    | fee, ppm: the pool's for kinds 0 and 1, the key's for 3; read at execution for 2 and 4 |
+//! | +41    | 3    | fee, ppm: the pool's for kinds 0 and 1, the key's for 3 and 5; read at execution for 2 and 4 |
 //! | +44    | 3    | tick spacing, two's complement; unused for kind 2 |
 //! | +47    | 2    | crossGas: one tick crossed on this hop |
 
@@ -52,12 +52,22 @@ pub enum Hop3Kind {
     /// Both Slipstream factories: `uniswapV3SwapCallback`, its fee read with
     /// `fee()` at execution.
     Slipstream = 4,
+    /// R60: a v4 pool whose currency0 is native ETH. The plan names ETH as
+    /// WETH, which the executor unwraps to pay the pool and wraps when paid.
+    UniswapV4Native = 5,
+}
+
+impl Hop3Kind {
+    /// Swapped inside PoolManager's unlock: kinds 3 and 5.
+    pub const fn is_v4(self) -> bool {
+        matches!(self, Self::UniswapV4 | Self::UniswapV4Native)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lean3Hop {
     pub kind: Hop3Kind,
-    /// For kind 3, the pool key's hooks.
+    /// For kinds 3 and 5, the pool key's hooks.
     pub pool: Address,
     pub token_out: Address,
     /// 24 bits.
@@ -138,7 +148,7 @@ pub fn encode_plan3(plan: &Lean3Plan) -> Result<Vec<u8>, Lean3Error> {
     out.extend_from_slice(&plan.min_net.to_be_bytes());
     out.push(plan.max_steps);
     for (i, h) in plan.hops.iter().enumerate() {
-        if h.kind == Hop3Kind::UniswapV4 && plan.lender != Lean2Lender::PoolManager {
+        if h.kind.is_v4() && plan.lender != Lean2Lender::PoolManager {
             return Err(Lean3Error::V4NeedsPoolManager);
         }
         if h.fee >= 1 << 24 || !(-(1 << 23)..1 << 23).contains(&h.tick_spacing) {

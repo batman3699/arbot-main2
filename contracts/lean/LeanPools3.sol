@@ -20,7 +20,7 @@ struct Leg {
     uint8 kind;
     address pool;
     bool zeroForOne;
-    /// v4 only: the pool's state slot in PoolManager.
+    /// v4 only (kinds 3 and 5): the pool's state slot in PoolManager.
     bytes32 state;
     uint160 sqrtP;
     uint128 liquidity;
@@ -67,6 +67,7 @@ interface IAeroFactory3 {
 /// Uniswap's has a fee), and a typed call reverts on the others.
 library LeanPools3 {
     address internal constant POOL_MANAGER = 0x498581fF718922c3f8e6A244956aF099B2652b2b;
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
     uint256 internal constant MAX_BOUNDS = 18;
     /// A v4 hook that returns a swap delta changes what the swap pays.
     uint160 internal constant DELTA_HOOK_BITS = (1 << 3) | (1 << 2);
@@ -87,9 +88,19 @@ library LeanPools3 {
             leg.feePpm = uint24(IAeroFactory3(IAeroPool3(hop.pool).factory()).getFee(hop.pool, false) * 100);
             return r0 != 0 && r1 != 0;
         }
-        if (hop.kind == 3) {
+        if (isV4(hop.kind)) {
             if (uint160(hop.pool) & DELTA_HOOK_BITS != 0 || hop.fee & DYNAMIC_FEE != 0) return false;
-            (address c0, address c1) = leg.zeroForOne ? (tokenIn, hop.tokenOut) : (hop.tokenOut, tokenIn);
+            address c0;
+            address c1;
+            if (hop.kind == 5) {
+                // R60: native ETH, `address(0)`, is always currency0; the plan
+                // names it WETH, which the executor unwraps and wraps.
+                if (tokenIn != WETH && hop.tokenOut != WETH) return false;
+                leg.zeroForOne = tokenIn == WETH;
+                (c0, c1) = (address(0), leg.zeroForOne ? hop.tokenOut : tokenIn);
+            } else {
+                (c0, c1) = leg.zeroForOne ? (tokenIn, hop.tokenOut) : (hop.tokenOut, tokenIn);
+            }
             bytes32 id = keccak256(abi.encode(c0, c1, hop.fee, hop.tickSpacing, hop.pool));
             leg.state = keccak256(abi.encode(id, uint256(6)));
             uint256 word = uint256(IExtsload3(POOL_MANAGER).extsload(leg.state));
@@ -105,6 +116,12 @@ library LeanPools3 {
             leg.feePpm = hop.kind == 4 ? IClViews3(hop.pool).fee() : hop.fee;
         }
         return leg.liquidity != 0 && leg.sqrtP != 0;
+    }
+
+    /// A Uniswap v4 pool, read through PoolManager: kind 3, or 5 (R60) with
+    /// native ETH as its currency0.
+    function isV4(uint8 kind) internal pure returns (bool) {
+        return kind == 3 || kind == 5;
     }
 
     /// Append the boundary after the last one found: v3's
@@ -150,7 +167,7 @@ library LeanPools3 {
         Bound memory b = leg.bounds[i];
         if (!b.initialized) return 0;
         if (!b.netRead) {
-            if (leg.kind == 3) {
+            if (isV4(leg.kind)) {
                 bytes32 slot = keccak256(abi.encode(int256(b.tick), uint256(leg.state) + 4));
                 b.net = int128(int256(uint256(IExtsload3(POOL_MANAGER).extsload(slot)) >> 128));
             } else {
@@ -174,7 +191,7 @@ library LeanPools3 {
 
     function _word(Leg memory leg, int16 wordPos) private view returns (uint256) {
         if (!leg.wordRead || leg.wordPos != wordPos) {
-            if (leg.kind == 3) {
+            if (isV4(leg.kind)) {
                 bytes32 slot = keccak256(abi.encode(int256(wordPos), uint256(leg.state) + 5));
                 leg.word = uint256(IExtsload3(POOL_MANAGER).extsload(slot));
             } else {

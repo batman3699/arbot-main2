@@ -37,6 +37,8 @@ pub mod selector {
     pub const DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67];
     /// `balanceOf(address)`
     pub const BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
+    /// Multicall3's `getEthBalance(address)` (R60): an account's native ETH.
+    pub const GET_ETH_BALANCE: [u8; 4] = [0x4d, 0x23, 0x01, 0xcc];
     /// `executors(address)`: whether the executor lets an address trade (R28).
     pub const EXECUTORS: [u8; 4] = [0x9a, 0xc2, 0xa0, 0x11];
     /// `isCircuitOpen()`: the owner's on-chain stop (R28).

@@ -147,7 +147,9 @@ pub fn lean3_hop(leg: &Leg, spacing: i32, cross_gas: u64) -> Result<apex_exec::l
         Venue::AerodromeV2 => (Hop3Kind::AerodromeV2, leg.pool, 0, 0),
         Venue::UniswapV4 => {
             let k = leg.v4.ok_or_else(|| format!("the v4 pool {:#x} has no key", leg.pool))?;
-            (Hop3Kind::UniswapV4, k.hooks, k.fee, k.tick_spacing)
+            // R60: native ETH, named WETH in the plan, is unwrapped and wrapped.
+            let kind = if k.native { Hop3Kind::UniswapV4Native } else { Hop3Kind::UniswapV4 };
+            (kind, k.hooks, k.fee, k.tick_spacing)
         }
     };
     Ok(Lean3Hop { kind, pool, token_out: leg.token_out, fee, tick_spacing, cross_gas })
@@ -163,6 +165,10 @@ pub fn lean2_hop(leg: &Leg, quote: U256, min_out: U256) -> Result<apex_exec::lea
         Venue::AerodromeV2 => (Hop2Kind::AerodromeV2, quote, None),
         Venue::UniswapV4 => {
             let k = leg.v4.ok_or_else(|| format!("the v4 pool {:#x} has no key", leg.pool))?;
+            // R60: its key would name WETH, another pool or none.
+            if k.native {
+                return Err(format!("the v4 pool {:#x} is native ETH's: only LeanExecutor3 wraps it", leg.pool));
+            }
             (Hop2Kind::UniswapV4, min_out, Some(V4HopKey { fee: k.fee, tick_spacing: k.tick_spacing, hooks: k.hooks }))
         }
     };
