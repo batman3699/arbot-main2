@@ -472,14 +472,16 @@ fn the_shipped_canary_config_parses() {
     assert_eq!(live.keys_file, std::path::PathBuf::from("var/armed/armed.keys"));
     let sz = a.sized.as_ref().expect("armed.sized");
     assert_eq!(sz.mode, apex_runtime::shadow::config::ArmedMode::Shadow);
-    assert_eq!(sz.max_senders, 8);
+    // Plan step 9's first tranche (the operator, 2026-11-29): three senders,
+    // funded under 1 ETH for a hooked route's gas limit at 150 gwei.
+    assert_eq!(sz.max_senders, 3);
     assert_eq!(sz.tiers.iter().map(|t| t.senders).sum::<usize>(), sz.max_senders, "the spike tiers hold every sender");
     assert_eq!(sz.live_ledger.as_deref(), Some(std::path::Path::new("var/armed/armed-live-sized.jsonl")));
-    // R57.1/R57.2 (the operator, 2026-11-29): 45% of the net a fire is
-    // expected to open, under 300 and 500 gwei, on a 0.4 ETH day's budget.
-    assert_eq!(sz.daily_loss_budget_wei, Some(400_000_000_000_000_000));
+    // R57.1 (the operator, 2026-11-29): 45% of the net a fire is expected to
+    // open; the tranche's one tier under 150 gwei, on a 1.0 ETH day's budget.
+    assert_eq!(sz.daily_loss_budget_wei, Some(1_000_000_000_000_000_000));
     let tiers: Vec<_> = sz.spike_tiers(a).iter().map(|t| (t.least_net_wei, t.bid_share_bps, t.cap_wei_per_gas, t.senders)).collect();
-    assert_eq!(tiers, [(47_000_000_000_000_000, 4_500, 300_000_000_000, 6), (470_000_000_000_000_000, 4_500, 500_000_000_000, 2)]);
+    assert_eq!(tiers, [(47_000_000_000_000_000, 4_500, 150_000_000_000, 3)]);
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's
@@ -1198,11 +1200,13 @@ fn both_lanes_send_only_with_the_sized_lane_on_its_spike_tiers_alone() {
     refused(format!("{ledger}{}", tiers(5)), "both live");
     refused(ledger.to_string(), "both live");
     refused(format!("    live_ledger: var/apex/armed-live.jsonl\n{}", tiers(6)), "armed.live.ledger");
-    // R57.2: the lane's own ceiling is 0.5 ETH a day; armed's stays 0.1.
-    let most = ShadowConfig::canary_from_yaml_str(&with(&sized(&format!("{ledger}    daily_loss_budget_wei: 500000000000000000\n{}", tiers(6)))), &e)
-        .expect("0.5 ETH: the lane's own ceiling");
-    assert_eq!(most.sized_budget_wei(), 500_000_000_000_000_000);
-    refused(format!("{ledger}    daily_loss_budget_wei: 500000000000000001\n{}", tiers(6)), "armed.sized.daily_loss_budget_wei");
+    // R57.2: the lane's own ceiling, 1.5 ETH a day since plan step 9 (the
+    // operator chose a 1.0 ETH budget for 24 senders' pending arms); armed's
+    // stays 0.1.
+    let most = ShadowConfig::canary_from_yaml_str(&with(&sized(&format!("{ledger}    daily_loss_budget_wei: 1500000000000000000\n{}", tiers(6)))), &e)
+        .expect("1.5 ETH: the lane's own ceiling");
+    assert_eq!(most.sized_budget_wei(), 1_500_000_000_000_000_000);
+    refused(format!("{ledger}    daily_loss_budget_wei: 1500000000000000001\n{}", tiers(6)), "armed.sized.daily_loss_budget_wei");
     refused(format!("{ledger}    daily_loss_budget_wei: 0\n{}", tiers(6)), "armed.sized.daily_loss_budget_wei");
 
     // One lane live: nothing sends beside it.

@@ -1050,6 +1050,63 @@ once when it clears.
 - **Cost.** About US$1.50 a month: three custom metrics, three alarms, and
   about 22,000 PutMetricData calls.
 
+### h. Plan steps 9 and 12: the deploy, 24 senders, a first tranche (the operator, 2026-11-29)
+
+The owner deploys R60's `LeanExecutor3` (R51 and R60 in one), authorizes all
+24 senders of `armed24.keys` on it in one transaction, and funds a first
+tranche of three. R39 is retired: its 16 senders move to the sized lane.
+
+- **Why three senders at 150 gwei.** The float is under 1 ETH. A sender must
+  hold its arm's gas limit times its cap (§6b), and 91% of the next-day $50+
+  value the three best routes held (11-07..27, ranked on each day's trailing
+  week) was on routes with one hooked pool: 2.2M gas at 16 steps. At 150
+  gwei that is 0.3295 ETH a sender with the reserves; funded 0.331 ETH, the
+  three hold 0.993 ETH. Three senders covered $8.5k a week, and a 45% bid
+  under 150 gwei outbid 55% of the $50+ winners' value on our routes (75%
+  at 200, 82% at 300): about $4.7k a week winnable, more than two senders at
+  200 gwei ($3.6k) or one at 300 ($2.3k). A route with two hooked pools
+  (2.6M) is skipped as `balance`.
+- **Why the budget rose.** A pending spike arm holds a NoTrade's cost; 24
+  senders' pending arms hold about 0.9 ETH, so the lane's day's budget is 1.0
+  ETH under a ceiling of 1.5 (`SIZED_DAILY_LOSS_CEILING_WEI`). The tranche's
+  three never reach it; the float bounds what they can lose before a refill.
+- **Bids are the senders' own ETH.** The chain admits a transaction only if
+  its sender holds gas limit times fee per gas before it runs; a flash loan
+  exists only inside it. A landed trade's floor charges its gas to the trade,
+  and its profit goes to the owner, who refills the senders.
+
+In order, the owner (each `forge script` first as a dry run, then with
+`--broadcast --interactive`; the owner wallet needs about 1 ETH first):
+
+1. Deploy, from a clean build of the script alone:
+   ```
+   forge clean && forge build script/DeployLeanExecutor3.s.sol
+   forge script script/DeployLeanExecutor3.s.sol --sig "run(address,address)" \
+     0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 \
+     --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+   ```
+   It must print the code hash `0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995`,
+   the shipped `code_hash`. The dry run of 2026-11-29 deployed to
+   `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847` (the owner's next nonce);
+   both sender files name that address, and are corrected first if the
+   broadcast prints another. Like every real sender list they are the
+   operator's working tree's, not git's (`ops/armed-senders.example.json`
+   and `-tranche.example.json` have their shape).
+2. The host's config takes the address, with `runtime_code` gone (a deploy of
+   that revision): the shadow then judges the chain's code.
+3. Authorize the 24: `forge script script/AuthorizeArmedSenders.s.sol --sig
+   "runBatchFrom(string)" ops/armed-senders-le3.json` (same `--rpc-url` and
+   `--sender`). That file has no `amount_wei`, so it funds nothing.
+4. Fund the tranche: `forge script script/FundArmedSenders.s.sol --sig
+   "runFrom(string)" ops/armed-senders-t1.json`: three senders to 0.331 ETH
+   (the script refuses more than 0.35 a sender).
+5. Going live is plan step 13, its own yes: `armed.mode: shadow` (R39 off),
+   `armed.sized.mode: live`, a key file of exactly the three funded keys (the
+   first three of `armed-spike.keys`), the kill file removed, and a restart.
+
+Rollback: `armed.sized.mode: shadow` and a restart; the owner can revoke any
+sender with `setExecutors(..., false)` or trip the circuit.
+
 ## 7. R44: Slipstream's third factory
 
 Aerodrome's third Slipstream factory, `0x9CB220581b91b0C83223012FE69688b92aD07a76`

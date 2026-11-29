@@ -586,10 +586,11 @@ const fn twelve_thousand_usdc() -> u128 {
 pub const MAX_SIZE_USDC_CEILING: u128 = 100_000_000_000;
 
 /// R57.2: the sized lane's own day's loss ceiling, above `armed`'s 0.1 ETH. At
-/// 300 and 500 gwei its eight pending spike arms hold up to about 0.3 ETH of
-/// NoTrade reserve. The operator's choice, 2026-11-29; R39's lane keeps
-/// `ARMED_CAPS`'s.
-pub const SIZED_DAILY_LOSS_CEILING_WEI: u128 = 500_000_000_000_000_000;
+/// 300 and 500 gwei its eight pending spike arms held up to about 0.3 ETH of
+/// NoTrade reserve. Plan step 9 (the operator, 2026-11-29): 1.5 ETH, over a
+/// 1.0 ETH budget that holds 24 senders' pending arms (about 0.9 ETH). R39's
+/// lane keeps `ARMED_CAPS`'s.
+pub const SIZED_DAILY_LOSS_CEILING_WEI: u128 = 1_500_000_000_000_000_000;
 
 const fn fifty_microeth() -> u128 {
     50_000_000_000_000

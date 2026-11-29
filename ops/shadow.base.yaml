@@ -118,12 +118,20 @@ armed:
     # lane, and the ordinary tier 2 armed at 5 to 10 gwei).
     max_senders: 24
     reserve: no_trade
-    daily_loss_budget_wei: 400000000000000000  # 0.4 ETH (R57.2), the spike tiers': the eight hold up to about 0.3 pending
+    daily_loss_budget_wei: 1000000000000000000  # 1.0 ETH (plan step 9, the operator): 24 senders' pending arms hold about 0.9
     tiers:
+      # Plan step 9's first tranche (the operator, 2026-11-29): one tier of
+      # three senders under 150 gwei, each funded 0.331 ETH (under 1 ETH in
+      # all) for a route with one hooked pool, 2.2M gas at 16 steps: 91% of
+      # the value the three best routes held, 11-07..27 out of sample. At 150
+      # gwei a 45% bid outbid 55% of the $50+ winners on our routes; at 300,
+      # 82% (ARMED.md §6h). R57.2's two tiers (6 at 300, 2 at 500 gwei) wait
+      # for more float. A route with two hooked pools (2.6M) is skipped as
+      # `balance`.
       - least_net_wei: 47000000000000000
         bid_share_bps: 4500
-        max_priority_wei_per_gas: 300000000000     # 300 gwei
-        senders: 6
+        max_priority_wei_per_gas: 150000000000     # 150 gwei
+        senders: 3
         # 18 WETH: a first setting, and the most whole WETH a 64-bit integer
         # holds, which this file's generic readers need. `beyond_cap_usd` in
         # the verdicts says what it leaves.
@@ -132,13 +140,6 @@ armed:
         # R57.3: the executor's sixteen steps. On 11-21 three of the four
         # spike fires stopped at the lane's eight: $1,970 traded, $2,438
         # beyond the steps, $259 beyond the size caps.
-        max_steps: 16
-      - least_net_wei: 470000000000000000
-        bid_share_bps: 4500
-        max_priority_wei_per_gas: 500000000000     # 500 gwei
-        senders: 2
-        max_size_wei: 18000000000000000000
-        max_size_usdc: 100000000000
         max_steps: 16
   max_size_usdc: 12000000000                 # 12,000 USDC, about max_size_wei's 5 WETH
   # R37: armed-eval simulates this many fires a run (an even sample, every

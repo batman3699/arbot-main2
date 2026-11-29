@@ -141,27 +141,36 @@ armed:
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
-    # R43: tiers for large moves. Live, the lane is its eight spike senders
-    # alone (no ordinary slots): slots 0-5 wait for a net of 0.047 ETH, slots
-    # 6-7 for 0.47 ETH. R57.1/R57.2 (the operator, 2026-11-29): each tips 45%
+    # R43: tiers for large moves. Live, the lane is its spike senders alone
+    # (no ordinary slots). R57.1 (the operator, 2026-11-29): a tier tips 45%
     # of the net a fire there is expected to open (the trigger's move record,
-    # one to eight times the threshold's move), under 300 and 500 gwei. On
-    # 11-21 all four spike fires lost to same-block rivals bidding 102 to 231
-    # gwei; the arms bid 9 to 67, a quarter or a fifth of the least net. A
-    # sender is funded for its cap at its arm's gas limit, the route's own at
-    # the tiers' 16 steps (R57, R57.3): about 0.47 and 0.78 ETH on Uniswap
-    # with PancakeSwap, 0.66 and 1.10 ETH on a hooked pool (ARMED.md §6b). A pending spike arm
-    # holds a NoTrade's cost of the lane's own day's budget; a fire that finds
-    # no paying size returns without trading and still pays its gas at its
-    # bid (about 0.03 ETH at 300 gwei, 0.05 at 500), which this budget caps.
-    max_senders: 8
+    # one to eight times the threshold's move), under its cap. On 11-21 all
+    # four spike fires lost to same-block rivals bidding 102 to 231 gwei; the
+    # arms bid 9 to 67. A sender is funded for its cap at its arm's gas limit,
+    # the route's own at 16 steps (R57, R57.3; ARMED.md §6b). Plan step 9's
+    # first tranche (the operator, 2026-11-29): three senders, the first three
+    # of ops/armed-senders-spike.json, each 0.331 ETH for a hooked route at
+    # 150 gwei; all 24 of armed24.keys are authorized on the deployed
+    # LeanExecutor3, the rest funded later (§6h). A pending spike arm holds a
+    # NoTrade's cost of the lane's own day's budget; a fire that finds no
+    # paying size returns without trading and still pays its gas at its bid
+    # (about 0.015-0.06 ETH at 150 gwei), which this budget caps.
+    max_senders: 3
     reserve: no_trade
-    daily_loss_budget_wei: 400000000000000000  # 0.4 ETH (R57.2), the spike tiers': the eight hold up to about 0.3 pending
+    daily_loss_budget_wei: 1000000000000000000  # 1.0 ETH (plan step 9, the operator): 24 senders' pending arms hold about 0.9
     tiers:
+      # Plan step 9's first tranche (the operator, 2026-11-29): one tier of
+      # three senders under 150 gwei, each funded 0.331 ETH (under 1 ETH in
+      # all) for a route with one hooked pool, 2.2M gas at 16 steps: 91% of
+      # the value the three best routes held, 11-07..27 out of sample. At 150
+      # gwei a 45% bid outbid 55% of the $50+ winners on our routes; at 300,
+      # 82% (ARMED.md §6h). R57.2's two tiers (6 at 300, 2 at 500 gwei) wait
+      # for more float. A route with two hooked pools (2.6M) is skipped as
+      # `balance`.
       - least_net_wei: 47000000000000000
         bid_share_bps: 4500
-        max_priority_wei_per_gas: 300000000000     # 300 gwei
-        senders: 6
+        max_priority_wei_per_gas: 150000000000     # 150 gwei
+        senders: 3
         # 18 WETH: a first setting, and the most whole WETH a 64-bit integer
         # holds, which this file's generic readers need. `beyond_cap_usd` in
         # the verdicts says what it leaves.
@@ -170,13 +179,6 @@ armed:
         # R57.3: the executor's sixteen steps. On 11-21 three of the four
         # spike fires stopped at the lane's eight: $1,970 traded, $2,438
         # beyond the steps, $259 beyond the size caps.
-        max_steps: 16
-      - least_net_wei: 470000000000000000
-        bid_share_bps: 4500
-        max_priority_wei_per_gas: 500000000000     # 500 gwei
-        senders: 2
-        max_size_wei: 18000000000000000000
-        max_size_usdc: 100000000000
         max_steps: 16
   max_size_usdc: 12000000000                 # 12,000 USDC, about max_size_wei's 5 WETH
   # R37: armed-eval simulates this many fires a run (an even sample, every

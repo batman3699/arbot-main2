@@ -31,6 +31,22 @@ contract FundArmedSendersTest is Test {
         script.runFrom(SENDERS);
         assertEq(DEFAULT_SENDER.balance, left, "a second run sends nothing");
     }
+
+    /// Plan step 9's first tranche (the operator, 2026-11-29): three spike
+    /// senders at 0.331 ETH, a hooked route's 2.2M gas at 150 gwei with the
+    /// reserves. Over R43's 0.2 ETH guard, under its 0.35. The tranche's own
+    /// file, like every real sender list, stays out of git; this one has its
+    /// shape and amount.
+    function test_funds_the_first_tranche_to_a_hooked_routes_gas_limit() public {
+        vm.deal(DEFAULT_SENDER, 2 ether);
+        new FundArmedSenders().runFrom("ops/armed-senders-tranche.example.json");
+        address[] memory senders = vm.parseJsonAddressArray(vm.readFile("ops/armed-senders-tranche.example.json"), ".senders");
+        assertEq(senders.length, 3);
+        for (uint256 i; i < senders.length; ++i) {
+            assertEq(senders[i].balance, 0.331 ether);
+        }
+        assertEq(DEFAULT_SENDER.balance, 2 ether - 3 * 0.331 ether, "under 1 ETH in all");
+    }
 }
 
 /// R40.1: the batch path sets every sender in one `setExecutors` call on

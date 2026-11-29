@@ -15,8 +15,10 @@ import {Script, console2} from "forge-std/Script.sol";
 /// `forge script` refuses an overloaded `run`.)
 contract FundArmedSenders is Script {
     /// A slipped decimal point stops here: no sender holds more. R43: a
-    /// 157 gwei spike sender needs about 0.1575 ETH (ops/host/ARMED.md §6b).
-    uint256 constant MOST = 0.2 ether;
+    /// 157 gwei spike sender needed about 0.1575 ETH. Plan step 9's first
+    /// tranche: 0.331 ETH, a hooked route's 2.2M gas at 150 gwei
+    /// (ops/host/ARMED.md §6h).
+    uint256 constant MOST = 0.35 ether;
 
     function run() external {
         _run("ops/armed-senders.json");
@@ -32,7 +34,7 @@ contract FundArmedSenders is Script {
         address[] memory senders = vm.parseJsonAddressArray(json, ".senders");
         uint256 amount = vm.parseUint(vm.parseJsonString(json, ".amount_wei"));
         require(senders.length > 0, "no senders");
-        require(amount > 0 && amount <= MOST, "amount_wei is 1 wei to 0.2 ETH");
+        require(amount > 0 && amount <= MOST, "amount_wei is 1 wei to 0.35 ETH");
         uint256 total;
         vm.startBroadcast();
         for (uint256 i; i < senders.length; ++i) {
