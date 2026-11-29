@@ -128,15 +128,18 @@ armed:
   # R60 (2026-11-29, plan step 10): the revision also trades v4 pools of
   # native ETH (hop kind 5, §5e); R51's code was never deployed, so the
   # owner's one deploy carries both.
+  # R62 (2026-11-29): the owner deployed it (tx 0x8957ed25…b96d, block
+  # 63,697,396), so the address is the deployed one and runtime_code is
+  # gone: the boot reads its code from the chain and checks it hashes to
+  # code_hash, and live no longer refuses the lane on runtime_code.
   sized:
     mode: shadow
     ledger: var/apex/armed-sized.jsonl
     verdicts: var/apex/armed-sized-verdicts.jsonl
     live_ledger: var/armed/armed-live-sized.jsonl
     executor3:
-      address: "0x00000000000000000000000000000000000e3e03"
+      address: "0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"
       code_hash: "0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"
-      runtime_code: var/armed/LeanExecutor3.runtime.hex
     # R39 on chain, 2026-10-29 18:23 to 11-03 08:15 UTC: 1 revert in 325
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.

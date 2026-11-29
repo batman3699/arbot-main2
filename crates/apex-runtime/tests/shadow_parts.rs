@@ -485,26 +485,33 @@ fn the_shipped_canary_config_parses() {
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's
-    // revision, which composes a v4 pool's protocol fee, before the owner
-    // deploys it: the placeholder address and its runtime code, as before
-    // R43's deploy, in the evaluator's file too. R43's deployed LeanExecutor3
-    // (0xf7E3…17Da) refuses those pools, so the lane no longer names it.
-    // R60: the revision also trades native-ETH v4 pools (hop kind 5).
-    assert_eq!(sz.executor3.address, address!("00000000000000000000000000000000000e3e03"));
-    assert_eq!(sz.executor3.code_hash, b256!("0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"));
-    assert_eq!(sz.executor3.runtime_code.as_deref(), Some(std::path::Path::new("var/armed/LeanExecutor3.runtime.hex")));
+    // revision, which composes a v4 pool's protocol fee; R43's deployed
+    // LeanExecutor3 (0xf7E3…17Da) refuses those pools, so the lane no longer
+    // names it. R60: the revision also trades native-ETH v4 pools (hop kind
+    // 5). R62: the owner deployed the revision (2026-11-29, block
+    // 63,697,396, nonce 112): its address, and no pre-deploy runtime_code, in
+    // the evaluator's file too.
+    assert_eq!(sz.executor3.address, address!("840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"), "the owner's deploy, nonce 112");
+    assert_eq!(sz.executor3.code_hash, b256!("0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"), "the deployed code's");
+    assert_eq!(sz.executor3.runtime_code, None, "deployed: the boot reads the chain's code");
     // Everything else is the shadow's.
     let shadow = ShadowConfig::load(&path.replace("canary", "shadow"), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!((c.executor, c.universe), (shadow.executor, shadow.universe));
     assert_eq!(shadow.armed.sized.as_ref().map(|s| &s.executor3), Some(&sz.executor3), "the evaluator simulates the same code");
-    // Live refuses runtime_code: going live waits for the owner's deploy
-    // (ARMED.md §5c).
+    // Deployed, the lane may go live (plan step 13, its own yes); a copy that
+    // still carried the pre-deploy runtime_code is refused (ARMED.md §5c).
     let text = std::fs::read_to_string(&path).unwrap();
     let live = text.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
     assert_ne!(live, text);
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
-    std::fs::write(&at, live).unwrap();
+    std::fs::write(&at, &live).unwrap();
+    let went = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(went.armed.sized.as_ref().map(|s| s.mode), Some(apex_runtime::shadow::config::ArmedMode::Live));
+    let hash_line = "      code_hash: \"0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995\"\n";
+    let pre_deploy = live.replacen(hash_line, &format!("{hash_line}      runtime_code: var/armed/LeanExecutor3.runtime.hex\n"), 1);
+    assert_ne!(pre_deploy, live);
+    std::fs::write(&at, pre_deploy).unwrap();
     let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap_err();
     assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("runtime_code")), "{refused:?}");
 }

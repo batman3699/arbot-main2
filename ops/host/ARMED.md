@@ -1092,8 +1092,14 @@ In order, the owner (each `forge script` first as a dry run, then with
    broadcast prints another. Like every real sender list they are the
    operator's working tree's, not git's (`ops/armed-senders.example.json`
    and `-tranche.example.json` have their shape).
+   **Done 2026-11-29 05:23 UTC:** `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847`,
+   tx `0x8957ed259e52c7362eda30dc0f05bc68dedb148088cecd2ca93a3d523ea8b96d`,
+   block 63,697,396 (nonce 112, 0.000025 ETH). On chain its runtime hashes to
+   the code hash above, `owner` and `profitRecipient` are the owner, and the
+   trader `0xCB43…6595` is an executor.
 2. The host's config takes the address, with `runtime_code` gone (a deploy of
-   that revision): the shadow then judges the chain's code.
+   that revision): the shadow then judges the chain's code. R62 is that
+   revision; `ops/host/deploy.sh` then packages no `LeanExecutor3.runtime.hex`.
 3. Authorize the 24: `forge script script/AuthorizeArmedSenders.s.sol --sig
    "runBatchFrom(string)" ops/armed-senders-le3.json` (same `--rpc-url` and
    `--sender`). That file has no `amount_wei`, so it funds nothing.

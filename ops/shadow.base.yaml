@@ -94,10 +94,11 @@ armed:
     verdicts: var/apex/armed-sized-verdicts.jsonl
     # R51: LeanExecutor3's revision, which composes a v4 pool's protocol fee,
     # as the canary's sized lane names it; R60: and trades native-ETH v4 pools.
+    # R62: deployed by the owner (block 63,697,396): the evaluator simulates
+    # the chain's code at this address, no longer runtime_code.
     executor3:
-      address: "0x00000000000000000000000000000000000e3e03"
+      address: "0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"
       code_hash: "0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"
-      runtime_code: var/armed/LeanExecutor3.runtime.hex
     # R39 on chain, 2026-10-29 18:23 to 11-03 08:15 UTC: 1 revert in 325
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
