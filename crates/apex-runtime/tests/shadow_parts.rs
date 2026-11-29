@@ -473,15 +473,34 @@ fn the_shipped_canary_config_parses() {
     let sz = a.sized.as_ref().expect("armed.sized");
     assert_eq!(sz.mode, apex_runtime::shadow::config::ArmedMode::Shadow);
     // Plan step 9's first tranche (the operator, 2026-11-29): three senders,
-    // funded under 1 ETH for a hooked route's gas limit at 150 gwei.
+    // funded under 1 ETH; R63: for a route on two hooked pools at 125 gwei.
     assert_eq!(sz.max_senders, 3);
     assert_eq!(sz.tiers.iter().map(|t| t.senders).sum::<usize>(), sz.max_senders, "the spike tiers hold every sender");
     assert_eq!(sz.live_ledger.as_deref(), Some(std::path::Path::new("var/armed/armed-live-sized.jsonl")));
     // R57.1 (the operator, 2026-11-29): 45% of the net a fire is expected to
-    // open; the tranche's one tier under 150 gwei, on a 1.0 ETH day's budget.
+    // open; the tranche's one tier under 125 gwei (R63), on a 1.0 ETH day's
+    // budget.
     assert_eq!(sz.daily_loss_budget_wei, Some(1_000_000_000_000_000_000));
     let tiers: Vec<_> = sz.spike_tiers(a).iter().map(|t| (t.least_net_wei, t.bid_share_bps, t.cap_wei_per_gas, t.senders)).collect();
-    assert_eq!(tiers, [(47_000_000_000_000_000, 4_500, 150_000_000_000, 3)]);
+    assert_eq!(tiers, [(47_000_000_000_000_000, 4_500, 125_000_000_000, 3)]);
+    // R63 (the operator, 2026-11-29): R62's first boot gave two of the three
+    // senders USDC/cbBTC on two hooked Slipstream pools, armed at 2,597,500
+    // gas (16 steps) and bid at the cap. Live holds a sender's balance to
+    // gas limit x (2 x base fee + bid) + l1_fee_bound_wei + sender_reserve_wei;
+    // at 150 gwei that is 0.390 ETH, over the tranche's 0.331, and the fire
+    // would skip as `balance`. Under the tier's cap it fits, with room for a
+    // base fee up to 1 gwei.
+    let funded: u128 = {
+        let tranche = std::fs::read_to_string(format!("{}/../../ops/armed-senders-tranche.example.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&tranche).unwrap();
+        v["amount_wei"].as_str().unwrap().parse().unwrap()
+    };
+    assert_eq!(funded, 331_000_000_000_000_000, "the tranche's funding");
+    let two_hooked_gas: u128 = 2_597_500;
+    for t in sz.spike_tiers(a) {
+        let worst = two_hooked_gas * (2 * 1_000_000_000 + t.cap_wei_per_gas) + a.l1_fee_bound_wei + a.sender_reserve_wei;
+        assert!(worst <= funded, "a two-hooked-pool arm at {} wei/gas needs {worst} wei, over the {funded} funded", t.cap_wei_per_gas);
+    }
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's

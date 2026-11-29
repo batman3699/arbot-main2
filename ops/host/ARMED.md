@@ -1066,6 +1066,17 @@ tranche of three. R39 is retired: its 16 senders move to the sized lane.
   at 200, 82% at 300): about $4.7k a week winnable, more than two senders at
   200 gwei ($3.6k) or one at 300 ($2.3k). A route with two hooked pools
   (2.6M) is skipped as `balance`.
+- **R63: 125 gwei, not 150 (the operator, 2026-11-29).** R62's first boot
+  (06:34 UTC) gave two of the three senders USDC/cbBTC on two hooked
+  Slipstream pools (`0x784e…f1ba`, `0x4260…0eac`), one in each direction:
+  11 of the first 17 arms, at 2,597,500 gas and bid at the cap; the third
+  held WETH/cbBTC (`0xec3c…` hook, `0x7aea…` v3) at 2,195,250 gas, about
+  105 gwei. Live holds a sender to gas limit × (2 × base fee + bid) plus the
+  reserves: 0.390 ETH at 150 gwei, over 0.331, so two senders would skip
+  every fire as `balance`. At 125 gwei it is 0.325 ETH, and all three
+  routes fit the same 0.993 ETH. 125 gwei's win share lies between 100's
+  38% and 150's 55%, unmeasured. The shipped-canary test holds every spike
+  tier's cap to a two-hooked-pool arm within the tranche's funding.
 - **Why the budget rose.** A pending spike arm holds a NoTrade's cost; 24
   senders' pending arms hold about 0.9 ETH, so the lane's day's budget is 1.0
   ETH under a ceiling of 1.5 (`SIZED_DAILY_LOSS_CEILING_WEI`). The tranche's

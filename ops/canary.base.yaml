@@ -152,27 +152,30 @@ armed:
     # arms bid 9 to 67. A sender is funded for its cap at its arm's gas limit,
     # the route's own at 16 steps (R57, R57.3; ARMED.md §6b). Plan step 9's
     # first tranche (the operator, 2026-11-29): three senders, the first three
-    # of ops/armed-senders-spike.json, each 0.331 ETH for a hooked route at
-    # 150 gwei; all 24 of armed24.keys are authorized on the deployed
-    # LeanExecutor3, the rest funded later (§6h). A pending spike arm holds a
-    # NoTrade's cost of the lane's own day's budget; a fire that finds no
-    # paying size returns without trading and still pays its gas at its bid
-    # (about 0.015-0.06 ETH at 150 gwei), which this budget caps.
+    # of ops/armed-senders-spike.json, each 0.331 ETH for a route on two
+    # hooked pools at 125 gwei (R63); all 24 of armed24.keys are authorized
+    # on the deployed LeanExecutor3, the rest funded later (§6h). A pending
+    # spike arm holds a NoTrade's cost of the lane's own day's budget; a fire
+    # that finds no paying size returns without trading and still pays its
+    # gas at its bid (about 0.013-0.05 ETH at 125 gwei), which this budget
+    # caps.
     max_senders: 3
     reserve: no_trade
     daily_loss_budget_wei: 1000000000000000000  # 1.0 ETH (plan step 9, the operator): 24 senders' pending arms hold about 0.9
     tiers:
       # Plan step 9's first tranche (the operator, 2026-11-29): one tier of
-      # three senders under 150 gwei, each funded 0.331 ETH (under 1 ETH in
-      # all) for a route with one hooked pool, 2.2M gas at 16 steps: 91% of
-      # the value the three best routes held, 11-07..27 out of sample. At 150
-      # gwei a 45% bid outbid 55% of the $50+ winners on our routes; at 300,
-      # 82% (ARMED.md §6h). R57.2's two tiers (6 at 300, 2 at 500 gwei) wait
-      # for more float. A route with two hooked pools (2.6M) is skipped as
-      # `balance`.
+      # three senders, each funded 0.331 ETH (under 1 ETH in all). R63 (the
+      # operator, 2026-11-29): under 125 gwei, not R61's 150. R62's first
+      # boot gave two of the three senders USDC/cbBTC on two hooked
+      # Slipstream pools (2,597,500 gas at 16 steps, bid at the cap): at 150
+      # gwei a sender needs 0.390 ETH for it and would skip as `balance`; at
+      # 125 it needs 0.325. A 45% bid outbid 38% of the $50+ winners on our
+      # routes at 100 gwei and 55% at 150 (ARMED.md §6h); 125 is between,
+      # unmeasured. R57.2's two tiers (6 at 300, 2 at 500 gwei) wait for
+      # more float.
       - least_net_wei: 47000000000000000
         bid_share_bps: 4500
-        max_priority_wei_per_gas: 150000000000     # 150 gwei
+        max_priority_wei_per_gas: 125000000000     # 125 gwei
         senders: 3
         # 18 WETH: a first setting, and the most whole WETH a 64-bit integer
         # holds, which this file's generic readers need. `beyond_cap_usd` in
