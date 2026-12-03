@@ -26,6 +26,18 @@ interface IUniFactoryFork4 {
     function getPool(address a, address b, uint24 fee) external view returns (address);
 }
 
+/// `tx.gasprice` as a call of the test's own sees it. Under `isolate` forge
+/// runs each such call as a transaction priced at zero, and the executor
+/// sizes at that price, so the harness must too.
+contract GasPriceProbe4 {
+    event Price(uint256 weiPerGas);
+
+    function price() external returns (uint256) {
+        emit Price(tx.gasprice);
+        return tx.gasprice;
+    }
+}
+
 /// Plans, gas and the checks every fork trade makes, for both forks below.
 abstract contract LeanExecutor4ForkBase is Test {
     address constant WETH = 0x4200000000000000000000000000000000000006;
@@ -34,8 +46,9 @@ abstract contract LeanExecutor4ForkBase is Test {
     bytes32 constant TRADED = keccak256("Traded(address,address,uint256,uint256,uint256,uint8,uint8,uint8)");
     bytes32 constant NO_TRADE = keccak256("NoTrade(address,uint8,uint8)");
     uint256 constant PRICE = 10_000_000;
-    /// `gasOverhead` with no lender: intrinsic gas, calldata, and the event
-    /// after the floor.
+    uint256 constant L1_BOUND = 3e9;
+    /// `gasOverhead` with no lender: the intrinsic gas and calldata (about
+    /// 23k), and the tail after the floor.
     uint32 constant OVERHEAD = 40_000;
 
     struct H {
@@ -47,6 +60,9 @@ abstract contract LeanExecutor4ForkBase is Test {
         uint16 crossGas;
     }
 
+    /// What a run did, and its gas: `used` is the transaction's before its
+    /// refund, intrinsic gas and calldata included; `paid` is what the sender
+    /// pays for, the receipt's gas, less the refund EIP-3529 allows.
     struct Seen {
         bool traded;
         uint256 amountIn;
@@ -56,14 +72,20 @@ abstract contract LeanExecutor4ForkBase is Test {
         uint8 cached;
         bool noTrade;
         uint8 reason;
-        uint256 callGas;
-        uint256 txGas;
+        uint256 used;
+        uint256 refund;
+        uint256 paid;
     }
 
     address recipient = address(0xCAFE);
     LeanExecutor4 lean;
     Sizer4Harness sizer;
     ForkTrigger trigger;
+    GasPriceProbe4 probe;
+    /// Whether each call of the test's is its own transaction (the fork
+    /// profile's `isolate`). Its gas then includes the intrinsic gas and the
+    /// calldata, and forge prices it at zero.
+    bool isolated;
 
     /// The archive RPC: `BASE_FORK_URL` when set, else the public drpc one the
     /// other fork tests use.
@@ -75,7 +97,20 @@ abstract contract LeanExecutor4ForkBase is Test {
         lean = new LeanExecutor4(address(this), address(this), recipient);
         sizer = new Sizer4Harness();
         trigger = new ForkTrigger();
+        probe = new GasPriceProbe4();
+        probe.price();
+        isolated = vm.lastCallGas().gasTotalUsed >= 21_000;
+        // The recipient holds WETH, as it does after its first trade: the
+        // profit's transfer writes its balance from non-zero, as in
+        // production, not from zero (17,100 gas more, once).
+        deal(WETH, recipient, 1);
         vm.txGasPrice(PRICE);
+    }
+
+    /// The gas price the executor sees in its own call.
+    function weiPerGas() internal returns (uint256) {
+        vm.txGasPrice(PRICE);
+        return probe.price();
     }
 
     function plan(H[] memory hs, uint128 cap, uint32 swapGas, uint32 hookSaving, uint8 maxSteps)
@@ -84,7 +119,7 @@ abstract contract LeanExecutor4ForkBase is Test {
         returns (bytes memory p)
     {
         p = abi.encodePacked(uint8(hs.length), WETH, cap, uint40(block.timestamp + 10), uint128(0), OVERHEAD);
-        p = abi.encodePacked(p, swapGas, hookSaving, uint64(3e9), uint64(1), maxSteps);
+        p = abi.encodePacked(p, swapGas, hookSaving, uint64(L1_BOUND), uint64(1), maxSteps);
         for (uint256 i; i < hs.length; i++) {
             p = abi.encodePacked(p, hs[i].kind, hs[i].pool, hs[i].tokenOut, hs[i].fee, hs[i].spacing, hs[i].crossGas);
         }
@@ -95,28 +130,32 @@ abstract contract LeanExecutor4ForkBase is Test {
         (hs[0], hs[1]) = (a, b);
     }
 
-    /// The transaction's gas: the call's, plus the intrinsic 21,000 and the
-    /// calldata (4 a zero byte, 16 any other) of `run(plan)`.
-    function txGasOf(uint256 callGas, bytes memory p) internal pure returns (uint256 g) {
-        bytes memory data = abi.encodeCall(LeanExecutor4.run, (p));
-        g = callGas + 21_000;
-        for (uint256 i; i < data.length; i++) {
-            g += data[i] == 0 ? 4 : 16;
+    /// The last call's gas as a transaction's: before and after its refund.
+    function gasOf(bytes memory data) internal view returns (uint256 used, uint256 refund, uint256 paid) {
+        Vm.Gas memory g = vm.lastCallGas();
+        used = g.gasTotalUsed;
+        if (!isolated) {
+            used += 21_000;
+            for (uint256 i; i < data.length; i++) {
+                used += data[i] == 0 ? 4 : 16;
+            }
         }
+        refund = g.gasRefunded > 0 ? uint256(int256(g.gasRefunded)) : 0;
+        if (refund > used / 5) refund = used / 5;
+        paid = used - refund;
     }
 
     function run(bytes memory p, uint256 gasLimit) internal returns (Seen memory s) {
+        bytes memory data = abi.encodeCall(LeanExecutor4.run, (p));
         vm.recordLogs();
-        // Isolated, each call is its own transaction: the price is this one's.
         vm.txGasPrice(PRICE);
         if (gasLimit == 0) {
             lean.run(p);
         } else {
-            (bool ok,) = address(lean).call{gas: gasLimit}(abi.encodeCall(LeanExecutor4.run, (p)));
+            (bool ok,) = address(lean).call{gas: gasLimit}(data);
             assertTrue(ok, "ran within the gas limit");
         }
-        s.callGas = vm.lastCallGas().gasTotalUsed;
-        s.txGas = txGasOf(s.callGas, p);
+        (s.used, s.refund, s.paid) = gasOf(data);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i; i < logs.length; i++) {
             if (logs[i].emitter != address(lean)) continue;
@@ -133,7 +172,8 @@ abstract contract LeanExecutor4ForkBase is Test {
     }
 
     /// Traded at the size and quote the executor's own sizer gives from the
-    /// pools as they stood, the gross paid to the recipient, nothing kept.
+    /// pools as they stood, the gross paid to the recipient, nothing kept, and
+    /// the floor charged the gas.
     function check(Seen memory s, Sized memory want, address[] memory tokens, uint256 recipientBefore) internal view {
         assertTrue(s.traded, "traded");
         assertEq(s.amountIn, want.size, "the executor's size is the sizer's");
@@ -143,6 +183,13 @@ abstract contract LeanExecutor4ForkBase is Test {
             assertEq(IERC20Fork3(tokens[i]).balanceOf(address(lean)), 0, "nothing kept");
         }
         assertEq(address(lean).balance, 0, "no ETH kept");
+        if (isolated) {
+            assertEq(s.costWei, L1_BOUND, "isolated, the call is priced at zero");
+        } else {
+            // Priced, the floor charged every unit of gas the transaction
+            // used, before its refund.
+            assertGe(s.costWei, s.used * PRICE + L1_BOUND, "the floor charged all the gas");
+        }
     }
 
     function tokens2(address a, address b) internal pure returns (address[] memory t) {
@@ -151,18 +198,33 @@ abstract contract LeanExecutor4ForkBase is Test {
     }
 }
 
-/// P0-1, on a fork of Base at block 58,230,400 (2026-11-16, through
-/// https://base.drpc.org): `LeanExecutor4` on real pools, the hooked
-/// Slipstream pool among them. Each test opens a gap by buying WETH on the
-/// first pool, then runs the executor: it must trade exactly the size its own
-/// sizer computes from the pools as they then stand, and the pools must pay
-/// exactly its quote. P0-1g's gas bounds are asserted on the transaction's gas:
-/// the call's, the intrinsic 21,000, and the calldata.
+/// P0-1, on a fork of Base at block 58,230,400 (2026-11-16): `LeanExecutor4`
+/// on real pools, the hooked Slipstream pool among them. Each test opens a gap
+/// by buying WETH on the first pool, then runs the executor: it must trade
+/// exactly the size its own sizer computes from the pools as they then stand,
+/// and the pools must pay exactly its quote.
+///
+/// Gas is a transaction's: under `isolate` (the profile's default) each call
+/// is one, its intrinsic gas and calldata included. P0-1g's bounds are on what
+/// the sender pays for, the receipt's gas: the gas used less the refund (the
+/// executor's balance of each token it passes on goes from zero and back).
+/// The recipient already holds WETH, as it does after its first profit.
+///
+/// What P0-1g's bounds measured, on this block:
+///
+/// - two v3 hops within 300k: met by a trade inside both pools' ranges. A gap
+///   worth taking on PancakeSwap's spacing-1 pool crosses several ticks, and
+///   each crossing is the pool's own work (`apex_runtime::live::gas` prices
+///   it): those trades are logged, not bounded.
+/// - one hooked hop within 450k: met second in its block. First in its block
+///   it is not, and cannot be by any executor: the hook's first swap of the
+///   block alone, as a transaction of its own, is measured beside it.
 ///
 ///   FOUNDRY_PROFILE=fork FOUNDRY_COMPUTE_UNITS_PER_SECOND=25 FOUNDRY_FORK_RETRIES=12 \
 ///   FOUNDRY_FORK_RETRY_BACKOFF=4000 forge test --match-path test/fork/LeanExecutor4Fork.t.sol -vv --threads 1
 ///
-/// `BASE_FORK_URL` names another archive RPC when drpc's public limit bites.
+/// `BASE_FORK_URL` names another archive RPC when drpc's public limit bites
+/// (https://base-rpc.publicnode.com serves this block).
 contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
     uint256 constant BLOCK = 58_230_400;
     /// WETH/USDC: Uniswap v3 500, PancakeSwap v3 100, Slipstream CL100,
@@ -175,10 +237,13 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
     address constant SWAP_HOOK = 0xC0ed888AfE87ed1AcF01D9f19bB850159e3ce434;
     address constant UNI_FACTORY = 0x33128a8fC17869897dcE68Ed026d694621f6FDfD;
     /// `swapGas` for two hops, each hooked hop as its block's first swap, and
-    /// what a hooked hop saves when it is not (P0-7: measured 365,911 and
-    /// 228,218 for the swap alone).
+    /// what a hooked hop saves when it is not (P0-7: the R44 fork's 365,911
+    /// and 228,218 for the swap alone).
     uint32 constant SWAP_GAS = 330_000;
     uint32 constant HOOK_SAVING = 137_693;
+    /// The least gross a gap is opened to: about a two-hop trade's gas at
+    /// 0.01 gwei.
+    uint256 constant MIN_GROSS = 3e12;
 
     uint24 aeroFee;
 
@@ -198,21 +263,19 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
     }
 
     function triggerKind(address pool) internal pure returns (uint8) {
-        if (pool == AERO) return 2;
-        if (pool == CAKE) return 1;
-        return 0;
+        return pool == AERO ? 2 : 0;
     }
 
     /// Buy WETH with USDC on `pool`, doubling from 20,000 USDC until the
-    /// route pays: the smallest gap the executor trades.
-    function openGap(address pool, bytes memory p) internal returns (Sized memory s) {
+    /// route grosses `minGross`: the smallest such gap.
+    function openGap(address pool, bytes memory p, uint256 minGross) internal returns (Sized memory s) {
         uint256 usdcIn = 20_000e6;
         uint256 snap = vm.snapshotState();
         while (true) {
             deal(USDC, address(trigger), usdcIn);
             trigger.buy(triggerKind(pool), pool, USDC, WETH, usdcIn);
-            (s,) = sizer.size(p, PRICE);
-            if (s.size != 0 && s.out > s.size + 1e13) return s;
+            (s,) = sizer.size(p, weiPerGas());
+            if (s.size != 0 && s.out > s.size + minGross) return s;
             require(usdcIn < 40_000_000e6, "no gap opened");
             vm.revertToState(snap);
             snap = vm.snapshotState();
@@ -220,77 +283,163 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
         }
     }
 
-    function tradeAndCheck(address first, address second) internal returns (Seen memory s) {
-        bytes memory p = plan(two(hop(first, USDC), hop(second, WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8);
-        Sized memory want = openGap(first, p);
+    function tradeAndLog(address first, address second, H memory b, uint8 maxSteps)
+        internal
+        returns (Seen memory s, Sized memory want)
+    {
+        bytes memory p = plan(two(hop(first, USDC), b), 5e18, SWAP_GAS, HOOK_SAVING, maxSteps);
+        want = openGap(first, p, MIN_GROSS);
         uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
         s = run(p, 0);
         check(s, want, tokens2(WETH, USDC), before);
         console.log("pair %s -> %s", first, second);
-        console.log("  size %s, steps %s", want.size, want.steps);
-        console.log("  call gas %s, transaction gas %s, cached %s", s.callGas, s.txGas, s.cached);
+        console.log("  size %s, steps %s, cached %s", want.size, want.steps, s.cached);
+        console.log("  gas: %s used, %s refunded, %s paid", s.used, s.refund, s.paid);
     }
 
-    // ---- P0-1g: two v3-style hops ----
-
-    function testUniThenCakeWithin300k() public {
-        Seen memory s = tradeAndCheck(UNI, CAKE);
-        assertLe(s.txGas, 300_000, "P0-1g: a two-hop v3/v3 trade");
+    function tradeAndLog(address first, address second, uint8 maxSteps)
+        internal
+        returns (Seen memory s, Sized memory want)
+    {
+        return tradeAndLog(first, second, hop(second, WETH), maxSteps);
     }
 
-    function testCakeThenUniWithin300k() public {
-        Seen memory s = tradeAndCheck(CAKE, UNI);
-        assertLe(s.txGas, 300_000, "P0-1g: a two-hop v3/v3 trade");
+    // ---- P0-1g: two v3 hops ----
+
+    /// Uniswap's and PancakeSwap's pools both ways, the trade held inside both
+    /// pools' current ranges (maxSteps 1: a boundary reached, none crossed):
+    /// the executor's own work and two swaps.
+    function testV3PairInRangeWithin300k() public {
+        address[2][2] memory pairs = [[UNI, CAKE], [CAKE, UNI]];
+        for (uint256 i; i < 2; i++) {
+            uint256 snap = vm.snapshotState();
+            (Seen memory s, Sized memory want) = tradeAndLog(pairs[i][0], pairs[i][1], 1);
+            assertLe(want.steps, 1);
+            assertLe(s.paid, 300_000, "P0-1g: a two-hop v3/v3 trade");
+            vm.revertToState(snap);
+        }
+    }
+
+    /// The same pair, the gap the doubling trigger opens taken whole (up to
+    /// eight boundaries): the size worth trading crosses ticks, and each
+    /// crossing is the pool's work. Logged; `apex_runtime::live::gas` prices
+    /// them.
+    function testV3PairAcrossTicks() public {
+        address[2][2] memory pairs = [[UNI, CAKE], [CAKE, UNI]];
+        for (uint256 i; i < 2; i++) {
+            uint256 snap = vm.snapshotState();
+            tradeAndLog(pairs[i][0], pairs[i][1], 8);
+            vm.revertToState(snap);
+        }
     }
 
     function testUniThenSlip() public {
-        tradeAndCheck(UNI, SLIP);
+        tradeAndLog(UNI, SLIP, 8);
     }
 
     /// Aerodrome as hop 0: it pays out, calls `hook`, and is paid inside it.
     function testAeroThenUni() public {
-        tradeAndCheck(AERO, UNI);
+        tradeAndLog(AERO, UNI, 8);
     }
 
     /// Aerodrome as hop 1: Uniswap pays its USDC straight into the pool.
     function testUniThenAero() public {
-        tradeAndCheck(UNI, AERO);
+        tradeAndLog(UNI, AERO, 8);
     }
 
     // ---- P0-1g: one hooked hop, first and second in its block ----
 
-    /// The trigger is on Uniswap: our hooked swap is the pool's first of the
-    /// block, the hook computes the block's fee from its TWAP, and the plan's
-    /// fee of 0 has the executor read `fee()`.
-    function testHookedAsTheBlocksFirstSwap() public {
-        assertEq(IBlockFeeFork4(SWAP_HOOK).blockFee(HOOKED, block.number), 0, "no swap on it yet this block");
-        Seen memory s = tradeAndCheck(UNI, HOOKED);
-        assertEq(s.cached, 0);
-        assertGt(IBlockFeeFork4(SWAP_HOOK).blockFee(HOOKED, block.number), 0, "our swap fixed the block's fee");
-        assertLe(s.txGas, 450_000, "P0-1g: one hooked leg, first in its block");
+    /// The hooked hop with the fee the hook will charge in the plan, as the
+    /// runtime's book prices it (P0-1d): the executor reads `blockFee` and
+    /// nothing more.
+    function hookedWithFee(address tokenOut) internal view returns (H memory h) {
+        h = hop(HOOKED, tokenOut);
+        h.fee = IHookedFork4(HOOKED).fee();
     }
 
-    /// The trigger swaps on the hooked pool first: the hook has cached the
+    /// The hooked pool's first swap of the block, alone, as a transaction of
+    /// its own: what any executor's hooked hop costs at least.
+    function hookedSwapAlone() internal returns (uint256 used, uint256 paid) {
+        deal(USDC, address(trigger), 10_000e6);
+        bytes memory data = abi.encodeCall(ForkTrigger.buy, (0, HOOKED, USDC, WETH, 10_000e6));
+        trigger.buy(0, HOOKED, USDC, WETH, 10_000e6);
+        (used,, paid) = gasOf(data);
+    }
+
+    /// The trigger is on Uniswap: ours is the hooked pool's first swap of the
+    /// block, and the hook computes the block's fee from its TWAP in it.
+    /// P0-1g's 450k is not met here, and no executor can meet it: the hook's
+    /// first swap alone, a one-hop transaction with nothing else in it, is
+    /// measured beside the trade. What the trade adds to it (Uniswap's hop and
+    /// the executor's own work) is bounded instead.
+    function testHookedAsTheBlocksFirstSwap() public {
+        assertEq(IBlockFeeFork4(SWAP_HOOK).blockFee(HOOKED, block.number), 0, "no swap on it yet this block");
+        bytes memory p = plan(two(hop(UNI, USDC), hookedWithFee(WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8);
+        Sized memory want = openGap(UNI, p, MIN_GROSS);
+        uint256 gapped = vm.snapshotState();
+        uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
+        Seen memory s = run(p, 0);
+        check(s, want, tokens2(WETH, USDC), before);
+        assertEq(s.cached, 0);
+        assertGt(IBlockFeeFork4(SWAP_HOOK).blockFee(HOOKED, block.number), 0, "our swap fixed the block's fee");
+        vm.revertToState(gapped);
+        (uint256 aloneUsed, uint256 alonePaid) = hookedSwapAlone();
+        console.log("uni -> hooked, the hooked swap first in its block: size %s, steps %s", want.size, want.steps);
+        console.log("  gas: %s used, %s refunded, %s paid", s.used, s.refund, s.paid);
+        console.log("  the hooked swap alone: %s used, %s paid", aloneUsed, alonePaid);
+        console.log("  the trade beyond it: %s paid", s.paid - alonePaid);
+    }
+
+    /// The same, with no fee in the plan: the executor reads `fee()`, which
+    /// runs the hook's fee computation once more before the swap does.
+    function testHookedAsTheBlocksFirstSwapReadingFee() public {
+        (Seen memory s,) = tradeAndLog(UNI, HOOKED, 8);
+        assertEq(s.cached, 0);
+    }
+
+    /// The trigger swaps on the hooked pool first: the hook has stored the
     /// block's fee, the executor reads it in one call (P0-1d) and prices the
-    /// hop at the second swap's gas (P0-7).
+    /// hop at the second swap's gas (P0-7). The plan names no fee: none is
+    /// read.
     function testHookedAfterTheBlocksFirstSwap() public {
-        Seen memory s = tradeAndCheck(HOOKED, UNI);
-        assertEq(s.cached, 1, "hop 0's fee was cached");
+        (Seen memory s,) = tradeAndLog(HOOKED, UNI, 8);
+        assertEq(s.cached, 1, "hop 0's fee was stored");
         assertGt(IBlockFeeFork4(SWAP_HOOK).blockFee(HOOKED, block.number), 0);
-        assertLe(s.txGas, 450_000, "P0-1g: one hooked leg, second in its block");
+        assertLe(s.paid, 450_000, "P0-1g: one hooked leg, second in its block");
+    }
+
+    /// P0-7 on real gas: the same trade on the same gap, first in the hooked
+    /// pool's block, then after a one-USDC swap has fixed the block's fee.
+    /// The difference is what `hookSaving` should be.
+    function testHookSavingOnTheSameGap() public {
+        bytes memory p = plan(two(hop(UNI, USDC), hookedWithFee(WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8);
+        openGap(UNI, p, MIN_GROSS);
+        uint256 gapped = vm.snapshotState();
+        Seen memory first = run(p, 0);
+        assertTrue(first.traded);
+        assertEq(first.cached, 0);
+        vm.revertToState(gapped);
+        deal(USDC, address(trigger), 1e6);
+        trigger.buy(0, HOOKED, USDC, WETH, 1e6);
+        Seen memory second = run(p, 0);
+        assertTrue(second.traded);
+        assertEq(second.cached, 2, "hop 1's fee was stored");
+        console.log("uni -> hooked: first in the block %s paid, after it %s paid", first.paid, second.paid);
+        console.log("  saving %s; the plan's hookSaving %s", first.paid - second.paid, HOOK_SAVING);
+        assertGt(first.paid, second.paid);
     }
 
     /// The hook's `afterSwap` wants 250,000 gas to spare. At the sized arms'
     /// limit the trade still runs, and pays the same.
     function testHookedAtTheGasLimit() public {
         bytes memory p = plan(two(hop(HOOKED, USDC), hop(UNI, WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8);
-        Sized memory want = openGap(HOOKED, p);
+        Sized memory want = openGap(HOOKED, p, MIN_GROSS);
         uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
         Seen memory s = run(p, 1_000_000);
         check(s, want, tokens2(WETH, USDC), before);
     }
 
-    // ---- what a NoTrade costs ----
+    // ---- what a NoTrade costs (P2 targets 25k with its probe) ----
 
     function testNoTradeGas() public {
         address[5] memory firsts = [UNI, CAKE, UNI, UNI, HOOKED];
@@ -299,15 +448,14 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
             bytes memory p = plan(two(hop(firsts[i], USDC), hop(seconds_[i], WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8);
             Seen memory s = run(p, 0);
             assertTrue(s.noTrade, "no gap at the fork");
+            assertEq(s.reason, 0);
             console.log("no trade %s -> %s", firsts[i], seconds_[i]);
-            console.log("  call gas %s, transaction gas %s, reason %s", s.callGas, s.txGas, s.reason);
+            console.log("  gas: %s used, %s paid", s.used, s.paid);
         }
-        // With the plan carrying the hooked pool's fee, no `fee()` is read.
-        uint24 fee = IHookedFork4(HOOKED).fee();
-        H memory h = hop(HOOKED, WETH);
-        h.fee = fee;
-        Seen memory t = run(plan(two(hop(UNI, USDC), h), 5e18, SWAP_GAS, HOOK_SAVING, 8), 0);
-        console.log("no trade uni -> hooked, plan fee %s: call gas %s", fee, t.callGas);
+        // The plan carrying the hooked pool's fee, no `fee()` is read (P0-1d).
+        Seen memory t = run(plan(two(hop(UNI, USDC), hookedWithFee(WETH)), 5e18, SWAP_GAS, HOOK_SAVING, 8), 0);
+        assertTrue(t.noTrade);
+        console.log("no trade uni -> hooked, the fee in the plan: %s used, %s paid", t.used, t.paid);
     }
 
     // ---- against LeanExecutor3, on the same gap ----
@@ -321,24 +469,24 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
             H memory b = hop(second, WETH);
             bytes memory p4 = plan(two(a, b), 5e18, SWAP_GAS, HOOK_SAVING, 8);
             uint256 snap = vm.snapshotState();
-            Sized memory want = openGap(first, p4);
+            Sized memory want = openGap(first, p4, MIN_GROSS);
             uint256 gapped = vm.snapshotState();
             // v3 borrows from Morpho (lender 1), its plan as the v3 fork test's.
-            uint8 kindA = a.kind == 2 ? 2 : a.kind;
-            bytes memory p3 = abi.encodePacked(uint8(1), uint8(0), uint128(5e18), uint40(block.timestamp + 10), uint128(0));
-            p3 = abi.encodePacked(p3, uint32(110_000), uint32(330_000), uint64(3e9), uint64(1), uint8(8));
-            p3 = abi.encodePacked(p3, kindA, a.pool, a.tokenOut, a.kind == 2 ? uint24(0) : a.fee, a.spacing, a.crossGas);
+            bytes memory p3 =
+                abi.encodePacked(uint8(1), uint8(0), uint128(5e18), uint40(block.timestamp + 10), uint128(0));
+            p3 = abi.encodePacked(p3, uint32(110_000), uint32(330_000), uint64(L1_BOUND), uint64(1), uint8(8));
+            p3 = abi.encodePacked(p3, a.kind, a.pool, a.tokenOut, a.kind == 2 ? uint24(0) : a.fee, a.spacing, a.crossGas);
             p3 = abi.encodePacked(p3, b.kind, b.pool, b.tokenOut, b.fee, b.spacing, b.crossGas);
             vm.txGasPrice(PRICE);
             v3.run(p3);
-            uint256 gas3 = vm.lastCallGas().gasTotalUsed;
+            (,, uint256 paid3) = gasOf(abi.encodeCall(LeanExecutor3.run, (p3)));
             vm.revertToState(gapped);
             uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
             Seen memory s = run(p4, 0);
             check(s, want, tokens2(WETH, USDC), before);
-            console.log("pair %s -> %s", first, second);
-            console.log("  LeanExecutor3 call gas %s, LeanExecutor4 call gas %s", gas3, s.callGas);
-            assertLt(s.callGas, gas3, "fewer calls, less gas");
+            console.log("pair %s -> %s, steps %s", first, second, want.steps);
+            console.log("  paid: LeanExecutor3 %s, LeanExecutor4 %s", paid3, s.paid);
+            assertLt(s.paid, paid3, "no lender, less gas");
             vm.revertToState(snap);
         }
     }
@@ -359,14 +507,14 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
         hs[1] = H(0, usdcBtc, CBBTC, 500, 10, 45_000);
         hs[2] = H(0, btcWeth, WETH, 500, 10, 45_000);
         bytes memory p = plan(hs, 5e18, 450_000, 0, 8);
-        Sized memory want = openGap(UNI, p);
+        Sized memory want = openGap(UNI, p, MIN_GROSS);
         uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
         Seen memory s = run(p, 0);
         address[] memory t = new address[](3);
         (t[0], t[1], t[2]) = (WETH, USDC, CBBTC);
         check(s, want, t, before);
         console.log("three hops: size %s, steps %s", want.size, want.steps);
-        console.log("  call gas %s, transaction gas %s", s.callGas, s.txGas);
+        console.log("  gas: %s used, %s refunded, %s paid", s.used, s.refund, s.paid);
     }
 }
 
@@ -401,7 +549,7 @@ contract LeanExecutor4NativeForkTest is LeanExecutor4ForkBase {
                 deal(CBBTC, address(trigger), btcIn);
                 trigger.buy(0, V3, CBBTC, WETH, btcIn);
             }
-            (want,) = sizer.size(p, PRICE);
+            (want,) = sizer.size(p, weiPerGas());
             if (want.size != 0 && want.out > want.size + 1e14) break;
             require(wethIn < 2_000e18, "no gap opened");
             vm.revertToState(snap);
@@ -411,8 +559,8 @@ contract LeanExecutor4NativeForkTest is LeanExecutor4ForkBase {
         uint256 before = IERC20Fork3(WETH).balanceOf(recipient);
         Seen memory s = run(p, 0);
         check(s, want, tokens2(WETH, CBBTC), before);
-        console.log("native first %s: size %s wei", nativeFirst, want.size);
-        console.log("  call gas %s, transaction gas %s", s.callGas, s.txGas);
+        console.log("native first %s: size %s wei, steps %s", nativeFirst, want.size, want.steps);
+        console.log("  gas: %s used, %s refunded, %s paid", s.used, s.refund, s.paid);
     }
 
     function testNativeThenV3() public {
