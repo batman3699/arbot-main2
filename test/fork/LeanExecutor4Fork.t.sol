@@ -85,10 +85,15 @@ abstract contract LeanExecutor4ForkBase is Test {
     /// it at zero.
     bool isolated;
 
-    /// The archive RPC: `BASE_FORK_URL` when set, else the public drpc one the
-    /// other fork tests use.
+    /// The archive RPC: the public drpc one the other fork tests use. It is
+    /// not read from the environment: B-13 keeps `script/Deploy.s.sol` the
+    /// only reader (`scripts/ci/no_shared_env_keys.sh`). When drpc's public
+    /// limit bites, point this at another archive RPC locally:
+    /// https://base-rpc.publicnode.com serves both blocks these tests fork.
+    string constant RPC = "https://base.drpc.org";
+
     function fork(uint256 blockNumber) internal {
-        vm.createSelectFork(vm.envOr("BASE_FORK_URL", string("https://base.drpc.org")), blockNumber);
+        vm.createSelectFork(RPC, blockNumber);
     }
 
     function deploy() internal {
@@ -229,8 +234,8 @@ abstract contract LeanExecutor4ForkBase is Test {
 ///   FOUNDRY_PROFILE=fork FOUNDRY_COMPUTE_UNITS_PER_SECOND=25 FOUNDRY_FORK_RETRIES=12 \
 ///   FOUNDRY_FORK_RETRY_BACKOFF=4000 forge test --match-path test/fork/LeanExecutor4Fork.t.sol -vv --threads 1
 ///
-/// `BASE_FORK_URL` names another archive RPC when drpc's public limit bites
-/// (https://base-rpc.publicnode.com serves this block).
+/// The RPC is `LeanExecutor4ForkBase.RPC`; see there when drpc's public limit
+/// bites.
 contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
     uint256 constant BLOCK = 58_230_400;
     /// WETH/USDC: Uniswap v3 500, PancakeSwap v3 100, Slipstream CL100,
