@@ -15,8 +15,10 @@ import {LeanToken} from "./LeanMocks.sol";
 import {MockAero3Pool, MockAeroFactory3, MockCl3Pool, MockPoolKey3, MockPoolManager3, MockWeth3} from "./Lean3Mocks.sol";
 import {HostileCl4Pool, MockHooked4Pool, MockSwapHook4} from "./Lean4Mocks.sol";
 
-/// What `run` sizes a plan at, computed as `run` computes it: the same loads
-/// and the same sizer. Read before the trade, in the same block.
+/// What `run` sizes a plan at, computed as `run` computes it: the same loads,
+/// and on two hops `LeanSizer3`, the reference `run`'s `LeanSizer4` must
+/// equal. Every test that checks a trade against it, here and on the Base
+/// fork, checks the two agree. Read before the trade, in the same block.
 contract Sizer4Harness {
     function size(bytes calldata plan, uint256 weiPerGas) external view returns (Sized memory s, uint256 cached) {
         Leg[] memory legs;

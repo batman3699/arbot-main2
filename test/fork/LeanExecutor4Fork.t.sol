@@ -218,18 +218,21 @@ abstract contract LeanExecutor4ForkBase is Test {
 /// regression fails and a miss is never passed off as met:
 ///
 /// - two v3 hops within 300k: met by PancakeSwap then Uniswap inside both
-///   pools' ranges (265k), missed by Uniswap then PancakeSwap (320k). A gap
-///   taken whole crosses several ticks on PancakeSwap's spacing-1 pool: 648k
-///   at six boundaries, 652k at eight.
-/// - one hooked hop within 450k: met second in its block (385k), missed first
-///   in it (508k). The hook's first swap alone, a one-hop transaction with
+///   pools' ranges (259k), missed by Uniswap then PancakeSwap (312k). A gap
+///   taken whole crosses several ticks on PancakeSwap's spacing-1 pool: 597k
+///   at six boundaries, 610k at eight.
+/// - one hooked hop within 450k: met second in its block (379k), missed first
+///   in it (502k). The hook's first swap alone, a one-hop transaction with
 ///   nothing else in it, is 361k: 450k leaves 89k for Uniswap's hop and the
-///   executor, which take 147k.
+///   executor, which take 141k.
 ///
-/// Most of each miss is the executor's own sizing. A copy of `run` with gas
-/// checkpoints (not kept), on the six-boundary gap: the plan check 9.5k, the
-/// pools' reads 39k, `LeanSizer3` 235k (about 40k, then 33.5k a boundary:
-/// its tick read and 24k of arithmetic), the floor 2.6k, the route 399k.
+/// With `LeanSizer3` (as first committed) the deep gaps were 648k and 652k.
+/// A copy of `run` with gas checkpoints (not kept) on the six-boundary gap
+/// then put `LeanSizer3` at 235k: about 40k, then 33.5k a boundary, its tick
+/// read and 24k of arithmetic. `LeanSizer4` returns the same sizes for 42k to
+/// 51k less on those gaps, 5k to 8k less inside the pools' ranges. What is
+/// left of a boundary is mostly the pool's own crossing, which every
+/// executor's swap pays.
 ///
 ///   FOUNDRY_PROFILE=fork FOUNDRY_COMPUTE_UNITS_PER_SECOND=25 FOUNDRY_FORK_RETRIES=12 \
 ///   FOUNDRY_FORK_RETRY_BACKOFF=4000 forge test --match-path test/fork/LeanExecutor4Fork.t.sol -vv --threads 1
@@ -325,11 +328,11 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
 
     /// Uniswap's and PancakeSwap's pools both ways, the trade held inside both
     /// pools' current ranges (maxSteps 1: a boundary reached, none crossed):
-    /// the executor's own work and two swaps. P0-1g's 300k: met one way (265k),
-    /// missed the other (320k).
+    /// the executor's own work and two swaps. P0-1g's 300k: met one way (259k),
+    /// missed the other (312k).
     function testV3PairInRange() public {
         address[2][2] memory pairs = [[UNI, CAKE], [CAKE, UNI]];
-        uint256[2] memory measured = [uint256(325_000), 270_000];
+        uint256[2] memory measured = [uint256(315_000), 263_000];
         for (uint256 i; i < 2; i++) {
             uint256 snap = vm.snapshotState();
             (Seen memory s, Sized memory want) = tradeAndLog(pairs[i][0], pairs[i][1], 1);
@@ -349,7 +352,7 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
             uint256 snap = vm.snapshotState();
             (Seen memory s,) = tradeAndLog(pairs[i][0], pairs[i][1], 8);
             verdict("two v3 hops", s.gas, 300_000);
-            assertLe(s.gas, 660_000, "the measured bound");
+            assertLe(s.gas, 615_000, "the measured bound");
             vm.revertToState(snap);
         }
     }
@@ -358,7 +361,7 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
     function testUniThenSlip() public {
         (Seen memory s,) = tradeAndLog(UNI, SLIP, 8);
         verdict("two v3 hops", s.gas, 300_000);
-        assertLe(s.gas, 385_000, "the measured bound");
+        assertLe(s.gas, 377_000, "the measured bound");
     }
 
     /// Aerodrome as hop 0: it pays out, calls `hook`, and is paid inside it.
@@ -412,7 +415,7 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
         console.log("  gas %s (its refund of %s already off)", s.gas, s.refund);
         console.log("  the hooked swap alone %s; the trade beyond it %s", alone, s.gas - alone);
         verdict("one hooked hop, first in its block", s.gas, 450_000);
-        assertLe(s.gas, 515_000, "the measured bound");
+        assertLe(s.gas, 505_000, "the measured bound");
     }
 
     /// The same, with no fee in the plan: the executor reads `fee()`, which
@@ -422,7 +425,7 @@ contract LeanExecutor4ForkTest is LeanExecutor4ForkBase {
         (Seen memory s,) = tradeAndLog(UNI, HOOKED, 8);
         assertEq(s.cached, 0);
         verdict("one hooked hop, first in its block", s.gas, 450_000);
-        assertLe(s.gas, 555_000, "the measured bound");
+        assertLe(s.gas, 545_000, "the measured bound");
     }
 
     /// The trigger swaps on the hooked pool first: the hook has stored the

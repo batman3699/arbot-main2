@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {FullMath} from "../libraries/FullMath.sol";
 import {LeanPlan4Codec} from "./LeanPlan4Codec.sol";
 import {Leg} from "./LeanPools3.sol";
 import {LeanPools4} from "./LeanPools4.sol";
-import {LeanSizer3, Sized} from "./LeanSizer3.sol";
+import {Sized} from "./LeanSizer3.sol";
+import {LeanSizer4} from "./LeanSizer4.sol";
 import {LeanSizerN} from "./LeanSizerN.sol";
-import {LeanSwapMath3} from "./LeanSwapMath3.sol";
+import {LeanSwapMath4} from "./LeanSwapMath4.sol";
 
 interface IERC20Min4 {
     function transfer(address to, uint256 amount) external returns (bool);
@@ -66,7 +66,8 @@ interface IPoolManager4 {
 ///   one `unlock`, and consecutive v4 hops in the same currency net in
 ///   PoolManager: only what leaves it is taken, only what enters it settled.
 /// - **trades two to four hops** (P0-1b), from any start token: two by
-///   `LeanSizer3`'s closed-form walk, three or four by `LeanSizerN`'s search.
+///   `LeanSizer3`'s closed-form walk, in `LeanSizer4` (the same sizes at less
+///   gas), three or four by `LeanSizerN`'s search.
 /// - **reads an Aerodrome v2 fee from the plan** and computes the out from the
 ///   reserves it loaded (P0-1c), and **reads a hooked Slipstream pool's fee
 ///   from the hook's block cache** when the pool has swapped this block
@@ -520,15 +521,15 @@ contract LeanExecutor4 {
     /// the output they quoted.
     function _aeroOut(bytes calldata p, uint256 i, uint256 amountIn) private view returns (uint256) {
         uint256 r = _tload(T_RESERVES + i);
-        uint256 afterFee = amountIn - FullMath.mulDiv(amountIn, LeanPlan4Codec.fee(p, i), PPM);
-        return FullMath.mulDiv(afterFee, uint128(r), (r >> 128) + afterFee);
+        uint256 afterFee = amountIn - LeanSwapMath4.mulDiv(amountIn, LeanPlan4Codec.fee(p, i), PPM);
+        return LeanSwapMath4.mulDiv(afterFee, uint128(r), (r >> 128) + afterFee);
     }
 
     function _size(bytes calldata p, Leg[] memory legs) private view returns (Sized memory) {
         uint256 cap = LeanPlan4Codec.cap(p);
         uint256 rate = LeanPlan4Codec.rate(p);
         uint256 maxSteps = LeanPlan4Codec.maxSteps(p);
-        if (legs.length == 2) return LeanSizer3.size(legs[0], legs[1], cap, tx.gasprice, rate, maxSteps);
+        if (legs.length == 2) return LeanSizer4.size(legs[0], legs[1], cap, tx.gasprice, rate, maxSteps);
         return LeanSizerN.size(legs, cap, tx.gasprice, rate, maxSteps);
     }
 
@@ -547,7 +548,7 @@ contract LeanExecutor4 {
 
     /// A wei amount in the start token, rounded up: 1:1 at rate 0 (WETH).
     function _toStart(uint256 wei_, uint256 rate) private pure returns (uint256) {
-        return rate == 0 ? wei_ : LeanSwapMath3.mulDivUp(wei_, rate, 1e18);
+        return rate == 0 ? wei_ : LeanSwapMath4.mulDivUp(wei_, rate, 1e18);
     }
 
     /// A transfer that tolerates tokens returning nothing, and refuses one

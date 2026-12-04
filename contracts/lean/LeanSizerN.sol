@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {FullMath} from "../libraries/FullMath.sol";
 import {Bound, Leg, LeanPools3} from "./LeanPools3.sol";
 import {FLAG_CAPPED, FLAG_TRUNCATED, Sized} from "./LeanSizer3.sol";
-import {LeanSwapMath3} from "./LeanSwapMath3.sol";
+import {LeanSwapMath4} from "./LeanSwapMath4.sol";
 
 /// Where one leg's walk ended: what it paid, the constant product it then sits
 /// on (what goes in, what comes out), and the boundaries it crossed.
@@ -33,7 +32,9 @@ struct ChainAt {
 }
 
 /// The size `LeanExecutor4` trades on three or four hops (P0-1b), and its
-/// exact output. Two hops keep `LeanSizer3`'s closed-form walk.
+/// exact output. Two hops keep `LeanSizer3`'s closed-form walk (`LeanSizer4`).
+/// Its arithmetic is `LeanSwapMath4`'s: `LeanSwapMath3`'s and `FullMath`'s
+/// results, revert for revert, at less gas.
 ///
 /// A search over the exact quote chain, at most 24 evaluations, the walk held
 /// to the plan's step limit as `LeanSizer3` holds it: the whole trade may reach
@@ -131,8 +132,8 @@ library LeanSizerN {
             budget -= w.steps;
             uint256 keep = PPM - legs[i].feePpm;
             // Composed curves: gamma += alpha · gamma_i, alpha *= alpha_i.
-            at.gamma += FullMath.mulDiv(at.alpha, FullMath.mulDiv(Q192, keep, PPM) / w.vIn, Q96);
-            at.alpha = FullMath.mulDiv(FullMath.mulDiv(at.alpha, FullMath.mulDiv(w.vOut, Q96, w.vIn), Q96), keep, PPM);
+            at.gamma += LeanSwapMath4.mulDiv(at.alpha, LeanSwapMath4.mulDiv(Q192, keep, PPM) / w.vIn, Q96);
+            at.alpha = LeanSwapMath4.mulDiv(LeanSwapMath4.mulDiv(at.alpha, LeanSwapMath4.mulDiv(w.vOut, Q96, w.vIn), Q96), keep, PPM);
             at.crossGas += w.crossGas;
             at.steps += w.steps;
             if (i == 0) at.mid = w.out;
@@ -147,8 +148,8 @@ library LeanSizerN {
     /// boundaries: not `ok` if it must cross more.
     function walk(Leg memory leg, uint256 amountIn, uint256 allowed) internal view returns (LegEnd memory w) {
         if (leg.kind == 2) {
-            uint256 after_ = amountIn - FullMath.mulDiv(amountIn, leg.feePpm, PPM);
-            w.out = FullMath.mulDiv(after_, leg.reserveOut, leg.reserveIn + after_);
+            uint256 after_ = amountIn - LeanSwapMath4.mulDiv(amountIn, leg.feePpm, PPM);
+            w.out = LeanSwapMath4.mulDiv(after_, leg.reserveOut, leg.reserveIn + after_);
             (w.vIn, w.vOut) = (leg.reserveIn + after_, leg.reserveOut - w.out);
             w.ok = true;
             return w;
@@ -161,7 +162,7 @@ library LeanSizerN {
             if (k == leg.known) LeanPools3.nextBound(leg);
             Bound memory b = leg.bounds[k];
             (uint160 next, uint256 stepIn, uint256 stepOut, uint256 stepFee) =
-                LeanSwapMath3.computeSwapStep(sqrtP, b.sqrtPrice, liquidity, remaining, leg.feePpm);
+                LeanSwapMath4.computeSwapStep(sqrtP, b.sqrtPrice, liquidity, remaining, leg.feePpm);
             remaining -= stepIn + stepFee;
             w.out += stepOut;
             sqrtP = next;
@@ -176,22 +177,22 @@ library LeanSizerN {
             k++;
         }
         w.steps = k;
-        uint256 zero = FullMath.mulDiv(liquidity, Q96, sqrtP);
-        uint256 one = FullMath.mulDiv(liquidity, sqrtP, Q96);
+        uint256 zero = LeanSwapMath4.mulDiv(liquidity, Q96, sqrtP);
+        uint256 one = LeanSwapMath4.mulDiv(liquidity, sqrtP, Q96);
         (w.vIn, w.vOut) = leg.zeroForOne ? (zero, one) : (one, zero);
         w.ok = w.vIn != 0;
     }
 
     /// `sqrt(alpha)`, Q96: above one, a little more input still pays.
     function margin(uint256 alpha) internal pure returns (uint256) {
-        return alpha < 1 << 160 ? LeanSwapMath3.sqrt(alpha << 96) : LeanSwapMath3.sqrt(alpha) << 48;
+        return alpha < 1 << 160 ? LeanSwapMath4.sqrt(alpha << 96) : LeanSwapMath4.sqrt(alpha) << 48;
     }
 
     /// The local curve's best input from `x`, forward: `(m − 1) / gamma`, kept
     /// below an evaluated `hi` (halving towards it when the step would reach
     /// it) and at most the cap.
     function _forward(uint256 x, uint256 m, uint256 gamma, uint256 hi, bool past) private pure returns (uint256) {
-        uint256 d = gamma == 0 ? type(uint256).max : FullMath.mulDiv(m - Q96, Q96, gamma);
+        uint256 d = gamma == 0 ? type(uint256).max : LeanSwapMath4.mulDiv(m - Q96, Q96, gamma);
         if (d == 0) d = 1;
         if (d < hi - x) return x + d;
         return past ? x + (hi - x) / 2 : hi;
@@ -199,7 +200,7 @@ library LeanSizerN {
 
     /// The local curve's best input from `x`, backward, kept above `lo`.
     function _backward(uint256 x, uint256 m, uint256 gamma, uint256 lo) private pure returns (uint256) {
-        uint256 d = gamma == 0 ? type(uint256).max : FullMath.mulDiv(Q96 - m, Q96, gamma);
+        uint256 d = gamma == 0 ? type(uint256).max : LeanSwapMath4.mulDiv(Q96 - m, Q96, gamma);
         if (d == 0) d = 1;
         return d < x - lo ? x - d : lo + (x - lo) / 2;
     }
@@ -211,7 +212,7 @@ library LeanSizerN {
     }
 
     function _toStart(uint256 wei_, uint256 rate) private pure returns (uint256) {
-        return rate == 0 ? wei_ : LeanSwapMath3.mulDivUp(wei_, rate, 1e18);
+        return rate == 0 ? wei_ : LeanSwapMath4.mulDivUp(wei_, rate, 1e18);
     }
 
     function _applyNet(uint128 liquidity, int128 net, bool zeroForOne) private pure returns (uint128) {
