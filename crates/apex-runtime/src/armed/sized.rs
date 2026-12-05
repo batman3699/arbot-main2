@@ -1141,6 +1141,34 @@ mod tests {
         assert!(!e.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).priced.is_empty());
     }
 
+    /// P0-5: a tier group's measured `NoTrade` and revert rates are what its
+    /// candidates are charged, in place of the priors; another group's
+    /// measurement leaves them be.
+    #[test]
+    fn a_measured_rate_is_charged_in_place_of_the_prior() {
+        use super::super::calibration::TierGroup;
+        let (snap, mut e, px) = fixture();
+        e.tick(&snap, 1_000, 1, &px, 1, u128::MAX / 4, 1);
+        let values = |e: &SizedEngine| {
+            let st = e.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ((id, leg), p) = st.priced.iter().find(|(_, p)| !p.points.is_empty()).expect("a priced slot");
+            let c = &e.cycles[id];
+            let l = usize::from(*leg);
+            let key = spread_key(c.legs[l].pool, c.legs[1 - l].pool);
+            let chance = |s: u32| st.moves.p_at_least(key, trigger_up(c, l), s).max(P_MOVE_FLOOR);
+            let point = &p.points[0];
+            (point.tier, e.value(point, p, 1, &chance))
+        };
+        let (tier, prior) = values(&e);
+        assert!(tier < SPIKE_TIER_BASE, "an ordinary tier's point");
+        e.settings.measured = [(TierGroup::Spike(0), (1_000_000, 1_000_000))].into_iter().collect();
+        assert_eq!(values(&e).1, prior, "another group's rates");
+        e.settings.measured = [(TierGroup::Ordinary, (1_000_000, 0))].into_iter().collect();
+        assert!(values(&e).1 < prior, "every fire a NoTrade: {} against {prior}", values(&e).1);
+        assert_eq!(e.settings.rates_for(tier), (1_000_000, 0));
+        assert_eq!(e.settings.rates_for(SPIKE_TIER_BASE), (0, 0), "unmeasured: the priors");
+    }
+
     /// Two routes share the trigger, Uniswap's pool, in one direction: the
     /// first's trade, replayed on the book, moves it back, so the second is
     /// worth less with the first armed than alone, and more than nothing when

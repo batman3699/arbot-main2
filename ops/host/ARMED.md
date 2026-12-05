@@ -794,7 +794,130 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   block's first swap: it may be. An arm that lands a block after its trigger
   finds its hooked trigger uncached and pays up to 137,693 gas more than it
   bid for; the executor's floor still charges the gas it used. The model's
-  check against our own receipts is P0-5's.
+  check against our own receipts is P0-5's (§5g).
+
+### g. P0-5: the sized lane held to its realised numbers
+
+The audit of 2026-12-01 found the evaluator overstating live results 7 to 13
+times, twice. The sized lane's senders, and the `NoTrade` and revert rates its
+expected net is charged with, are now held to what the chain did. After each
+sized run `apex armed-eval` writes the lane's calibration,
+`var/apex/armed-sized-calibration.json` (`armed.sized.calibration.file`);
+`apex canary` reads it at boot, and its sized worker every minute
+(`crates/apex-runtime/src/armed/calibration.rs`).
+
+- **What it counts**, by tier group and the UTC day of the arm. The ordinary
+  tiers, 1 and 2, share the lane's first senders and are one group
+  (`ordinary`); each spike tier is its own (`tiers[k]`, which is
+  `armed.sized.tiers[k]`).
+  - *Judged*: every fire as the evaluator judged the arm's own bid. A win
+    lands in the next flashblock with the mirror trading there; a `NoTrade`
+    or a revert lands in the trigger's own.
+  - *Live*: every fire of an arm the worker sent, and every landing of one. A
+    win is a landing that traded (`Traded`, `Capped`, `Truncated`). A send is
+    matched to its arm by id, pools, time and block range: arm ids restart
+    at each boot.
+  - Each fire's `p_win`, floored at `P_WIN_FLOOR`: what the model predicted.
+- **The gate** reads the live counts over `days` UTC days (default 14). It
+  puts one-sided 90% Clopper–Pearson bounds on the realised win rate and
+  holds them against half the mean predicted:
+
+  | gate | when | senders |
+  |---|---|---|
+  | `no_evidence` | no live fire yet | 1 |
+  | `hold` | the bounds straddle half the predicted | 1 |
+  | `grow` | the lower bound is at least half | as configured |
+  | `stop` | the upper bound is under half | none |
+
+  A file older than `max_age_s` (default 3600, which means the evaluator has
+  stopped) allows one sender at most. No file, one that does not read, or one
+  whose live evidence is another ledger's allows one. A sender past what its
+  group allows skips the arm (reason `calibration` in the live ledger). The
+  journal says when a group's allowance changes:
+  `the calibration holds this tier group to these senders`,
+  `… allows this tier group every sender it is given`, and, as a warning,
+  `… stops this tier group`.
+- **How long it takes.** At a realised rate equal to the predicted, a group
+  grows after about four live wins: 35 fires at a predicted 0.1, 70 at 0.05,
+  175 at 0.02. With no win at all, it stops after 45 fires at 0.1, 91 at 0.05
+  and 230 at 0.02. Winning a quarter as often as predicted, it stops after
+  about 132 fires at 0.1. Until then a group sends from one sender. The gate
+  measures; it does not make the lane profitable.
+- **The boot** refuses a live sized lane that gives a group more than one
+  sender before its evidence has earned them. A group has earned them when
+  its gate reads `grow`, or did in the evidence still in the window. The
+  refusal names the group:
+  ``armed.sized.tiers[0] is given 3 senders, and its realised evidence allows it one: it has no live fire yet. Send from one until `apex armed-eval --calibration` shows it grown (P0-5)``.
+  A stopped group does not refuse the boot. The rest of the process keeps
+  running: R39's lane, the other groups, and the arms the evaluator goes on
+  judging. The worker holds the stopped group to no sender from its first
+  send. The boot logs each group's evidence:
+  `the sized lane's calibration at boot`.
+- **The rates the engine charges** are, for each group:
+  - with 30 live fires behind them, its live `NoTrade` and revert rates per
+    fire;
+  - else, with 30 judged fires, the judged rates;
+  - else `p_no_trade_ppm` and `p_revert_ppm`.
+
+  The engine reads them at boot
+  (`the sized lane charges the rates its calibration measured`), so the daily
+  restart picks up new ones. They are per fire, not per landing, because the
+  engine charges them on the chance of a fire. A lost contest seldom lands: the
+  rival's backrun moves the price back and the predicates fail. A rate over
+  landings would overcharge every fire.
+- **Reading it**: `ops/host/remote.sh calibration`, or on the host
+  `/opt/apex/bin/apex armed-eval --calibration` (`--file PATH` for another
+  file).
+  - `groups[]`: each group's `live` and `judged` evidence (`fires`, `wins`,
+    `realised`, `lower`, `upper`, `predicted`), its `gate` and
+    `allowed_senders` (null means as configured), the rates with
+    `rates_from` (`live`, `judged` or `prior`), and what its landings netted.
+  - `sender_days[]`: each sender's UTC day of landings, what they netted after
+    gas, and the worst cases counted spent at nonces of unknown outcome. This
+    is the realised P&L, sender by sender.
+  - `gas_fit[]`: by plan, venues and outcome, the gas used over the gas the
+    model priced (median, p10 and p90 of the newest 256). The pairs come from
+    simulations that did what the mirror did, and from receipts. A median far
+    from 1 is the model's error on that route: correct
+    `crates/apex-runtime/src/live/gas.rs` by hand, since nothing adjusts it.
+- **Going live** (§5c's flip; next, plan step 13 in §6h): live needs
+  `armed.sized.calibration`. Each group sends from one sender until its gate
+  reads `grow`. In the shipped canary's lane that means `max_senders: 1` and
+  `tiers[0].senders: 1`. Once `apex armed-eval --calibration` shows the group
+  `grow`, raise its senders and restart.
+- **The ledger.** The evaluator reads the live sends from the shadow
+  configuration's `calibration.live_ledger`. The shipped value,
+  `var/armed/armed-live-sized.jsonl`, is the file the canary's sized worker
+  writes while both lanes send. With the sized lane live alone (plan step
+  13, §6h), its worker writes `armed.live.ledger`
+  (`var/armed/armed-live.jsonl`) instead. In that same change, set the shadow
+  configuration's `live_ledger: var/armed/armed-live.jsonl`. If you don't,
+  the boot and the worker take the file as no evidence and log
+  `the calibration's evidence is another ledger's sends`. Every group then
+  sends from one sender and never grows. The records do not say which lane
+  sent them, so the evaluator cannot pick the ledger for itself. Pointing it
+  at `armed-live.jsonl` while R39 sends there could count R39's sends as the
+  sized lane's.
+- **Keep the evaluator running.** It rewrites the file every run, with or
+  without new arms. A stopped timer makes the file stale within the hour,
+  and every group then sends from one sender at most. The live ledger
+  compacts; the evaluator also reads its newest archive while that is under
+  a day old. An evaluator more than a day behind loses the sends a compaction
+  dropped, and their arms count as never sent.
+- **Reset** after changing the tiers. Evidence is kept by the group's index,
+  not by the tier's terms:
+
+```
+# systemctl stop apex-armed-eval.timer; while systemctl is-active -q apex-armed-eval.service; do sleep 5; done
+# rm /opt/apex/var/apex/armed-sized-calibration.json
+# systemctl start apex-armed-eval.timer
+```
+
+  Every group then starts again from one sender. The canary picks up the
+  gate within a minute, and the rates at its next restart.
+- **A stopped group** sends again from one sender once enough of its stop
+  has aged out of the window. Deleting the file after a fix makes it send
+  again at once.
 
 ## 6. R43: spike tiers on the sized lane
 
@@ -1184,6 +1307,10 @@ In order, the owner (each `forge script` first as a dry run, then with
 5. Going live is plan step 13, its own yes: `armed.mode: shadow` (R39 off),
    `armed.sized.mode: live`, a key file of exactly the three funded keys (the
    first three of `armed-spike.keys`), the kill file removed, and a restart.
+   P0-5 (§5g): the lane then sends from one sender (`max_senders: 1`,
+   `tiers[0].senders: 1`) until its evidence grows it, and
+   `ops/shadow.base.yaml`'s `armed.sized.calibration.live_ledger` becomes
+   `var/armed/armed-live.jsonl`, the ledger a sized lane live alone writes.
 
 Rollback: `armed.sized.mode: shadow` and a restart; the owner can revoke any
 sender with `setExecutors(..., false)` or trip the circuit.

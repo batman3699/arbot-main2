@@ -103,6 +103,23 @@ armed:
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
+    # P0-5 (the audit of 2026-12-01): the realised evidence the sized lane is
+    # held to (ops/host/ARMED.md §5g). This evaluator writes it after each
+    # sized run: each tier group's fires as judged, and the canary's live
+    # sends, landings and their gas, read from the canary's sized ledger
+    # (armed.sized.live_ledger there, which its worker writes while both
+    # lanes send). The canary reads the same file: live, a tier group sends
+    # from one sender until its realised win rate is credibly at least half
+    # the predicted (90% one-sided), and from none once it is credibly
+    # under; both engines charge the NoTrade and revert rates it measures
+    # (from 30 fires) in place of the priors above. With the sized lane live
+    # alone (plan step 13, R39 off), its worker writes armed.live.ledger
+    # instead: live_ledger becomes var/armed/armed-live.jsonl in the same
+    # change, or the canary takes this file as no evidence and every group
+    # stays at one sender.
+    calibration:
+      file: var/apex/armed-sized-calibration.json
+      live_ledger: var/armed/armed-live-sized.jsonl
     # R43: tiers for large moves, in shadow: they arm and record, and nothing
     # is sent. Eight spike senders beside the ordinary sixteen (shadow needs
     # no keys), so gate C's lane is as it was: slots 16-21 wait for a net of

@@ -146,11 +146,13 @@ pub struct LivePolicy {
 }
 
 /// P0-5: the calibration file the worker gates the sized lane's senders on,
-/// and the oldest it is trusted at.
+/// the oldest it is trusted at, and the worker's own ledger: a file whose
+/// evidence was read from another is taken as none.
 #[derive(Clone, Debug)]
 pub struct CalibrationGate {
     pub file: PathBuf,
     pub max_age_ms: u64,
+    pub ledger: PathBuf,
 }
 
 /// P0-5: the calibration as last read, and what it allowed each group.
@@ -1096,6 +1098,15 @@ impl ArmedLive {
         if cache.read_ms.is_none_or(|at| now_ms.saturating_sub(at) >= CALIBRATION_READ_MS) {
             cache.read_ms = Some(now_ms);
             cache.calibration = match Calibration::load(&gate.file) {
+                Ok(Some(c)) if !c.about(&gate.ledger) => {
+                    error!(
+                        file = %gate.file.display(),
+                        read = ?c.live_ledger,
+                        ledger = %gate.ledger.display(),
+                        "armed live: the calibration's evidence is another ledger's sends: one sender a tier group until the evaluator's armed.sized.calibration.live_ledger names this ledger (ARMED.md §5g)"
+                    );
+                    None
+                }
                 Ok(c) => c,
                 Err(e) => {
                     error!(error = %e, file = %gate.file.display(), "armed live: the calibration does not read: one sender a tier group");

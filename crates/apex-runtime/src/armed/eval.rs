@@ -210,13 +210,23 @@ pub fn judge_or_stale(arm: &Arm, effects: &[TxEffect], check: u64, slack: u64) -
 }
 
 /// Arms with their renewals folded in: the window and its block bound extended.
+/// `lines` are in the order written. An arm id is the engine's count since its
+/// boot, so an arm line whose id an earlier arm holds is a later boot's arm:
+/// the earlier stays its own arm, and the renewals after it are the later
+/// one's. The same line read twice is one arm.
 pub fn merge_renewals(lines: Vec<ArmedLine>) -> Vec<Arm> {
     let mut arms: BTreeMap<u64, Arm> = BTreeMap::new();
+    let mut earlier: Vec<Arm> = Vec::new();
     for line in lines {
         match line {
-            ArmedLine::Arm(a) => {
-                arms.insert(a.arm_id, *a);
-            }
+            ArmedLine::Arm(a) => match arms.get(&a.arm_id) {
+                Some(held) if held.at_ns == a.at_ns => {}
+                _ => {
+                    if let Some(old) = arms.insert(a.arm_id, *a) {
+                        earlier.push(old);
+                    }
+                }
+            },
             ArmedLine::Renew { arm_id, to_block, deadline, calldata, .. } => {
                 if let Some(a) = arms.get_mut(&arm_id) {
                     if let (Some(deadline), Some(calldata)) = (deadline, calldata) {
@@ -232,7 +242,8 @@ pub fn merge_renewals(lines: Vec<ArmedLine>) -> Vec<Arm> {
             }
         }
     }
-    arms.into_values().collect()
+    earlier.extend(arms.into_values());
+    earlier
 }
 
 pub fn next_flashblock((block, index): (u64, u32)) -> (u64, u32) {

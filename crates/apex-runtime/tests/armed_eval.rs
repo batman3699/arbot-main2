@@ -181,6 +181,27 @@ fn renewals_extend_an_arm_and_its_block_bound() {
     assert_eq!((a.calldata_at(106), a.calldata_at(115)), ("0xrenewed", "0xrenewed"));
 }
 
+/// An arm id is the engine's count since its boot: a later boot's arm of the
+/// same id is its own arm, and the earlier one is still judged.
+#[test]
+fn an_arm_id_a_later_boot_reuses_is_another_arm() {
+    let later = Arm { at_ns: 86_400_000_000_000, armed_block: 50_000, to_block: 50_005, ..arm() };
+    let lines = vec![
+        ArmedLine::Arm(Box::new(arm())),
+        ArmedLine::Renew { arm_id: 7, to_block: 110, at_ns: 1, deadline: None, calldata: None },
+        // The same line read twice is one arm, its renewals kept.
+        ArmedLine::Arm(Box::new(arm())),
+        ArmedLine::Arm(Box::new(later.clone())),
+        ArmedLine::Renew { arm_id: 7, to_block: 50_010, at_ns: 86_400_000_000_001, deadline: None, calldata: None },
+    ];
+    let merged = merge_renewals(lines);
+    assert_eq!(merged.len(), 2, "both boots' arms");
+    assert_eq!((merged[0].at_ns, merged[0].to_block), (0, 110), "the earlier boot's, with its own renewal");
+    assert!(merged[0].predicates.contains(&expiry(110)));
+    assert_eq!((merged[1].at_ns, merged[1].to_block), (later.at_ns, 50_010), "the later boot's, with the renewal after it");
+    assert!(merged[1].predicates.contains(&expiry(50_010)));
+}
+
 #[test]
 fn landing_follows_the_flashblock_rule() {
     let k = (102, 4);

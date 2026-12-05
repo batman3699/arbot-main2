@@ -598,6 +598,7 @@ pub fn calibrate(
         cal.count(&rows, now_ms);
         cal.through_cursor = cursor;
     }
+    cal.live_ledger = evidence.map(Path::to_path_buf);
     cal.derive(now_ms, c.days, &live.current);
     cal.save(&c.file).map_err(what)
 }

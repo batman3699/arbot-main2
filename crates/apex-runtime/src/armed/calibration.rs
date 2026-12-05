@@ -441,6 +441,11 @@ pub struct Calibration {
     /// The sized lane's evaluator cursor its counts run through: a run's arms
     /// are counted once.
     pub through_cursor: u64,
+    /// The live ledger the evaluator read armed-live's sends from: a worker
+    /// that writes another takes the file as no evidence
+    /// ([`Self::about`]). Absent: none was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_ledger: Option<std::path::PathBuf>,
     pub window_days: u32,
     pub groups: Vec<GroupCalibration>,
     pub sender_days: Vec<SenderDay>,
@@ -569,6 +574,12 @@ impl Calibration {
         }
         self.gas_fit = self.gas.iter().map(|(k, v)| GasFit::of(k, v)).collect();
         self.sender_days = sender_days(records, &first);
+    }
+
+    /// Whether its live evidence is the sends of the worker that writes
+    /// `ledger`: the evaluator's configuration names that ledger, or none.
+    pub fn about(&self, ledger: &Path) -> bool {
+        self.live_ledger.as_deref().is_none_or(|l| l == ledger)
     }
 
     /// The group's calibration, if it has any.

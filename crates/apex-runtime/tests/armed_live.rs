@@ -636,10 +636,11 @@ async fn a_landing_is_accounted_from_its_receipt() {
     f.chain.receipts.lock().unwrap().insert(sent, landed);
     f.live.on_head(105, NOW + 10_000, None, NOW + 10_000).await;
     let landed: Vec<_> = records(&f.ledger).into_iter().filter(|r| matches!(r, LiveRecord::Landed { .. })).collect();
-    let [LiveRecord::Landed { arm_id, pools, sender, nonce, tx, gross_wei, paid_wei, cost_wei, net_wei, .. }] = &landed[..] else {
+    let [LiveRecord::Landed { arm_id, pools, sender, nonce, tx, gross_wei, paid_wei, cost_wei, net_wei, gas_used, .. }] = &landed[..] else {
         panic!("{landed:?}")
     };
     assert_eq!((*arm_id, *sender, *nonce, *tx), (1, key(1).address(), 7, sent));
+    assert_eq!(*gas_used, Some(300_000), "P0-5: the receipt's gas, which the model is held to");
     assert_eq!(*pools, [Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)]);
     assert_eq!((*gross_wei, *paid_wei, *cost_wei), (2_100_000_000_000_000, 2_000_000_000_000_000, 350_000_000_000_000));
     assert_eq!(*net_wei, 1_650_000_000_000_000, "paid less cost");
@@ -1361,4 +1362,123 @@ async fn a_fixed_arm_holds_its_worst_case_under_either_reserve() {
     start(&f).await;
     f.live.on_lines(&send(arm(1, 0, GWEI, 600_000)), 0, NOW).await;
     assert_eq!(f.live.state(NOW).reserved_wei, 600_000 * GWEI);
+}
+
+// ------------------------------------------------------- P0-5: the calibration
+
+/// A calibration file in `dir`, derived at `at_ms` from each group's live
+/// fires and wins (each fire predicting a half), of armed-live's own ledger.
+fn calibration_file(dir: &Path, at_ms: u64, groups: &[(apex_runtime::armed::calibration::TierGroup, u64, u64)], ledger: &Path) -> PathBuf {
+    use apex_runtime::armed::calibration::{Calibration, DayCounts};
+    let mut c = Calibration::default();
+    for (group, fires, wins) in groups {
+        let counts = DayCounts { live_fires: *fires, live_predicted: 0.5 * *fires as f64, live_wins: *wins, ..DayCounts::default() };
+        c.days.entry("2026-10-25".into()).or_default().insert(group.key(), counts);
+    }
+    c.live_ledger = Some(ledger.to_path_buf());
+    c.derive(at_ms, 14, &[]);
+    let file = dir.join("armed-sized-calibration.json");
+    c.save(&file).unwrap();
+    file
+}
+
+fn gated_policy(file: &Path, ledger: &Path) -> LivePolicy {
+    use apex_runtime::armed::live::CalibrationGate;
+    LivePolicy {
+        calibration: Some(CalibrationGate { file: file.to_path_buf(), max_age_ms: 3_600_000, ledger: ledger.to_path_buf() }),
+        ..spike_policy(100 * ETH, Reserve::WorstCase)
+    }
+}
+
+/// Each group's first two senders, by tier: the ordinary tiers' slots 0 and
+/// 1, the first spike tier's 8 and 9, the second's 14 and 15.
+async fn two_a_group(f: &Fixture, first_id: u64, at_ms: u64) {
+    for (i, (slot, tier)) in [(0, 1), (1, 2), (8, SPIKE_TIER_BASE), (9, SPIKE_TIER_BASE), (14, SPIKE_TIER_BASE + 1), (15, SPIKE_TIER_BASE + 1)].into_iter().enumerate() {
+        f.live.on_lines(&send(sized_arm(first_id + i as u64, slot, tier, GWEI, ETH)), 0, at_ms).await;
+    }
+}
+
+/// Who signed each send, in order: slot `i`'s sender is `key(i + 1)`.
+fn sent_slots(f: &Fixture) -> Vec<Address> {
+    f.script.sent.lock().unwrap().iter().map(|(raw, _)| decoded(raw).1).collect()
+}
+
+/// P0-5: with no evidence, a sized arm goes out only from its group's first
+/// sender; the rest are skipped as `calibration`. R39's lane has no gate.
+#[tokio::test]
+async fn a_group_without_evidence_sends_from_its_first_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture(gated_policy(&dir.path().join("none.json"), Path::new("var/armed/armed-live-sized.jsonl")), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(15).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(skipped(&f.ledger), vec!["calibration".to_string(); 3]);
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), Some(1)),
+        ("tiers[0]".to_string(), Some(1)),
+        ("tiers[1]".to_string(), Some(1)),
+    ]);
+
+    let ungated = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&ungated).await;
+    ungated.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 1, 1_000_000, 600_000)))], 0, NOW).await;
+    assert_eq!(ungated.script.sent.lock().unwrap().len(), 1, "{:?}", skipped(&ungated.ledger));
+    assert!(ungated.live.report(NOW).calibration.is_empty());
+}
+
+/// P0-5: a group that has grown sends from every sender it is given; one
+/// that is stopped from none; one that holds from one. A stale file allows
+/// at most one, and a file of another ledger's sends is no evidence.
+#[tokio::test]
+async fn each_group_sends_from_the_senders_its_evidence_allows() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let groups = [(TierGroup::Ordinary, 10, 5), (TierGroup::Spike(0), 15, 0), (TierGroup::Spike(1), 10, 4)];
+    let file = calibration_file(dir.path(), NOW, &groups, ledger);
+    let f = fixture(gated_policy(&file, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(2).address(), key(15).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), None),
+        ("tiers[0]".to_string(), Some(0)),
+        ("tiers[1]".to_string(), Some(1)),
+    ]);
+
+    let stale = calibration_file(dir.path(), NOW - 3_600_001, &groups, ledger);
+    let f = fixture(gated_policy(&stale, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(15).address()], "the evaluator has stopped: one sender, none for a stop");
+
+    let other = calibration_file(dir.path(), NOW, &groups, Path::new("var/armed/armed-live.jsonl"));
+    let f = fixture(gated_policy(&other, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(15).address()], "another ledger's evidence is none");
+}
+
+/// P0-5: the file is read at most once a minute: what it says after a read
+/// holds until the next.
+#[tokio::test]
+async fn the_calibration_is_read_again_after_a_minute() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let file = calibration_file(dir.path(), NOW, &[(TierGroup::Ordinary, 10, 5)], ledger);
+    let f = fixture(gated_policy(&file, ledger), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&send(sized_arm(1, 1, 1, GWEI, ETH)), 0, NOW).await;
+    assert_eq!(sent_slots(&f), [key(2).address()], "grown: its second sender sends");
+    calibration_file(dir.path(), NOW + 1_000, &[(TierGroup::Ordinary, 15, 0)], ledger);
+    // The same head again: the owner's stops are read afresh, as each send needs.
+    f.live.on_head(100, NOW + 59_000, None, NOW + 59_000).await;
+    f.live.on_lines(&send(sized_arm(2, 2, 1, GWEI, ETH)), 0, NOW + 59_000).await;
+    assert_eq!(sent_slots(&f).len(), 2, "within the minute, as read: {:?}", skipped(&f.ledger));
+    f.live.on_head(100, NOW + 60_000, None, NOW + 60_000).await;
+    f.live.on_lines(&send(sized_arm(3, 3, 1, GWEI, ETH)), 0, NOW + 60_000).await;
+    f.live.on_lines(&send(sized_arm(4, 0, 1, GWEI, ETH)), 0, NOW + 60_000).await;
+    assert_eq!(sent_slots(&f).len(), 2, "read again: stopped, even its first sender");
+    assert_eq!(skipped(&f.ledger), vec!["calibration".to_string(); 2]);
 }

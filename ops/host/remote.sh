@@ -10,6 +10,7 @@
 #   ops/host/remote.sh armed         # armed-shadow's bid curve so far (R26)
 #   ops/host/remote.sh armed-sized   # the sized lane's summary: gate C (R40.1)
 #   ops/host/remote.sh live          # the last report's armed section: armed-live (R36)
+#   ops/host/remote.sh calibration   # the sized lane's realised evidence, gate and sender-days (P0-5)
 #
 # The host is the running instance tagged Name=apex-shadow. Override with
 # APEX_AWS_PROFILE, APEX_AWS_REGION or APEX_HOST_INSTANCE.
@@ -42,7 +43,8 @@ case "${1:-status}" in
   armed) cmd='/opt/apex/bin/apex armed-eval --summary --dir /opt/apex/var/apex 2>&1 | tail -120' ;;
   armed-sized) cmd='/opt/apex/bin/apex armed-eval --summary --dir /opt/apex/var/apex 2>/dev/null | python3 -c "import json,sys; s=json.load(sys.stdin); z=s.get(\"sized\") or {}; print(json.dumps({\"r39_own\": s.get(\"own\"), \"sized_own\": z.get(\"own\"), \"sized_days\": z.get(\"sized_days\"), \"sized_simulated\": z.get(\"simulated\"), \"sized_sim_agreed\": z.get(\"sim_agreed\")}, indent=1))" | head -200' ;;
   live) cmd='tail -1 /opt/apex/var/apex/shadow.report.jsonl | python3 -c "import json,sys; a=json.load(sys.stdin)[\"armed\"]; a.pop(\"engine\", None); print(json.dumps(a, indent=1))" | head -200' ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  calibration) cmd='f=/opt/apex/var/apex/armed-sized-calibration.json; [ -f "$f" ] || { echo "no $f: apex armed-eval writes it after a sized run with armed.sized.calibration set"; exit 0; }; /opt/apex/bin/apex armed-eval --calibration --file "$f" 2>/dev/null | python3 -c "import json,sys; c=json.load(sys.stdin); d={k: c.get(k) for k in (\"age_s\", \"live_ledger\", \"window_days\", \"grown\", \"groups\", \"gas_fit\")}; d[\"sender_days\"]=(c.get(\"sender_days\") or [])[-48:]; print(json.dumps(d, indent=1))" | head -400' ;;
+  *) sed -n '2,16p' "$0"; exit 1 ;;
 esac
 
 params="$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["900"]}))' "$cmd")"

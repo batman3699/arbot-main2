@@ -144,6 +144,17 @@ armed:
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
+    # P0-5 (the audit of 2026-12-01): the file apex armed-eval writes with
+    # ops/shadow.base.yaml (the same path there), read at boot and by the
+    # live worker every minute (ops/host/ARMED.md §5g). Live, each tier group
+    # sends from one sender until its realised win rate is credibly at least
+    # half the predicted, and from none once it is credibly under; older
+    # than an hour (the evaluator has stopped), from one at most. The boot
+    # refuses a group given more than one sender its evidence has not
+    # earned: going live, tiers[0] below sends from one (senders: 1,
+    # max_senders: 1) until `apex armed-eval --calibration` shows it grown.
+    calibration:
+      file: var/apex/armed-sized-calibration.json
     # R43: tiers for large moves. Live, the lane is its spike senders alone
     # (no ordinary slots). R57.1 (the operator, 2026-11-29): a tier tips 45%
     # of the net a fire there is expected to open (the trigger's move record,

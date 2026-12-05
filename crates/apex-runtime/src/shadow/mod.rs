@@ -1096,7 +1096,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
         (Some(lane), Some(live), Some(k)) => {
             // P0-5: before any worker reads a nonce.
             if let Some(sz) = config.armed.sized.as_ref().filter(|s| s.mode == config::ArmedMode::Live) {
-                check_calibration(sz)?;
+                check_calibration(sz, config.sized_live_ledger())?;
             }
             let keys = crate::armed::keys::load(&live.keys_file).map_err(ShadowError::Boot)?;
             let (keys, beside) = lane_keys(keys, config.live_senders(), config.sized_beside().map_or(0, |sz| sz.max_senders))
@@ -1228,10 +1228,17 @@ fn measured_rates(sz: &config::SizedConfig) -> std::collections::BTreeMap<crate:
 
 /// P0-5: a live sized lane's senders, held to its realised evidence: a tier
 /// group given more than one sender must have earned them, or the boot is
-/// refused, naming it. What each group's gate reads is logged; the worker
-/// holds each to it from the first send.
-fn check_calibration(sz: &config::SizedConfig) -> Result<(), ShadowError> {
-    let cal = boot_calibration(sz).unwrap_or_default();
+/// refused, naming it. Evidence read from another ledger than `ledger`, the
+/// one the lane's worker writes, is none. What each group's gate reads is
+/// logged; the worker holds each to it from the first send.
+fn check_calibration(sz: &config::SizedConfig, ledger: Option<&std::path::Path>) -> Result<(), ShadowError> {
+    let cal = match boot_calibration(sz) {
+        Some(c) if ledger.is_some_and(|l| !c.about(l)) => {
+            error!(read = ?c.live_ledger, ledger = ?ledger, "the sized lane's calibration is another ledger's sends: taken as no evidence until the evaluator's armed.sized.calibration.live_ledger names this ledger (ARMED.md §5g)");
+            crate::armed::calibration::Calibration::default()
+        }
+        c => c.unwrap_or_default(),
+    };
     let groups = sz.group_senders();
     for (group, senders) in &groups {
         let g = cal.group(*group);
@@ -1282,17 +1289,18 @@ impl LaneBoot {
     /// (P0-1), on its own budget, tiers and reserve.
     fn sized(config: &ShadowConfig, sz: &config::SizedConfig, keys: Vec<LaneKey>, ledger: std::path::PathBuf, window_blocks: u64) -> Self {
         Self {
-            keys,
             executor: sz.lane_executor().1.address,
-            ledger,
             budget_wei: config.sized_budget_wei(),
             window_blocks,
             senders: crate::armed::sized::Senders { total: sz.max_senders, tiers: sz.spike_tiers(&config.armed) },
             reserve: sz.reserve,
-            calibration: sz
-                .calibration
-                .as_ref()
-                .map(|c| crate::armed::live::CalibrationGate { file: c.file.clone(), max_age_ms: c.max_age_s.saturating_mul(1_000) }),
+            calibration: sz.calibration.as_ref().map(|c| crate::armed::live::CalibrationGate {
+                file: c.file.clone(),
+                max_age_ms: c.max_age_s.saturating_mul(1_000),
+                ledger: ledger.clone(),
+            }),
+            keys,
+            ledger,
         }
     }
 }
