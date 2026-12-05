@@ -994,7 +994,7 @@ fn with_lean_executor4_every_arm_is_plan4s() {
         let sized = a.sized.as_ref().expect("a sized arm");
         assert_eq!(a.executor, Some(EXECUTOR4));
         assert_eq!(a.lender, "none");
-        assert_eq!(sized.plan4, Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }));
+        assert_eq!(sized.plan4, Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step, cached: 0 }), "no hooked pool");
         assert_eq!(sized.cap, (5 * 10u128.pow(18)).to_string(), "the size cap, not the lender's holding");
         assert_eq!(u64::from(sized.gas_overhead), SIZED4.overhead);
         assert_eq!(u64::from(sized.swap_gas), LEAN4.hop.uniswap_v3 + LEAN4.hop.pancake_v3);
@@ -1010,4 +1010,40 @@ fn with_lean_executor4_every_arm_is_plan4s() {
     let (e3, _) = engine(16);
     let three = e3.tick(&snap, 1_000, 300_000, &p, 1, 10_000_000_000_000_000, 1_500_000_000);
     assert!(arms(&three).iter().all(|a| a.executor == Some(EXECUTOR3) && a.sized.as_ref().unwrap().cap == 10u128.pow(18).to_string()));
+}
+
+/// P0-7: on a pair with a hooked pool, an arm whose trigger is the hooked
+/// pool expects the hook's fee cached when it fires, behind the trigger's
+/// swap in the block: its model prices that hop `hookSaving` less, so its bid
+/// is that much higher a gas. Its plan's swap gas and its limit stay at the
+/// block's first swap's, as every other arm's on the pair.
+#[test]
+fn a_hooked_trigger_is_priced_cached_and_its_plan_and_limit_are_not() {
+    use apex_runtime::live::gas::{HOOK_SAVING4, LEAN4};
+    const HOOKED: Address = address!("00000000000000000000000000000000000000a4");
+    let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
+        [pool(UNI, Venue::UniswapV3, -197_350, 500), pool(HOOKED, Venue::SlipstreamHook, -197_350, 100)]
+            .into_iter()
+            .map(|p| (p.spec.pool, Arc::new(p)))
+            .collect();
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+    settings.executor4 = Some(EXECUTOR4);
+    let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+    let armed = arms(&lines);
+    assert_eq!(armed.len(), 4, "both cycles, both triggers");
+    let swap = u32::try_from(LEAN4.hop.uniswap_v3 + LEAN4.hop.slipstream_hook).unwrap();
+    let mut by_trigger = BTreeMap::new();
+    for a in &armed {
+        let sized = a.sized.as_ref().unwrap();
+        let p4 = sized.plan4.expect("a plan 4 arm");
+        let hooked = a.venues[usize::from(a.trigger_leg)] == "SlipstreamHook";
+        assert_eq!(p4.cached, u8::from(hooked), "{:?} triggered on leg {}", a.venues, a.trigger_leg);
+        assert_eq!((p4.hook_saving, sized.swap_gas), (HOOK_SAVING4, swap), "the plan prices the first swap");
+        by_trigger.entry(hooked).or_insert_with(Vec::new).push(a.gas_limit);
+    }
+    assert_eq!(by_trigger.len(), 2, "arms on both triggers");
+    let limits: BTreeSet<u64> = by_trigger.values().flatten().copied().collect();
+    assert_eq!(limits.len(), 1, "one limit for the pair, whichever pool triggers: {limits:?}");
 }

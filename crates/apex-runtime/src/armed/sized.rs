@@ -485,12 +485,14 @@ impl SizedEngine {
     }
 
     /// The plan terms and lender for `c` sized up to `max`: that cap, or the
-    /// largest holding when no lender holds it. `pools` are its two legs'.
-    /// P0-1: with `LeanExecutor4` configured, plan 4's ([`Self::terms4`]).
-    fn terms_for(&self, c: &Cycle, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> (SizedTerms, Lean2Lender) {
+    /// largest holding when no lender holds it. `pools` are its two legs',
+    /// and `trigger` the leg whose move fires the arm. P0-1: with
+    /// `LeanExecutor4` configured, plan 4's ([`Self::terms4`]).
+    #[allow(clippy::too_many_arguments)]
+    fn terms_for(&self, c: &Cycle, trigger: usize, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> (SizedTerms, Lean2Lender) {
         let s = &self.settings;
         if s.executor4.is_some() {
-            return (self.terms4(c, pools, px, l1_upper_wei, max), Lean2Lender::Morpho);
+            return (self.terms4(c, trigger, pools, px, l1_upper_wei, max), Lean2Lender::Morpho);
         }
         let (cap, lender, extra) = match px.lenders {
             Some(l) => match l.for_size(max) {
@@ -531,10 +533,13 @@ impl SizedEngine {
     /// P0-1, P0-2: plan 4's terms for `c` sized up to `max`. No lender: hop
     /// 0's pool pays its output first, so the cap is `max` whatever a lender
     /// holds, and no lender's gas is paid. Priced with `LeanExecutor4`'s own
-    /// model ([`SIZED4`], [`LEAN4`]), each hooked hop as its block's first
-    /// swap: the executor takes [`HOOK_SAVING4`] off its floor when the hook
-    /// has cached the block's fee, and the model does not count on that.
-    fn terms4(&self, c: &Cycle, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> SizedTerms {
+    /// model ([`SIZED4`], [`LEAN4`]), each hooked hop's swap as its block's
+    /// first in the plan and the limit. P0-7: the model prices the trigger's
+    /// hop [`HOOK_SAVING4`] less when its pool is under the hook: the
+    /// backrun follows the trigger's swap in the block, the hook has cached
+    /// the block's fee, and the executor takes the saving off its floor.
+    /// Any other hooked hop is priced as the block's first: it may be.
+    fn terms4(&self, c: &Cycle, trigger: usize, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> SizedTerms {
         let s = &self.settings;
         let read = SIZED4.read.of(c.legs[0].venue) + SIZED4.read.of(c.legs[1].venue);
         let fee_writes = pools.iter().filter(|p| p.v4_protocol_fee_on()).count() as u64 * crate::live::gas::PROTOCOL_FEE_WRITE;
@@ -549,7 +554,11 @@ impl SizedEngine {
             min_net: s.min_net_wei,
             max_steps: s.max_steps,
             read_gas: read,
-            plan4: Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }),
+            plan4: Some(Plan4 {
+                hook_saving: HOOK_SAVING4,
+                step_gas: SIZED4.step,
+                cached: u8::from(c.legs[trigger].venue == crate::live::inventory::Venue::SlipstreamHook),
+            }),
         }
     }
 
@@ -574,7 +583,7 @@ impl SizedEngine {
     fn price_slot(&self, c: &Cycle, leg: u8, snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>, px: &Pricing, l1_upper_wei: u128, moves: &MoveStats) -> Option<Priced> {
         let pair = [Arc::clone(snapshot.get(&c.legs[0].pool)?), Arc::clone(snapshot.get(&c.legs[1].pool)?)];
         let pxc = px.for_cycle(c)?;
-        let (terms, lender) = self.terms_for(c, [&pair[0], &pair[1]], &pxc, l1_upper_wei, self.settings.max_size(c.start));
+        let (terms, lender) = self.terms_for(c, usize::from(leg), [&pair[0], &pair[1]], &pxc, l1_upper_wei, self.settings.max_size(c.start));
         let winners = (self.bids)(c.start, c.legs[0].pool, c.legs[1].pool);
         let inputs = BidInputs { winners: &winners.all, banded: Some(&winners), sample: self.contest.as_deref(), model: self.bid_model };
         let cap = self.settings.max_priority_wei_per_gas;
@@ -593,7 +602,7 @@ impl SizedEngine {
         let chance = |s: u32| moves.p_at_least(spread_key(trigger, across), up, s);
         for (k, tier) in self.settings.tiers.iter().enumerate() {
             let max = U256::from(if c.start == apex_exec::lean2::USDC { tier.max_size_usdc } else { tier.max_size_wei });
-            let mut plan = self.terms_for(c, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
+            let mut plan = self.terms_for(c, l, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
             // R57.3: and its own steps.
             plan.0.max_steps = tier.max_steps;
             if let Some(from) = points.last().map(|p| p.step) {
@@ -909,7 +918,7 @@ impl SizedEngine {
         book.insert(c.legs[leg].pool, Arc::new(trigger.clone()));
         book.insert(other.spec.pool, Arc::clone(other));
         let pools = if leg == 0 { [trigger, &**other] } else { [&**other, trigger] };
-        let (terms, _) = self.terms_for(c, pools, &pxc, 0, self.settings.max_size(c.start));
+        let (terms, _) = self.terms_for(c, leg, pools, &pxc, 0, self.settings.max_size(c.start));
         match sized_trade(c, &book, &terms, U256::from(pxc.costs.wei_per_gas), &pxc.gas) {
             SizedOutcome::Trade { gross, .. } => pxc.in_wei(gross).as_u128() as f64,
             SizedOutcome::NoTrade(_) => 0.0,

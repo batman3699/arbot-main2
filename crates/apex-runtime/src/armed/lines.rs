@@ -153,6 +153,14 @@ pub struct Plan4 {
     /// P0-2: the model's gas for each boundary the walk reaches past the
     /// first, beyond the pool's own crossing ([`crate::live::gas::SIZED4`]).
     pub step_gas: u64,
+    /// P0-7: the hooked hops the model expects the hook to have cached by
+    /// execution: the trigger's, when its pool is under the hook, since a
+    /// backrun follows its trigger in the block. Each is priced
+    /// `hook_saving` less in the model (the bid, the net, the mirror's
+    /// floor), as the executor's floor prices it then; the plan's `swapGas`
+    /// and the gas limit stay at the block's first swap's.
+    #[serde(default)]
+    pub cached: u8,
 }
 
 /// R41: a pool's start point: its newest applied log, `(block, log_index)`,

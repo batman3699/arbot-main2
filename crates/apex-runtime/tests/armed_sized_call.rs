@@ -256,7 +256,14 @@ const EXECUTOR4: Address = address!("00000000000000000000000000000000000e3e04");
 fn terms4(cap: U256) -> SizedTerms {
     use apex_runtime::armed::lines::Plan4;
     use apex_runtime::live::gas::{HOOK_SAVING4, SIZED4};
-    SizedTerms { plan4: Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }), ..terms(cap) }
+    SizedTerms { plan4: Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step, cached: 0 }), ..terms(cap) }
+}
+
+/// Plan 4's terms with the trigger's hooked hop expected cached (P0-7).
+fn terms4_cached(cap: U256) -> SizedTerms {
+    let mut t = terms4(cap);
+    t.plan4 = t.plan4.map(|p| apex_runtime::armed::lines::Plan4 { cached: 1, ..p });
+    t
 }
 
 #[test]
@@ -380,6 +387,15 @@ fn a_plan4_trade_pays_its_steps_and_its_limit_covers_them() {
     let (_, c) = weth_route();
     let extra = u64::from(four.max_steps) * (SIZED4.step - apex_runtime::live::gas::SIZED.step);
     assert_eq!(four.gas_limit(&c, &LEAN), (three.gas_limit(&c, &LEAN) * 4 / 5 + extra) * 5 / 4);
+    // P0-7: a hooked trigger's hop expected cached is priced `hookSaving`
+    // less; the limit stays at the block's first swap's.
+    let cached = terms4_cached(U256::MAX);
+    let saving = u64::from(apex_runtime::live::gas::HOOK_SAVING4);
+    assert_eq!(cached.trade_gas(&w(3)), four.trade_gas(&w(3)) - saving);
+    assert_eq!(cached.walk_gas(&w(3)), four.walk_gas(&w(3)));
+    assert_eq!(cached.gas_limit(&c, &LEAN), four.gas_limit(&c, &LEAN));
+    let tiny = SizedTerms { read_gas: 0, swap_gas: 0, overhead: 0, ..cached };
+    assert_eq!(tiny.trade_gas(&w(0)), 0, "never below nothing");
 }
 
 /// The mirror's early exit counts the same steps: a floor plan 3's model
@@ -414,4 +430,13 @@ fn a_plan4_floor_counts_its_steps() {
     let missed_by = U256::from(terms4(U256::MAX).trade_gas(&walked) - three.trade_gas(&walked)) * price;
     let lower = SizedTerms { min_net: min_net - missed_by.as_u64(), ..terms4(U256::MAX) };
     assert!(matches!(sized_outcome(&c, &snap, &lower, price, &LEAN), SizedOutcome::Trade { .. }), "and met when the floor is that much lower");
+    // P0-7: with the trigger's hooked hop cached the floor is `hookSaving`
+    // lower, as the executor's: plan 4's floor above, met.
+    let saving = U256::from(apex_runtime::live::gas::HOOK_SAVING4) * price;
+    assert!(saving > missed_by, "the saving outweighs {} steps", walked.steps);
+    assert!(matches!(at(terms4_cached(U256::MAX)), SizedOutcome::Trade { .. }));
+    let just = SizedTerms { min_net: min_net + (saving - missed_by).as_u64(), ..terms4_cached(U256::MAX) };
+    assert!(matches!(sized_outcome(&c, &snap, &just, price, &LEAN), SizedOutcome::Trade { .. }), "met to the wei");
+    let over = SizedTerms { min_net: just.min_net + 1, ..just };
+    assert_eq!(sized_outcome(&c, &snap, &over, price, &LEAN), SizedOutcome::NoTrade(1), "and missed by one");
 }

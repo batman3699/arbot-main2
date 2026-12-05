@@ -973,7 +973,7 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
     use apex_runtime::armed::lines::Plan4;
     use apex_runtime::live::gas::SIZED4;
     let mut four = sized_arm();
-    let p4 = Plan4 { hook_saving: 137_693, step_gas: SIZED4.step };
+    let p4 = Plan4 { hook_saving: 137_693, step_gas: SIZED4.step, cached: 1 };
     four.sized.as_mut().unwrap().plan4 = Some(p4);
     let t4 = sized_terms_of(&four, &cycle).unwrap();
     assert_eq!(t4.plan4, Some(p4));
@@ -981,8 +981,12 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
     assert_eq!(four.no_trade_gas(), SIZED4.no_trade(cycle.legs[0].venue, cycle.legs[1].venue));
     // A plan 4 line reads back as written, and a plan 3 line writes no field.
     let line = serde_json::to_value(&four).unwrap();
-    assert_eq!(line["sized"]["plan4"], serde_json::json!({ "hook_saving": 137_693, "step_gas": SIZED4.step }));
-    assert_eq!(serde_json::from_value::<apex_runtime::armed::lines::Arm>(line).unwrap().sized.unwrap().plan4, Some(p4));
+    assert_eq!(line["sized"]["plan4"], serde_json::json!({ "hook_saving": 137_693, "step_gas": SIZED4.step, "cached": 1 }));
+    assert_eq!(serde_json::from_value::<apex_runtime::armed::lines::Arm>(line.clone()).unwrap().sized.unwrap().plan4, Some(p4));
+    let mut before = line;
+    before["sized"]["plan4"].as_object_mut().unwrap().remove("cached");
+    let read = serde_json::from_value::<apex_runtime::armed::lines::Arm>(before).unwrap().sized.unwrap().plan4.unwrap();
+    assert_eq!(read.cached, 0, "a line written before P0-7 expects nothing cached");
     assert!(serde_json::to_value(&arm).unwrap()["sized"].get("plan4").is_none(), "plan 3's lines are unchanged");
 }
 

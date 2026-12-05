@@ -141,9 +141,16 @@ impl SizedTerms {
     }
 
     /// The gas a trade of `walked` uses, as the model has it: the reads, the
-    /// swaps, the overhead and the walk.
+    /// swaps, the overhead and the walk, less `hook_saving` for each hooked
+    /// hop a plan 4 arm expects cached (P0-7), as the executor's floor takes
+    /// it off at execution.
     pub fn trade_gas(&self, walked: &Walked) -> u64 {
-        self.read_gas.saturating_add(u64::from(self.swap_gas)).saturating_add(u64::from(self.overhead)).saturating_add(self.walk_gas(walked))
+        let saving = self.plan4.map_or(0, |p| u64::from(p.cached).saturating_mul(u64::from(p.hook_saving)));
+        self.read_gas
+            .saturating_add(u64::from(self.swap_gas))
+            .saturating_add(u64::from(self.overhead))
+            .saturating_add(self.walk_gas(walked))
+            .saturating_sub(saving)
     }
 
     /// The plan's rate: start units per 1e18 wei, the book's plus

@@ -749,6 +749,11 @@ The runtime prices a plan 4 arm with its own model (`SIZED4`, `LEAN4`,
 `crates/apex-runtime/src/live/gas.rs`): no lender's gas, each pool's swap as
 its block's first, and 21,000 for each boundary past the first. A plan 3 arm
 keeps `SIZED` and `LEAN`, which priced the same in-range trades 40 to 70% over.
+P0-7: an arm whose trigger is a hooked pool is priced `HOOK_SAVING4` (137,693)
+less, since it fires behind the trigger's swap in the block and the executor
+takes that saving off its floor; its bid per gas rises by as much. Its plan's
+`swapGas` and its gas limit stay at the block's first swap's
+(`sized.plan4.cached` on the line says which arms expect it).
 
 - **Configure it** with `armed.sized.executor4` (`address`, `code_hash`, and
   `runtime_code` before the deploy). Set, every arm of the lane is plan 4's,
@@ -785,9 +790,11 @@ keeps `SIZED` and `LEAN`, which priced the same in-range trades 40 to 70% over.
   the receipt reader counts as paid. In our own transaction only our
   executor's `take` can make it.
 - Not yet: three- and four-hop plans (the executor trades them; the runtime
-  arms two hops), and pricing a hooked hop that is not its block's first
-  (P0-7: the model charges every hooked hop as the first, which is
-  conservative). The model's check against our own receipts is P0-5's.
+  arms two hops). A hooked pool that is not the trigger is priced as its
+  block's first swap: it may be. An arm that lands a block after its trigger
+  finds its hooked trigger uncached and pays up to 137,693 gas more than it
+  bid for; the executor's floor still charges the gas it used. The model's
+  check against our own receipts is P0-5's.
 
 ## 6. R43: spike tiers on the sized lane
 

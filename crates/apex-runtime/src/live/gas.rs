@@ -264,7 +264,9 @@ pub const LEAN4: SettlementGas = SettlementGas {
 /// P0-7: what a hooked hop saves when its pool has already swapped this
 /// block, `hookSaving` in plan 4: R44's fork, 365,911 for the hooked pool's
 /// first swap of a block less 228,218 for its second. `LeanExecutor4Fork`
-/// measured 132,650 on a whole trade, within the 5% it is held to.
+/// measured 132,650 on a whole trade, within the 5% it is held to. The model
+/// prices a hooked trigger's hop with it
+/// ([`crate::armed::lines::Plan4::cached`]).
 pub const HOOK_SAVING4: u32 = 137_693;
 
 /// A slot written from zero, 22,100 cold, over one already non-zero, 5,000.
