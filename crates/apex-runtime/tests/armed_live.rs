@@ -214,6 +214,7 @@ fn policy(budget_wei: u128, cap: u128) -> LivePolicy {
         head_reads_every_ms: 0,
         senders: Senders::default(),
         reserve: Reserve::WorstCase,
+        calibration: None,
     }
 }
 

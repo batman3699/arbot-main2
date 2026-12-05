@@ -4,6 +4,7 @@
 //! chain.
 
 pub mod bid;
+pub mod calibration;
 pub mod engine;
 pub mod eval;
 pub mod keys;

@@ -73,6 +73,12 @@ const DEFAULT_INPUTS: &str = "ops/inputs.yaml";
 const DEFAULT_SHADOW_CONFIG: &str = "ops/shadow.base.yaml";
 /// R28: the live canary's configuration.
 const DEFAULT_CANARY_CONFIG: &str = "ops/canary.base.yaml";
+/// P0-5: where the shipped configurations keep the sized lane's calibration.
+const DEFAULT_CALIBRATION_FILE: &str = "var/apex/armed-sized-calibration.json";
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -336,7 +342,9 @@ async fn armed_replay() -> ExitCode {
 }
 
 /// `apex armed-eval [--config PATH]`: judge the arms closed since the last run
-/// (R26). `apex armed-eval --summary [--dir DIR]`: the bid curve so far,
+/// (R26). `apex armed-eval --calibration [--file PATH]`: the sized lane's
+/// realised evidence and what it allows (P0-5), from its file alone.
+/// `apex armed-eval --summary [--dir DIR]`: the bid curve so far,
 /// from the verdict files alone, with no config and no secret.
 async fn armed_eval() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -366,11 +374,41 @@ async fn armed_eval() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("--calibration") {
+        let file = match args.as_slice() {
+            [_] => DEFAULT_CALIBRATION_FILE.to_string(),
+            [_, flag, file] if flag == "--file" => file.clone(),
+            _ => {
+                error!("usage: apex armed-eval --calibration [--file PATH]");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match apex_runtime::armed::calibration::Calibration::load(std::path::Path::new(&file)) {
+            Ok(Some(c)) => match serde_json::to_string_pretty(&c.report(now_ms())) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    error!(error = %e, "the calibration did not serialize");
+                    ExitCode::FAILURE
+                }
+            },
+            Ok(None) => {
+                error!(file, "no calibration file: apex armed-eval writes it after a sized run with armed.sized.calibration set");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                error!(error = %e, file, "the calibration file did not read");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match args.as_slice() {
         [] => DEFAULT_SHADOW_CONFIG.to_string(),
         [flag, path] if flag == "--config" => path.clone(),
         _ => {
-            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --summary [--dir DIR]");
+            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --calibration [--file PATH] | apex armed-eval --summary [--dir DIR]");
             return ExitCode::FAILURE;
         }
     };

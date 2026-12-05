@@ -386,6 +386,11 @@ pub struct SizedVerdict {
     pub steps: u32,
     /// The book's ladder ended before the walk: the mirror is short of the chain.
     pub ladder_end: bool,
+    /// P0-5: the gas the model prices what the mirror did at: the trade's
+    /// ([`super::plan::SizedTerms::trade_gas`] of its walk), or the route's
+    /// `NoTrade` ([`Arm::no_trade_gas`]). Absent before P0-5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_gas: Option<u64>,
 }
 
 /// R40.1: the plan terms a sized arm carries, and the reads its venues cost:
@@ -425,6 +430,7 @@ pub fn sized_verdict(outcome: super::plan::SizedOutcome) -> (U256, SizedVerdict)
                 beyond_steps: beyond_steps.to_string(),
                 steps: walked.steps,
                 ladder_end: walked.ladder_end,
+                model_gas: None,
             })
         }
         SizedOutcome::NoTrade(reason) => (U256::zero(), SizedVerdict {
@@ -435,7 +441,17 @@ pub fn sized_verdict(outcome: super::plan::SizedOutcome) -> (U256, SizedVerdict)
             beyond_steps: "0".into(),
             steps: 0,
             ladder_end: false,
+            model_gas: None,
         }),
+    }
+}
+
+/// P0-5: the gas the model prices `outcome` at: a trade's walk by `terms`,
+/// or the route's `NoTrade`.
+pub fn model_gas(arm: &Arm, terms: &super::plan::SizedTerms, outcome: &super::plan::SizedOutcome) -> u64 {
+    match outcome {
+        super::plan::SizedOutcome::Trade { walked, .. } => terms.trade_gas(walked),
+        super::plan::SizedOutcome::NoTrade(_) => arm.no_trade_gas(),
     }
 }
 
@@ -542,18 +558,51 @@ fn read_lines<T: serde::de::DeserializeOwned>(base: &Path, now: u64, days: u64) 
     out
 }
 
-/// Judge every arm closed since the last run.
+/// Judge every arm closed since the last run. P0-5: then hold the sized
+/// lane's calibration to what was judged and what armed-live did.
 pub async fn run(config: &ShadowConfig) -> Result<RunReport, String> {
     let mut lanes = eval_lanes(config).into_iter();
     let first = lanes.next().ok_or("no lane to judge")?;
-    let mut report = run_lane(config, &first).await?;
+    let (mut report, _) = run_lane(config, &first).await?;
     if let Some(sized) = lanes.next() {
-        report.sized = Some(Box::new(run_lane(config, &sized).await?));
+        let (sized_report, judged) = run_lane(config, &sized).await?;
+        if let Some(c) = config.armed.sized.as_ref().and_then(|sz| sz.calibration.as_ref()) {
+            calibrate(c, config.evidence_ledger(), &judged, sized_report.cursor, now_ns() / 1_000_000)?;
+        }
+        report.sized = Some(Box::new(sized_report));
     }
     Ok(report)
 }
 
-async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, String> {
+/// P0-5: count a sized run's judged arms into the calibration file, once
+/// (its cursor past the file's), with what armed-live's ledger says it did
+/// with each, then derive and write it. It is written on every run, judged
+/// arms or none, so that its age says whether the evaluator runs.
+pub fn calibrate(
+    c: &crate::shadow::config::CalibrationConfig,
+    evidence: Option<&Path>,
+    judged: &[(Arm, Verdict)],
+    cursor: u64,
+    now_ms: u64,
+) -> Result<(), String> {
+    use super::calibration::{Calibration, Judged, LiveRead};
+    let what = |e: std::io::Error| format!("armed.sized.calibration {}: {e}", c.file.display());
+    let mut cal = Calibration::load(&c.file).map_err(what)?.unwrap_or_default();
+    let live = match evidence {
+        Some(path) => LiveRead::of(path, now_ms).map_err(|e| format!("armed.sized.calibration's live ledger {}: {e}", path.display()))?,
+        None => LiveRead { current: Vec::new(), archived: Vec::new() },
+    };
+    if cursor > cal.through_cursor {
+        let view = live.view();
+        let rows: Vec<Judged<'_>> = judged.iter().map(|(arm, verdict)| Judged { arm, verdict, live: view.of_arm(arm) }).collect();
+        cal.count(&rows, now_ms);
+        cal.through_cursor = cursor;
+    }
+    cal.derive(now_ms, c.days, &live.current);
+    cal.save(&c.file).map_err(what)
+}
+
+async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<(RunReport, Vec<(Arm, Verdict)>), String> {
     let urls: Vec<String> = config.rpc_http.iter().map(|u| u.expose().clone()).collect();
     let rpc: Arc<dyn RpcTransport> = Arc::new(
         FailoverTransport::connect(
@@ -583,13 +632,13 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
     let (span, lookback) = run_span_blocks(config.armed.block_time_ms);
     let (check, slack) = stale_blocks(config.armed.block_time_ms);
     let Some(Batch { arms: due, from, to, cursor: new_cursor, skipped }) = batch(due, span, lookback, check) else {
-        return Ok(report);
+        return Ok((report, Vec::new()));
     };
     report.skipped = skipped;
     if due.is_empty() {
         report.cursor = new_cursor;
         std::fs::write(&cursor_path, report.cursor.to_string()).map_err(|e| e.to_string())?;
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
     let pools: BTreeSet<Address> = due.iter().flat_map(|a| a.pools.iter().filter_map(|p| p.parse().ok())).collect();
     // R36: an armed pool may sit below the floor (a census target): every pool
@@ -647,14 +696,16 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
     let keys: Vec<(u64, String)> = fired.iter().map(|(_, k)| k.clone()).collect();
     let simulate: BTreeSet<usize> =
         sample_for_simulation(&keys, config.armed.eval_simulations_per_run).into_iter().map(|k| fired[k].0).collect();
+    let mut verdicts = Vec::with_capacity(judged.len());
     for (i, (arm, j)) in judged.iter().enumerate() {
         report.judged += 1;
         let v = verdict(&ctx, arm, j, shadowed[i], simulate.contains(&i), &mut report).await;
         ledger::append_line(&lane.verdicts, now, &v).map_err(|e| e.to_string())?;
+        verdicts.push(v);
     }
     report.cursor = new_cursor;
     std::fs::write(&cursor_path, report.cursor.to_string()).map_err(|e| e.to_string())?;
-    Ok(report)
+    Ok((report, judged.into_iter().map(|(arm, _)| arm).zip(verdicts).collect()))
 }
 
 struct Ctx<'a> {
@@ -937,7 +988,10 @@ async fn quote_at_fire(
     if arm.sized.is_some() {
         let terms = sized_terms_of(arm, cycle).ok_or("the sized arm's terms do not read")?;
         let price = wei(&arm.base_fee_wei)?.saturating_add(wei(&arm.bid_wei_per_gas).unwrap_or_default());
-        let (gross, verdict) = sized_verdict(super::plan::sized_outcome(cycle, &snap, &terms, price, &crate::live::gas::LEAN));
+        let outcome = super::plan::sized_outcome(cycle, &snap, &terms, price, &crate::live::gas::LEAN);
+        let gas = model_gas(arm, &terms, &outcome);
+        let (gross, mut verdict) = sized_verdict(outcome);
+        verdict.model_gas = Some(gas);
         return Ok((gross, Some(verdict)));
     }
     Ok((super::plan::armed_gross(cycle, &snap, wei(&arm.size_wei)?, wei(&arm.mid)?, wei(&arm.output_wei)?)?, None))

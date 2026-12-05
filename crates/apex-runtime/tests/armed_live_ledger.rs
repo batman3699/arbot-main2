@@ -54,6 +54,7 @@ fn landed(sender: Address, nonce: u64, hash: B256, net_wei: i128, at_ms: u64) ->
         start: None,
         paid_start: None,
         class: None,
+        gas_used: None,
     }
 }
 

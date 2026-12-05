@@ -74,6 +74,10 @@ pub enum LiveRecord {
         /// R40.1: what a `LeanExecutor3` landing was. Absent for R39's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<LandedClass>,
+        /// P0-5: the receipt's gas, which the calibration holds the model's
+        /// against. Absent before P0-5.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gas_used: Option<u64>,
     },
     /// `tx`'s bound has passed with the sender's nonce unmoved, so it can no
     /// longer land; with no `tx`, every hash at this sender/nonce has.
@@ -431,6 +435,28 @@ impl LiveLedger {
     }
 }
 
+/// P0-5: the ledger at `path` for a reader beside its writer: every complete
+/// record, and nothing written. A last line without its newline is a record
+/// being appended, and is left out; a malformed complete line is an error, as
+/// [`LiveLedger::open`] has it. `None` when there is no file.
+pub fn read_only(path: &Path) -> io::Result<Option<Vec<LiveRecord>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let complete = &bytes[..bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)];
+    let text = std::str::from_utf8(complete).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("armed live ledger is not UTF-8: {e}")))?;
+    let mut records = Vec::new();
+    for (index, line) in text.split_terminator('\n').enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        records.push(serde_json::from_str(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("armed live ledger line {}: {e}", index + 1)))?);
+    }
+    Ok(Some(records))
+}
+
 impl LiveLedger {
     /// Compact the ledger at `path` when it holds more than `above` records:
     /// the original is kept beside it, byte for byte, as
@@ -533,7 +559,7 @@ pub fn compact(records: &[LiveRecord], now_ms: u64, budget_wei: u128) -> Option<
 
 /// JSON numbers cannot exactly represent all u128/i128 wei values. Store them
 /// as base-10 strings in the append-only ledger.
-mod dec {
+pub(crate) mod dec {
     use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
     use std::fmt::Display;
     use std::str::FromStr;
@@ -552,7 +578,8 @@ mod dec {
     }
 }
 
-fn utc_day(at_ms: u64) -> String {
+/// `at_ms`'s UTC day, `YYYY-MM-DD`.
+pub(crate) fn utc_day(at_ms: u64) -> String {
     // Howard Hinnant's civil_from_days algorithm, with Unix epoch as day zero.
     // All arithmetic is integer-only, avoiding locale and timezone dependencies.
     let days = (at_ms / 86_400_000) as i64;

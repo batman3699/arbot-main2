@@ -841,6 +841,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         max_steps: sz.max_steps,
                         p_no_trade_ppm: sz.p_no_trade_ppm,
                         p_revert_ppm: sz.p_revert_ppm,
+                        measured: measured_rates(sz),
                         reprice_for: crate::armed::engine::REPRICE_FOR,
                         workers: crate::armed::engine::workers(),
                         l1_fee_bound_wei: a.l1_fee_bound_wei,
@@ -1093,6 +1094,10 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     let sized_window = |sz: &config::SizedConfig| (sz.window_s * 1_000).div_ceil(config.armed.block_time_ms.max(1)).max(1);
     let (armed_live, armed_live_sized) = match (config.live_lane(), &config.armed.live, &config.canary) {
         (Some(lane), Some(live), Some(k)) => {
+            // P0-5: before any worker reads a nonce.
+            if let Some(sz) = config.armed.sized.as_ref().filter(|s| s.mode == config::ArmedMode::Live) {
+                check_calibration(sz)?;
+            }
             let keys = crate::armed::keys::load(&live.keys_file).map_err(ShadowError::Boot)?;
             let (keys, beside) = lane_keys(keys, config.live_senders(), config.sized_beside().map_or(0, |sz| sz.max_senders))
                 .map_err(|(held, slots)| {
@@ -1197,6 +1202,52 @@ fn lane_keys<T>(mut keys: Vec<T>, first: usize, beside: usize) -> Result<(Vec<T>
     Ok((keys, rest))
 }
 
+/// P0-5: the sized lane's calibration as its boot reads it: none when the
+/// lane has no `calibration`, or no file yet; one that does not read is
+/// logged and taken as none.
+fn boot_calibration(sz: &config::SizedConfig) -> Option<crate::armed::calibration::Calibration> {
+    let c = sz.calibration.as_ref()?;
+    match crate::armed::calibration::Calibration::load(&c.file) {
+        Ok(cal) => cal,
+        Err(e) => {
+            error!(error = %e, file = %c.file.display(), "the sized lane's calibration does not read: taken as no evidence");
+            None
+        }
+    }
+}
+
+/// P0-5: the `NoTrade` and revert rates measured for each tier group, which
+/// the engine charges in place of the configuration's priors.
+fn measured_rates(sz: &config::SizedConfig) -> std::collections::BTreeMap<crate::armed::calibration::TierGroup, (u32, u32)> {
+    let measured = boot_calibration(sz).map(|c| c.measured()).unwrap_or_default();
+    for (group, (no_trade_ppm, revert_ppm)) in &measured {
+        info!(group = %group.name(), no_trade_ppm, revert_ppm, "the sized lane charges the rates its calibration measured");
+    }
+    measured
+}
+
+/// P0-5: a live sized lane's senders, held to its realised evidence: a tier
+/// group given more than one sender must have earned them, or the boot is
+/// refused, naming it. What each group's gate reads is logged; the worker
+/// holds each to it from the first send.
+fn check_calibration(sz: &config::SizedConfig) -> Result<(), ShadowError> {
+    let cal = boot_calibration(sz).unwrap_or_default();
+    let groups = sz.group_senders();
+    for (group, senders) in &groups {
+        let g = cal.group(*group);
+        info!(
+            group = %group.name(),
+            senders,
+            gate = ?g.map(|g| g.gate),
+            live_fires = g.map_or(0, |g| g.live.fires),
+            live_wins = g.map_or(0, |g| g.live.wins),
+            earned = cal.earned(*group),
+            "the sized lane's calibration at boot"
+        );
+    }
+    cal.check_senders(&groups).map_err(ShadowError::Boot)
+}
+
 /// R43: one live lane's worker, as its boot takes it: its senders' keys, the
 /// executor they send to, its ledger and budget, and, for the sized lane, its
 /// tiers and what a pending arm holds of the budget.
@@ -1208,6 +1259,8 @@ struct LaneBoot {
     window_blocks: u64,
     senders: crate::armed::sized::Senders,
     reserve: crate::armed::sized::Reserve,
+    /// P0-5: the sized lane's gate; R39's lane has none.
+    calibration: Option<crate::armed::live::CalibrationGate>,
 }
 
 impl LaneBoot {
@@ -1221,6 +1274,7 @@ impl LaneBoot {
             window_blocks,
             senders: crate::armed::sized::Senders::default(),
             reserve: crate::armed::sized::Reserve::WorstCase,
+            calibration: None,
         }
     }
 
@@ -1235,6 +1289,10 @@ impl LaneBoot {
             window_blocks,
             senders: crate::armed::sized::Senders { total: sz.max_senders, tiers: sz.spike_tiers(&config.armed) },
             reserve: sz.reserve,
+            calibration: sz
+                .calibration
+                .as_ref()
+                .map(|c| crate::armed::live::CalibrationGate { file: c.file.clone(), max_age_ms: c.max_age_s.saturating_mul(1_000) }),
         }
     }
 }
@@ -1249,7 +1307,7 @@ async fn boot_armed_live(
     lane: LaneBoot,
 ) -> Result<crate::armed::live::ArmedLive, ShadowError> {
     use crate::armed::live::{ArmedLive, LivePolicy};
-    let LaneBoot { keys, executor, ledger: ledger_path, budget_wei, window_blocks, senders: lane_senders, reserve } = lane;
+    let LaneBoot { keys, executor, ledger: ledger_path, budget_wei, window_blocks, senders: lane_senders, reserve, calibration } = lane;
     let a = &config.armed;
     let senders: Vec<Address> = keys.iter().map(LaneKey::address).collect();
     crate::armed::live_chain::check_executors(&**rpc, executor, &senders).await.map_err(ShadowError::Boot)?;
@@ -1287,6 +1345,8 @@ async fn boot_armed_live(
         // R43: the sized lane's tiers and reserve; R39's lane has neither.
         senders: lane_senders,
         reserve,
+        // P0-5: and its gate.
+        calibration,
     };
     let chain = Arc::new(crate::armed::live_chain::RpcChain::new(Arc::clone(rpc)));
     let worker = ArmedLive::new(keys, chain, Arc::new(submit), ledger, records, policy, executor, recipient, config.chain_id);

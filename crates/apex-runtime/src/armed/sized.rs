@@ -152,6 +152,10 @@ pub struct SizedSettings {
     /// its fires.
     pub p_no_trade_ppm: u32,
     pub p_revert_ppm: u32,
+    /// P0-5: the `NoTrade` and revert rates measured for each tier group
+    /// (`armed.sized.calibration`), as read at boot; a group not in it is
+    /// charged the priors.
+    pub measured: std::collections::BTreeMap<super::calibration::TierGroup, (u32, u32)>,
     /// How long a pass goes on pricing slots, and on how many threads.
     pub reprice_for: Duration,
     pub workers: usize,
@@ -171,6 +175,12 @@ impl SizedSettings {
     /// R43: the senders, split by tier.
     pub fn senders(&self) -> Senders {
         Senders { total: self.max_senders, tiers: self.tiers.clone() }
+    }
+
+    /// P0-5: the `NoTrade` and revert rates `tier`'s fires are charged:
+    /// its group's measured ones, else the priors.
+    pub fn rates_for(&self, tier: u8) -> (u32, u32) {
+        self.measured.get(&super::calibration::TierGroup::of(tier)).copied().unwrap_or((self.p_no_trade_ppm, self.p_revert_ppm))
     }
 
     /// R43: the priority cap `tier`'s bid is held to.
@@ -822,7 +832,8 @@ impl SizedEngine {
         let price = (base_fee_wei + point.bid.sent.per_gas) as f64;
         let no_trade = terms.read_gas as f64 * price + terms.l1_bound as f64;
         let revert = (terms.read_gas + u64::from(terms.swap_gas)) as f64 * price + terms.l1_bound as f64;
-        let costs = f64::from(s.p_no_trade_ppm) / 1e6 * no_trade + f64::from(s.p_revert_ppm) / 1e6 * revert;
+        let (p_no_trade_ppm, p_revert_ppm) = s.rates_for(point.tier);
+        let costs = f64::from(p_no_trade_ppm) / 1e6 * no_trade + f64::from(p_revert_ppm) / 1e6 * revert;
         won - chance(point.step) * costs
     }
 
@@ -1099,6 +1110,7 @@ mod tests {
             max_steps: 8,
             p_no_trade_ppm: 0,
             p_revert_ppm: 0,
+            measured: std::collections::BTreeMap::new(),
             reprice_for: Duration::MAX,
             workers: 1,
             l1_fee_bound_wei: 1_000_000_000_000,

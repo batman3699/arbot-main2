@@ -14,7 +14,11 @@
 //!   budget, with everything still pending counted at its own worst case
 //!   (R43: a spike tier's arm may hold a `NoTrade`'s cost of the budget
 //!   instead, `armed.sized.reserve`; its sender still holds the whole worst
-//!   case).
+//!   case);
+//! - P0-5: a sized arm's sender is one of the first its tier group's
+//!   realised evidence allows ([`super::calibration`]): one until the group
+//!   has earned more, none once it is stopped, one while the evidence is
+//!   missing or stale.
 //!
 //! **Write-ahead.** The submission is synced to the ledger before a byte is
 //! sent. An answer is the endpoint's word on that one hash: an acceptance or
@@ -42,6 +46,7 @@
 //! boot sends nothing until the reopened ledger's pending transactions are
 //! settled this way.
 
+use super::calibration::{Calibration, TierGroup};
 use super::lines::{Arm, ArmedLine};
 use super::live_ledger::{nonce_views, Halt, LiveLedger, LiveRecord, LiveState, PendingTx};
 use super::predicate::{self, Op, Predicate};
@@ -67,6 +72,8 @@ const BALANCE_TTL_MS: u64 = 60_000;
 const MAX_BUMPS: usize = 2;
 /// Head intervals the cadence guard takes the median of.
 const CADENCE_SAMPLES: usize = 20;
+/// P0-5: how often the calibration file is read again.
+const CALIBRATION_READ_MS: u64 = 60_000;
 const DAY_MS: u64 = 86_400_000;
 
 #[async_trait::async_trait]
@@ -134,6 +141,24 @@ pub struct LivePolicy {
     pub senders: super::sized::Senders,
     /// R43: what a pending spike arm holds of the budget.
     pub reserve: super::sized::Reserve,
+    /// P0-5: the sized lane's gate. None: R39's lane, which has none.
+    pub calibration: Option<CalibrationGate>,
+}
+
+/// P0-5: the calibration file the worker gates the sized lane's senders on,
+/// and the oldest it is trusted at.
+#[derive(Clone, Debug)]
+pub struct CalibrationGate {
+    pub file: PathBuf,
+    pub max_age_ms: u64,
+}
+
+/// P0-5: the calibration as last read, and what it allowed each group.
+#[derive(Default)]
+struct GateCache {
+    read_ms: Option<u64>,
+    calibration: Option<Calibration>,
+    allowed: BTreeMap<TierGroup, Option<usize>>,
 }
 
 pub struct ArmedLive {
@@ -150,6 +175,7 @@ pub struct ArmedLive {
     /// record made before it.
     turn: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
+    gate: Mutex<GateCache>,
 }
 
 struct Inner {
@@ -254,6 +280,10 @@ pub struct LiveReport {
     /// The furthest pending bound past the last head.
     pub expiry_horizon_blocks: Option<u64>,
     pub senders: Vec<SenderReport>,
+    /// P0-5: the senders each tier group's evidence allowed at its last
+    /// send; `null`, all it is given. Empty for R39's lane.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub calibration: BTreeMap<String, Option<usize>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -373,6 +403,7 @@ impl ArmedLive {
             ready: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),
             inner: Mutex::new(inner),
+            gate: Mutex::new(GateCache::default()),
         }
     }
 
@@ -491,6 +522,7 @@ impl ArmedLive {
             stops_reads: inner.stops_reads,
             expiry_horizon_blocks: horizon,
             senders,
+            calibration: self.gate().allowed.iter().map(|(g, n)| (g.key(), *n)).collect(),
         }
     }
 
@@ -643,6 +675,14 @@ impl ArmedLive {
         if let Some(t) = tier.filter(|_| !self.policy.senders.tiers.is_empty()) {
             if !self.policy.senders.slots(t).contains(&slot) {
                 return self.skip(arm.arm_id, sender, "tier", now_ms);
+            }
+        }
+        // P0-5: and only from the first of its group's senders that the
+        // group's realised evidence allows.
+        if let Some(allowed) = tier.and_then(|t| self.calibration_allows(t, now_ms)) {
+            let first = tier.map_or(0, |t| self.policy.senders.slots(t).start);
+            if slot.saturating_sub(first) >= allowed {
+                return self.skip(arm.arm_id, sender, "calibration", now_ms);
             }
         }
         // R37: a USDC arm's size is USDC's units, held to USDC's cap. R40.1: a
@@ -945,6 +985,7 @@ impl ArmedLive {
             start: sent.start,
             paid_start: (!in_weth).then(|| read.paid_wei.to_string()),
             class: super::live_ledger::LandedClass::of(r.success, read.sized),
+            gas_used: Some(r.gas_used),
         };
         self.record(landed, now_ms);
         let (day, day_loss, reached) = {
@@ -1037,6 +1078,42 @@ impl ArmedLive {
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn gate(&self) -> MutexGuard<'_, GateCache> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// P0-5: the senders `tier`'s group may send from at `now_ms`: `None`
+    /// with no gate (R39's lane), or when its evidence allows every one it
+    /// is given. The file is read at most once a minute; with none, or one
+    /// that does not read, a group sends from one sender, as with no
+    /// evidence.
+    fn calibration_allows(&self, tier: u8, now_ms: u64) -> Option<usize> {
+        let gate = self.policy.calibration.as_ref()?;
+        let group = TierGroup::of(tier);
+        let mut cache = self.gate();
+        if cache.read_ms.is_none_or(|at| now_ms.saturating_sub(at) >= CALIBRATION_READ_MS) {
+            cache.read_ms = Some(now_ms);
+            cache.calibration = match Calibration::load(&gate.file) {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(error = %e, file = %gate.file.display(), "armed live: the calibration does not read: one sender a tier group");
+                    None
+                }
+            };
+        }
+        let allowed = cache.calibration.as_ref().map_or(Some(1), |c| c.allowed(group, now_ms, gate.max_age_ms));
+        if cache.allowed.get(&group) != Some(&allowed) {
+            let name = group.name();
+            match allowed {
+                Some(0) => warn!(group = %name, "armed live: the calibration stops this tier group: its realised wins are credibly under half the predicted"),
+                Some(n) => info!(group = %name, senders = n, "armed live: the calibration holds this tier group to these senders"),
+                None => info!(group = %name, "armed live: the calibration allows this tier group every sender it is given"),
+            }
+            cache.allowed.insert(group, allowed);
+        }
+        allowed
     }
 }
 

@@ -222,6 +222,7 @@ fn sized_settings(max_senders: usize, tiers: Vec<SpikeTier>, reserve: Reserve) -
         max_steps: 8,
         p_no_trade_ppm: 20_000,
         p_revert_ppm: 0,
+        measured: std::collections::BTreeMap::new(),
         reprice_for: Duration::MAX,
         workers: 1,
         l1_fee_bound_wei: 1_000_000_000_000,
