@@ -388,10 +388,12 @@ pub struct SizedVerdict {
     pub ladder_end: bool,
 }
 
-/// R40.1: the plan terms a sized arm carries, and the reads its venues cost.
-/// None for a fixed-size arm, or a line that does not read.
+/// R40.1: the plan terms a sized arm carries, and the reads its venues cost:
+/// by its executor's model, [`crate::live::gas::SIZED4`] for a plan 4 arm
+/// (P0-1). None for a fixed-size arm, or a line that does not read.
 pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerms> {
     let s = arm.sized.as_ref()?;
+    let model = if s.plan4.is_some() { crate::live::gas::SIZED4 } else { crate::live::gas::SIZED };
     let rate = match &arm.start_per_eth {
         Some([num, den]) => Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?)),
         None => None,
@@ -404,7 +406,8 @@ pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerm
         l1_bound: s.l1_bound,
         min_net: s.min_net,
         max_steps: s.max_steps,
-        read_gas: crate::live::gas::SIZED.read.of(cycle.legs[0].venue) + crate::live::gas::SIZED.read.of(cycle.legs[1].venue),
+        read_gas: model.read.of(cycle.legs[0].venue) + model.read.of(cycle.legs[1].venue),
+        plan4: s.plan4,
     })
 }
 
@@ -1050,8 +1053,10 @@ async fn simulate(
     // R37: the executor the arm was built for; LeanExecutor2 before its
     // deploy runs its configured code. Code that does not read is no check.
     let executor = arm.executor.unwrap_or(config.executor.address);
-    // R40.1: `LeanExecutor3` before its deploy runs its configured code too.
-    let deployments = [config.armed.executor2.as_ref(), config.armed.sized.as_ref().map(|s| &s.executor3)];
+    // R40.1: `LeanExecutor3` before its deploy runs its configured code too,
+    // and P0-1's `LeanExecutor4`.
+    let sized = config.armed.sized.as_ref();
+    let deployments = [config.armed.executor2.as_ref(), sized.map(|s| &s.executor3), sized.and_then(|s| s.executor4.as_ref())];
     let pre = match deployments.into_iter().flatten().find(|e| e.address == executor) {
         Some(e) => match &e.runtime_code {
             Some(path) => Some(PreDeploy { code: format!("0x{}", std::fs::read_to_string(path).ok()?.trim().trim_start_matches("0x")) }),
@@ -1073,11 +1078,12 @@ async fn simulate(
 }
 
 /// The gross a simulated call's executor reported: the lean executor's
-/// `Profit(uint256 gross)` (R29), or R40.1's `Traded`'s `out − amountIn −
-/// lenderFee`.
+/// `Profit(uint256 gross)` (R29), R40.1's `Traded`'s `out − amountIn −
+/// lenderFee`, or P0-1's `out − amountIn`: `LeanExecutor4` borrows nothing.
 pub fn simulated_gross(call: &Value) -> Option<U256> {
     let profit = keccak256(b"Profit(uint256)");
     let traded: B256 = crate::canary::chain::TRADED.parse().ok()?;
+    let traded4: B256 = crate::canary::chain::TRADED4.parse().ok()?;
     call.get("logs").and_then(Value::as_array).and_then(|logs| {
         logs.iter().find_map(|l| {
             let t0: B256 = l.get("topics")?.get(0)?.as_str()?.parse().ok()?;
@@ -1087,6 +1093,8 @@ pub fn simulated_gross(call: &Value) -> Option<U256> {
                 word(0)
             } else if t0 == traded {
                 word(2)?.checked_sub(word(1)?)?.checked_sub(word(3)?)
+            } else if t0 == traded4 {
+                word(2)?.checked_sub(word(1)?)
             } else {
                 None
             }

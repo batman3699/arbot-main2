@@ -1,8 +1,9 @@
 //! An armed backrun's executor call (R26, R29). Floors only stop a trade that
 //! cannot repay its loan: once included, the fee is spent either way.
 
+use super::lines::Plan4;
 use crate::live::book::PoolSnapshot;
-use crate::live::calls::{lean2_hop, lean3_hop, lean_hop};
+use crate::live::calls::{lean2_hop, lean3_hop, lean4_hop, lean_hop};
 use crate::live::gas::{SettlementGas, SIZED};
 use crate::live::frontier::Cycle;
 use crate::live::lenders::LenderChoice;
@@ -12,6 +13,7 @@ use apex_exec::call::ExecutorCall;
 use apex_exec::lean::{lean_commitment, LeanHop, LeanPlan, SignedLeanPlan};
 use apex_exec::lean2::{lean2_commitment, Lean2Hop, Lean2Lender, Lean2Plan, SignedLean2Plan, StartToken};
 use apex_exec::lean3::{lean3_commitment, Lean3Plan, SignedLean3Plan};
+use apex_exec::lean4::{lean4_commitment, Lean4Plan, SignedLean4Plan};
 use apex_math::walk::{quote, walk, to_start, WalkLeg, WalkPrice, Walked};
 use apex_types::compat::u256_to_alloy;
 use ethers_core::types::U256 as EthersU256;
@@ -100,6 +102,9 @@ pub struct SizedTerms {
     /// The executor's reads and walk, as the gas model expects them: for
     /// predicting its early exit, and not in the plan.
     pub read_gas: u64,
+    /// P0-1: a plan for `LeanExecutor4`, with what it carries beyond plan
+    /// 3's terms; `None` for `LeanExecutor3`.
+    pub plan4: Option<Plan4>,
 }
 
 /// The cushion on the USDC rate the plan carries: 5%, for the window it waits.
@@ -109,18 +114,36 @@ impl SizedTerms {
     /// R57: the gas limit a sized arm on `cycle` carries: the plan's reads,
     /// swaps and overhead, then each of its `max_steps` at the dearer of the
     /// two pools' upward crossings (every venue's dearer way), plus the walk's
-    /// own step ([`SIZED`]`.step`), and a quarter more for refunds. The executor sizes
-    /// at execution and may take every step, so the limit covers them all.
-    /// Before R57 every sized arm carried 1,000,000: eight steps on a
-    /// Slipstream pair need about 1.33M, on a hooked pool about 1.56M.
+    /// own step (its model's: [`SIZED`]`.step`, or plan 4's), and a quarter
+    /// more for refunds. The executor sizes at execution and may take every
+    /// step, so the limit covers them all. Before R57 every sized arm carried
+    /// 1,000,000: eight steps on a Slipstream pair need about 1.33M, on a
+    /// hooked pool about 1.56M. A plan 4 hooked hop is limited as its block's
+    /// first swap: `hookSaving` comes off only the floor, at execution.
     pub fn gas_limit(&self, cycle: &Cycle, gas: &SettlementGas) -> u64 {
-        let step = gas.crossing_up.of(cycle.legs[0].venue).max(gas.crossing_up.of(cycle.legs[1].venue)).saturating_add(SIZED.step);
+        let walk = self.plan4.map_or(SIZED.step, |p| p.step_gas);
+        let step = gas.crossing_up.of(cycle.legs[0].venue).max(gas.crossing_up.of(cycle.legs[1].venue)).saturating_add(walk);
         let most = self
             .read_gas
             .saturating_add(u64::from(self.swap_gas))
             .saturating_add(u64::from(self.overhead))
             .saturating_add(u64::from(self.max_steps).saturating_mul(step));
         most.saturating_mul(5).div_ceil(4)
+    }
+
+    /// P0-2: the gas the walk's boundaries add to a trade: the crossings it
+    /// takes, and, for a plan 4 arm, its model's step for each boundary past
+    /// the first ([`crate::live::gas::SIZED4`]). Plan 3's model has no such
+    /// term: its swap gas was fitted with the steps folded in.
+    pub fn walk_gas(&self, walked: &Walked) -> u64 {
+        let steps = self.plan4.map_or(0, |p| u64::from(walked.steps.saturating_sub(1)).saturating_mul(p.step_gas));
+        walked.cross_gas.saturating_add(steps)
+    }
+
+    /// The gas a trade of `walked` uses, as the model has it: the reads, the
+    /// swaps, the overhead and the walk.
+    pub fn trade_gas(&self, walked: &Walked) -> u64 {
+        self.read_gas.saturating_add(u64::from(self.swap_gas)).saturating_add(u64::from(self.overhead)).saturating_add(self.walk_gas(walked))
     }
 
     /// The plan's rate: start units per 1e18 wei, the book's plus
@@ -212,7 +235,9 @@ fn outcome(
     if walked.size.is_zero() {
         return SizedOutcome::NoTrade(0);
     }
-    let ahead = terms.read_gas + u64::from(terms.swap_gas) + u64::from(terms.overhead) + walked.cross_gas;
+    // P0-2: a plan 4 floor counts its walk's steps as they are spent: the
+    // reads before it, the swaps after.
+    let ahead = terms.trade_gas(&walked);
     let cost = EthersU256::from(ahead).saturating_mul(wei_per_gas).saturating_add(EthersU256::from(terms.l1_bound));
     let floor = to_start(cost, price.rate).unwrap_or(EthersU256::MAX).saturating_add(EthersU256::from(terms.min_net));
     if gross < floor {
@@ -236,17 +261,23 @@ fn outcome(
 
 /// R40.1: the call for `LeanExecutor3`: no size, no hop minimums. A route with
 /// a v4 hop borrows from PoolManager whatever `lender` says, as R37's does.
+/// P0-1: with `terms.plan4`, the call for `LeanExecutor4` at `executor`
+/// instead ([`sized_call4`]), and `lender` is not used.
 #[allow(clippy::too_many_arguments)]
 pub fn sized_call(
     cycle: &Cycle,
     book: &BTreeMap<Address, Arc<PoolSnapshot>>,
     terms: &SizedTerms,
-    executor3: Address,
+    executor: Address,
     chain_id: u64,
     deadline: u64,
     lender: Lean2Lender,
     gas: &SettlementGas,
 ) -> Result<ExecutorCall, String> {
+    if let Some(p4) = terms.plan4 {
+        return sized_call4(cycle, book, terms, p4, executor, chain_id, deadline, gas);
+    }
+    let executor3 = executor;
     let start = match cycle.start {
         s if s == crate::live::frontier::WETH => StartToken::Weth,
         s if s == apex_exec::lean2::USDC => StartToken::Usdc,
@@ -275,6 +306,44 @@ pub fn sized_call(
     let declared = lean3_commitment(&plan, chain_id, executor3).map_err(|e| e.to_string())?;
     let checked = SignedLean3Plan::check(plan, declared, chain_id, executor3).map_err(|e| e.to_string())?;
     Ok(ExecutorCall::from_lean3(checked))
+}
+
+/// P0-1: the call for `LeanExecutor4`: plan 3's terms, no lender (hop 0's
+/// pool pays first), any start token the rate prices, and the fees plan 4
+/// carries that plan 3 read on chain ([`lean4_hop`]).
+#[allow(clippy::too_many_arguments)]
+fn sized_call4(
+    cycle: &Cycle,
+    book: &BTreeMap<Address, Arc<PoolSnapshot>>,
+    terms: &SizedTerms,
+    p4: Plan4,
+    executor4: Address,
+    chain_id: u64,
+    deadline: u64,
+    gas: &SettlementGas,
+) -> Result<ExecutorCall, String> {
+    let hop = |i: usize| {
+        let leg = &cycle.legs[i];
+        let pool = book.get(&leg.pool).ok_or_else(|| format!("{:#x} is not in the book", leg.pool))?;
+        lean4_hop(leg, pool, cross_gas(leg, gas))
+    };
+    let narrow = |v: EthersU256, what: &str| u128::try_from(u256_to_alloy(v)).map_err(|_| format!("the {what} {v} does not fit 128 bits"));
+    let plan = Lean4Plan {
+        start: cycle.start,
+        cap: narrow(terms.cap, "cap")?,
+        deadline,
+        rate: terms.plan_rate().map_or(Ok(0), |r| narrow(r, "rate"))?,
+        gas_overhead: terms.overhead,
+        swap_gas: terms.swap_gas,
+        hook_saving: p4.hook_saving,
+        l1_bound: terms.l1_bound,
+        min_net: terms.min_net,
+        max_steps: terms.max_steps,
+        hops: vec![hop(0)?, hop(1)?],
+    };
+    let declared = lean4_commitment(&plan, chain_id, executor4).map_err(|e| e.to_string())?;
+    let checked = SignedLean4Plan::check(plan, declared, chain_id, executor4).map_err(|e| e.to_string())?;
+    Ok(ExecutorCall::from_lean4(checked))
 }
 
 /// The armed plan's two hops, as `LeanExecutor2` runs them (R37).

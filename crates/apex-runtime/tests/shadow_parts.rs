@@ -535,6 +535,70 @@ fn the_shipped_canary_config_parses() {
     assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("runtime_code")), "{refused:?}");
 }
 
+/// P0-1: `armed.sized.executor4` makes the lane `LeanExecutor4`'s: the
+/// executor its arms are built for and sent to, and the code checked at
+/// boot. Unset, the lane is `LeanExecutor3`'s as before. Its address must be
+/// its own, and a live lane sends only to a deployed one.
+#[test]
+fn executor4_makes_the_sized_lane_lean_executor4s() {
+    use apex_runtime::shadow::config::{ArmedMode, Lane};
+    let e4 = "0x00000000000000000000000000000000000000e4";
+    let block = |address: &str| {
+        format!("    executor4:\n      address: \"{address}\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c4\"\n")
+    };
+    let var = "APEX_SECRET_SHADOW_TEST_EXECUTOR4";
+    let e = env(var, SECRET);
+    let base = denim_yaml(var);
+    let with = |section: &str| base.replace("executor:\n  address", &format!("{section}executor:\n  address"));
+    let sized = "  sized:\n    mode: shadow\n    ledger: var/s.jsonl\n    verdicts: var/sv.jsonl\n    executor3:\n      address: \"0x00000000000000000000000000000000000000e3\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c3\"\n";
+    let c = ShadowConfig::from_yaml_str(&with(&format!("{sized}{}", block(e4))), &e).unwrap();
+    let s = c.armed.sized.clone().expect("the section");
+    let (name, lane) = s.lane_executor();
+    assert_eq!((name, format!("{:#x}", lane.address)), ("armed.sized.executor4", e4.to_string()));
+    assert!(s.check_lane_executor_hash(lane.code_hash).is_ok());
+    let wrong = s.check_lane_executor_hash(B256::repeat_byte(1)).unwrap_err();
+    assert!(wrong.contains("armed.sized.executor4"), "{wrong}");
+    let mut flipped = c.clone();
+    flipped.armed.sized.as_mut().unwrap().mode = ArmedMode::Live;
+    assert_eq!(flipped.live_lane(), Some(Lane::Sized));
+    assert_eq!(format!("{:#x}", flipped.armed_executor()), e4, "the live lane sends to LeanExecutor4");
+    let three = ShadowConfig::from_yaml_str(&with(sized), &e).unwrap().armed.sized.unwrap();
+    assert_eq!((three.executor4.as_ref(), three.lane_executor().0), (None, "armed.sized.executor3"), "unset: LeanExecutor3's lane");
+
+    let refused = |text: String, field: &str| match ShadowConfig::from_yaml_str(&text, &e) {
+        Err(ShadowConfigError::Invalid(m)) => assert!(m.contains(field), "{m} should name {field}"),
+        other => panic!("{field}: expected a refusal, got {:?}", other.map(|c| c.armed.sized)),
+    };
+    refused(with(&format!("{sized}{}", block("0x00000000000000000000000000000000000000e3"))), "armed.sized.executor4");
+    let shared = format!(
+        "  executor2:\n    address: \"{e4}\"\n    code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c2\"\n{sized}{}",
+        block(e4)
+    );
+    refused(with(&shared), "armed.sized.executor4");
+
+    // The shipped canary, live, with LeanExecutor4 configured: deployed it
+    // loads; still carrying its pre-deploy runtime_code it is refused.
+    let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hash_line = "      code_hash: \"0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995\"\n";
+    let live = text
+        .replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1)
+        .replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1)
+        .replacen(hash_line, &format!("{hash_line}{}", block(e4)), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("canary.yaml");
+    std::fs::write(&at, &live).unwrap();
+    let keys = env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key");
+    let went = ShadowConfig::load_canary(at.to_str().unwrap(), &keys).unwrap();
+    let sz = went.armed.sized.as_ref().unwrap();
+    assert_eq!(format!("{:#x}", sz.lane_executor().1.address), e4);
+    let pre_deploy = live.replacen(&block(e4), &format!("{}      runtime_code: var/armed/LeanExecutor4.runtime.hex\n", block(e4)), 1);
+    assert_ne!(pre_deploy, live);
+    std::fs::write(&at, pre_deploy).unwrap();
+    let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &keys).unwrap_err();
+    assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("armed.sized.executor4.runtime_code")), "{refused:?}");
+}
+
 /// R31: a run that names no rival bids is refused: it would bid nothing.
 #[test]
 fn a_run_without_rival_bids_is_refused() {

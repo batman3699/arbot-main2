@@ -391,6 +391,12 @@ pub struct SizedConfig {
     pub ledger: PathBuf,
     pub verdicts: PathBuf,
     pub executor3: Executor2Config,
+    /// P0-1: `LeanExecutor4`. Set, the lane's arms are plan 4's, priced with
+    /// its gas model and sent to it, and `executor3` is neither checked nor
+    /// sent to; unset, the lane is `LeanExecutor3`'s, as before. Switch with
+    /// the lane stopped and its arms expired: a pending arm is its executor's.
+    #[serde(default)]
+    pub executor4: Option<Executor2Config>,
     /// 16, then 32, then 64 (the ramp).
     #[serde(default = "sixteen")]
     pub max_senders: usize,
@@ -525,6 +531,28 @@ pub fn check_executor2_hash(e: &Executor2Config, found: B256) -> Result<(), Stri
 /// R40.1: the same, for `LeanExecutor3` under `armed.sized.executor3`.
 pub fn check_executor3_hash(e: &Executor2Config, found: B256) -> Result<(), String> {
     check_executor_hash("armed.sized.executor3", e, found)
+}
+
+/// P0-1: the same, for `LeanExecutor4` under `armed.sized.executor4`.
+pub fn check_executor4_hash(e: &Executor2Config, found: B256) -> Result<(), String> {
+    check_executor_hash("armed.sized.executor4", e, found)
+}
+
+impl SizedConfig {
+    /// P0-1: the executor the lane builds for and sends to, and its key:
+    /// `executor4` when set, else `executor3`.
+    pub fn lane_executor(&self) -> (&'static str, &Executor2Config) {
+        match &self.executor4 {
+            Some(e) => ("armed.sized.executor4", e),
+            None => ("armed.sized.executor3", &self.executor3),
+        }
+    }
+
+    /// The configured code check of [`Self::lane_executor`].
+    pub fn check_lane_executor_hash(&self, found: B256) -> Result<(), String> {
+        let (name, e) = self.lane_executor();
+        check_executor_hash(name, e, found)
+    }
 }
 
 fn check_executor_hash(name: &str, e: &Executor2Config, found: B256) -> Result<(), String> {
@@ -690,9 +718,17 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         if sz.executor3.runtime_code.is_some() {
             return Err(invalid("armed.sized.executor3.runtime_code is the pre-deploy shadow's: live sends go to a deployed LeanExecutor3"));
         }
+        if sz.executor4.as_ref().is_some_and(|e| e.runtime_code.is_some()) {
+            return Err(invalid("armed.sized.executor4.runtime_code is the pre-deploy shadow's: live sends go to a deployed LeanExecutor4"));
+        }
     }
     if a.executor2.as_ref().is_some_and(|e| e.address == sz.executor3.address) {
         return Err(invalid("armed.sized.executor3 is armed.executor2's address: LeanExecutor3 is its own contract"));
+    }
+    if let Some(e4) = &sz.executor4 {
+        if e4.address == sz.executor3.address || a.executor2.as_ref().is_some_and(|e| e.address == e4.address) {
+            return Err(invalid("armed.sized.executor4 is armed.sized.executor3's or armed.executor2's address: LeanExecutor4 is its own contract"));
+        }
     }
     if !(1..=64).contains(&sz.max_senders)
         || !(1..=20).contains(&sz.band_cap_bps)
@@ -799,7 +835,7 @@ impl ShadowConfig {
     /// to: `LeanExecutor2` when `armed.executor2` is set, else v1.
     pub fn armed_executor(&self) -> Address {
         match (self.live_lane(), &self.armed.sized) {
-            (Some(Lane::Sized), Some(s)) => s.executor3.address,
+            (Some(Lane::Sized), Some(s)) => s.lane_executor().1.address,
             _ => self.armed.executor2.as_ref().map_or(self.executor.address, |e| e.address),
         }
     }

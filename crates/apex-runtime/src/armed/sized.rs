@@ -25,14 +25,14 @@
 use super::bid::{BidModel, ShareSample};
 use super::engine::{position, words_of, BidInputs, EngineStats, RouteBids};
 use super::targets::RouteWinners;
-use super::lines::{Arm, ArmedLine, SizedLine, StartAt};
+use super::lines::{Arm, ArmedLine, Plan4, SizedLine, StartAt};
 use super::moves::{spread_key, MoveStats};
 use super::plan::{sized_call, sized_trade, SizedOutcome, SizedTerms};
 use super::predicate;
 use super::threshold::{expected_net, sized_points, spike_point, trigger_up, Pricing, SizedArmPoint, SpikeTier, BAND_WIDTHS, SPIKE_TIER_BASE, TIER1_BID_STEPS};
 use crate::live::book::PoolSnapshot;
 use crate::live::frontier::Cycle;
-use crate::live::gas::{SettlementGas, LEAN, SIZED};
+use crate::live::gas::{SettlementGas, HOOK_SAVING4, LEAN, LEAN4, SIZED, SIZED4};
 use alloy_primitives::{keccak256, Address};
 use apex_exec::lean2::Lean2Lender;
 use apex_search::frontier::RouteId;
@@ -139,6 +139,9 @@ pub struct SizedSettings {
     pub liquidity_floor_bps: u32,
     pub tier2_multiple: u32,
     pub executor3: Address,
+    /// P0-1: `LeanExecutor4`, when configured: the lane's arms are then plan
+    /// 4's, priced with its own gas model, and `executor3` is not sent to.
+    pub executor4: Option<Address>,
     pub chain_id: u64,
     pub max_size_wei: u128,
     pub max_size_usdc: u128,
@@ -181,6 +184,12 @@ impl SizedSettings {
 
     pub fn max_size(&self, start: Address) -> U256 {
         U256::from(if start == apex_exec::lean2::USDC { self.max_size_usdc } else { self.max_size_wei })
+    }
+
+    /// The executor the lane's arms call: `LeanExecutor4` when configured,
+    /// else `LeanExecutor3`.
+    pub fn executor(&self) -> Address {
+        self.executor4.unwrap_or(self.executor3)
     }
 }
 
@@ -477,8 +486,12 @@ impl SizedEngine {
 
     /// The plan terms and lender for `c` sized up to `max`: that cap, or the
     /// largest holding when no lender holds it. `pools` are its two legs'.
+    /// P0-1: with `LeanExecutor4` configured, plan 4's ([`Self::terms4`]).
     fn terms_for(&self, c: &Cycle, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> (SizedTerms, Lean2Lender) {
         let s = &self.settings;
+        if s.executor4.is_some() {
+            return (self.terms4(c, pools, px, l1_upper_wei, max), Lean2Lender::Morpho);
+        }
         let (cap, lender, extra) = match px.lenders {
             Some(l) => match l.for_size(max) {
                 Some(choice) => (max, choice, choice.extra_gas),
@@ -510,8 +523,34 @@ impl SizedEngine {
             min_net: s.min_net_wei,
             max_steps: s.max_steps,
             read_gas: read,
+            plan4: None,
         };
         (terms, lender)
+    }
+
+    /// P0-1, P0-2: plan 4's terms for `c` sized up to `max`. No lender: hop
+    /// 0's pool pays its output first, so the cap is `max` whatever a lender
+    /// holds, and no lender's gas is paid. Priced with `LeanExecutor4`'s own
+    /// model ([`SIZED4`], [`LEAN4`]), each hooked hop as its block's first
+    /// swap: the executor takes [`HOOK_SAVING4`] off its floor when the hook
+    /// has cached the block's fee, and the model does not count on that.
+    fn terms4(&self, c: &Cycle, pools: [&PoolSnapshot; 2], px: &Pricing, l1_upper_wei: u128, max: U256) -> SizedTerms {
+        let s = &self.settings;
+        let read = SIZED4.read.of(c.legs[0].venue) + SIZED4.read.of(c.legs[1].venue);
+        let fee_writes = pools.iter().filter(|p| p.v4_protocol_fee_on()).count() as u64 * crate::live::gas::PROTOCOL_FEE_WRITE;
+        let wraps = pools.iter().filter(|p| p.spec.v4.is_some_and(|k| k.native)).count() as u64 * crate::live::gas::NATIVE_WRAP;
+        let swap = LEAN4.hop.of(c.legs[0].venue) + LEAN4.hop.of(c.legs[1].venue) + fee_writes + wraps;
+        SizedTerms {
+            cap: max,
+            rate: px.rate,
+            overhead: u32::try_from(SIZED4.overhead).unwrap_or(u32::MAX),
+            swap_gas: u32::try_from(swap).unwrap_or(u32::MAX),
+            l1_bound: u64::try_from(l1_upper_wei.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
+            min_net: s.min_net_wei,
+            max_steps: s.max_steps,
+            read_gas: read,
+            plan4: Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }),
+        }
     }
 
     /// The band, of [`BAND_WIDTHS`] within the cap, with the best chance of a
@@ -726,7 +765,7 @@ impl SizedEngine {
                     if live.arm.to_block <= head {
                         let deadline = now_ns / 1_000_000_000 + s.window_s + 1;
                         let (terms, lender) = p.plan(tier);
-                        let Ok(call) = sized_call(c, snapshot, terms, s.executor3, s.chain_id, deadline, lender, &px.gas) else { continue };
+                        let Ok(call) = sized_call(c, snapshot, terms, s.executor(), s.chain_id, deadline, lender, &px.gas) else { continue };
                         let calldata = format!("0x{}", alloy_primitives::hex::encode(call.data()));
                         live.arm.to_block = to_block;
                         live.arm.deadline = deadline;
@@ -904,8 +943,10 @@ impl SizedEngine {
         predicates.push(predicate::expiry(to_block));
         let deadline = now_ns / 1_000_000_000 + s.window_s + 1;
         let pxc = px.for_cycle(c)?;
-        let call = sized_call(c, snapshot, terms, s.executor3, s.chain_id, deadline, plan_lender, &px.gas).ok()?;
+        let call = sized_call(c, snapshot, terms, s.executor(), s.chain_id, deadline, plan_lender, &px.gas).ok()?;
         let lender = match call.plan() {
+            // P0-1: hop 0's pool pays first; nothing is borrowed.
+            apex_exec::call::CallPlan::Lean4(_) => "none",
             apex_exec::call::CallPlan::Lean3(plan) if plan.lender == Lean2Lender::PoolManager => "pool_manager",
             _ if plan_lender == Lean2Lender::Morpho => "morpho",
             _ => "balancer",
@@ -953,7 +994,7 @@ impl SizedEngine {
             p_win: point.bid.sent.p_win,
             renewals: Vec::new(),
             start: (c.start != crate::live::frontier::WETH).then_some(c.start),
-            executor: Some(s.executor3),
+            executor: Some(s.executor()),
             start_per_eth: pxc.rate.map(|(num, den)| [num.to_string(), den.to_string()]),
             bid_model: Some(point.bid.choice.label()),
             alt_bid_wei_per_gas: point.bid.alt.map(|b| b.per_gas.to_string()),
@@ -972,6 +1013,7 @@ impl SizedEngine {
                 l1_bound: terms.l1_bound,
                 min_net: terms.min_net,
                 max_steps: terms.max_steps,
+                plan4: terms.plan4,
             }),
         })
     }
@@ -1039,6 +1081,7 @@ mod tests {
             liquidity_floor_bps: 9_800,
             tier2_multiple: 10,
             executor3: Address::repeat_byte(0xe3),
+            executor4: None,
             chain_id: 8453,
             max_size_wei: 10u128.pow(24),
             max_size_usdc: 12_000_000_000,

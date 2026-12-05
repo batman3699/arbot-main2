@@ -1200,6 +1200,7 @@ fn sized_arm(arm_id: u64, slot: u16, tier: u8, bid: u128, cap: u128) -> Arm {
         l1_bound: 1,
         min_net: 1,
         max_steps: 8,
+        plan4: None,
     };
     Arm { rung: tier, sized: Some(sized), ..arm(arm_id, slot, bid, SIZED_LIMIT) }
 }

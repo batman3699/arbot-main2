@@ -138,6 +138,21 @@ pub struct SizedLine {
     pub l1_bound: u64,
     pub min_net: u64,
     pub max_steps: u8,
+    /// P0-1: what a plan 4 (`LeanExecutor4`) arm carries beyond plan 3's
+    /// terms. Absent: a plan 3 arm, priced with [`crate::live::gas::SIZED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan4: Option<Plan4>,
+}
+
+/// P0-1: a plan 4 arm's own terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan4 {
+    /// P0-7: the plan's `hookSaving`, what a hooked hop saves when its pool
+    /// has already swapped in the block.
+    pub hook_saving: u32,
+    /// P0-2: the model's gas for each boundary the walk reaches past the
+    /// first, beyond the pool's own crossing ([`crate::live::gas::SIZED4`]).
+    pub step_gas: u64,
 }
 
 /// R41: a pool's start point: its newest applied log, `(block, log_index)`,
@@ -171,12 +186,19 @@ impl Arm {
     }
 
     /// R44: what a `NoTrade` on this arm's route uses, by the venues its line
-    /// names; a venue this build does not know, the dearest pair's.
+    /// names; a venue this build does not know, the dearest pair's. P0-1: by
+    /// the executor's own model, a plan 4 arm's [`crate::live::gas::SIZED4`].
     pub fn no_trade_gas(&self) -> u64 {
-        use crate::live::{gas::SIZED, inventory::Venue};
+        use crate::live::{gas::{SIZED, SIZED4}, inventory::Venue};
+        let model = if self.plan4().is_some() { SIZED4 } else { SIZED };
         match (Venue::named(&self.venues[0]), Venue::named(&self.venues[1])) {
-            (Some(a), Some(b)) => SIZED.no_trade(a, b),
-            _ => SIZED.no_trade_ceiling(),
+            (Some(a), Some(b)) => model.no_trade(a, b),
+            _ => model.no_trade_ceiling(),
         }
+    }
+
+    /// P0-1: a plan 4 arm's own terms; `None` for any other arm.
+    pub fn plan4(&self) -> Option<Plan4> {
+        self.sized.as_ref().and_then(|s| s.plan4)
     }
 }

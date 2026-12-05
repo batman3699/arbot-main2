@@ -213,6 +213,7 @@ fn sized_settings(max_senders: usize, tiers: Vec<SpikeTier>, reserve: Reserve) -
         liquidity_floor_bps: 9_800,
         tier2_multiple: 10,
         executor3: EXECUTOR3,
+        executor4: None,
         chain_id: 8453,
         max_size_wei: 5 * 10u128.pow(18),
         max_size_usdc: 12_000_000_000,
@@ -951,4 +952,62 @@ fn the_sized_engine_asks_each_cycle_s_winners_in_its_start_token() {
     assert!(asked.iter().any(|(s, _, _)| *s == WETH), "a WETH cycle asked in WETH: {asked:?}");
     let routes: BTreeSet<_> = cycles.values().map(|c| (c.start, c.legs[0].pool, c.legs[1].pool)).collect();
     assert!(asked.is_subset(&routes), "only cycles' own (start, pools): {asked:?}");
+}
+
+// ------------------------------------------------- P0-1: LeanExecutor4
+
+const EXECUTOR4: Address = address!("00000000000000000000000000000000000e3e04");
+
+/// P0-1, P0-2: the same pair's limit under `LeanExecutor4`'s model: no
+/// lender's extra, its reads, hops and overhead, and its own walk step.
+const fn limit4() -> u64 {
+    use apex_runtime::live::gas::{LEAN4, SIZED4};
+    let most = SIZED4.read.uniswap_v3
+        + SIZED4.read.pancake_v3
+        + LEAN4.hop.uniswap_v3
+        + LEAN4.hop.pancake_v3
+        + SIZED4.overhead
+        + 8 * (LEAN.crossing_up.pancake_v3 + SIZED4.step);
+    (most * 5).div_ceil(4)
+}
+
+/// P0-1: with `LeanExecutor4` configured every arm is plan 4's: sent to it,
+/// borrowing nothing, so sized to the whole cap whatever a lender holds, and
+/// priced, limited and reserved by its own model.
+#[test]
+fn with_lean_executor4_every_arm_is_plan4s() {
+    use apex_runtime::armed::lines::Plan4;
+    use apex_runtime::live::gas::{HOOK_SAVING4, LEAN4, SIZED4};
+    let (_, snap) = engine(16);
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+    settings.executor4 = Some(EXECUTOR4);
+    assert_eq!(settings.executor(), EXECUTOR4);
+    let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+    // Balancer holds 1 WETH: plan 3 would size to it; plan 4 borrows nothing.
+    let mut p = px();
+    p.lenders = Some(apex_runtime::live::lenders::Lenders { balancer: U256::exp10(18), morpho: None });
+    let lines = e.tick(&snap, 1_000, 300_000, &p, 1, 10_000_000_000_000_000, 1_500_000_000);
+    let armed = arms(&lines);
+    assert_eq!(armed.len(), 4, "two cycles, a trigger leg each way, tier 1 each");
+    for a in &armed {
+        let sized = a.sized.as_ref().expect("a sized arm");
+        assert_eq!(a.executor, Some(EXECUTOR4));
+        assert_eq!(a.lender, "none");
+        assert_eq!(sized.plan4, Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }));
+        assert_eq!(sized.cap, (5 * 10u128.pow(18)).to_string(), "the size cap, not the lender's holding");
+        assert_eq!(u64::from(sized.gas_overhead), SIZED4.overhead);
+        assert_eq!(u64::from(sized.swap_gas), LEAN4.hop.uniswap_v3 + LEAN4.hop.pancake_v3);
+        assert_eq!(a.no_trade_gas(), SIZED4.read.uniswap_v3 + SIZED4.read.pancake_v3);
+        assert_eq!(a.gas_limit, limit4(), "the route's own limit, by plan 4's model");
+        assert!(a.calldata.starts_with("0x3a276523"), "run(bytes)");
+        let data = alloy_primitives::hex::decode(&a.calldata[2..]).unwrap();
+        assert_eq!(data.len(), 68 + 192, "a 185-byte plan");
+        assert_eq!(data[68], 2, "two hops");
+        assert_eq!(&data[69..89], WETH.as_slice(), "from WETH");
+    }
+    // The same pair under plan 3 sizes to what Balancer holds.
+    let (e3, _) = engine(16);
+    let three = e3.tick(&snap, 1_000, 300_000, &p, 1, 10_000_000_000_000_000, 1_500_000_000);
+    assert!(arms(&three).iter().all(|a| a.executor == Some(EXECUTOR3) && a.sized.as_ref().unwrap().cap == 10u128.pow(18).to_string()));
 }

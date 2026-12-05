@@ -196,6 +196,77 @@ pub const SIZED: SizedGas = SizedGas {
     overhead: 110_000,
 };
 
+/// P0-1, P0-2: **`LeanExecutor4`'s model**, from
+/// `test/fork/LeanExecutor4Fork.t.sol` at block 58,230,400 with `LeanSizer4`:
+/// receipt gas, each call its own transaction, the refund already off. No
+/// lender, so no lender's extra gas.
+///
+/// `read` is each venue's half of a `NoTrade` (no gap) on its route: Uniswap
+/// with PancakeSwap 85,695 and 85,777, split as [`SIZED`] splits them (2,100
+/// apart); with Aerodrome v2 81,486, its fee in the plan (P0-1c); with the
+/// hooked Slipstream pool 92,410, its fee in the plan (P0-1d; 196,028 when
+/// `fee()` is read, which a plan from [`crate::armed::plan`] never asks for).
+/// The venues not measured through this executor load as `LeanExecutor3`
+/// loads them: [`SIZED`]'s, plus the 2,100 Uniswap's half grew by.
+///
+/// `overhead` is the plan's `gasOverhead`, what the executor's own floor
+/// cannot see: the intrinsic 21,000, about 2,800 of calldata for two hops and
+/// the `Traded` event after the last `gasleft()`, with room. `step` is each
+/// boundary past the first, beyond the pool's own crossing: 351k over seven
+/// on PancakeSwap's spacing-1 pool falling (50.1k each, 32.1k its crossing),
+/// 285k over five rising (56.9k each, 36.3k its crossing). The sizer's reads
+/// warm the slots the swap then crosses, so this is net of that.
+///
+/// [`LEAN4`]'s hops close each pair's trade, each pool's swap as the block's
+/// first on it (the dearer way: the trigger pool has swapped already).
+/// Uniswap's 92,000 anchors them; each other venue's is its trade with
+/// Uniswap less Uniswap's hop, the two reads and the overhead: PancakeSwap's
+/// 311,936 the dearer of its two orders (259,480 the other), Aerodrome's
+/// 326,189 (283,719), Slipstream's 373,049, the hooked pool's 501,958 first
+/// in its block. v4's is from `LeanExecutor4NativeForkTest` at block
+/// 63,570,000 (300,977 with Uniswap, less [`NATIVE_WRAP`]); the second
+/// Slipstream factory's is the first's plus [`LEAN`]'s difference.
+///
+/// Held to those trades, the model is exact on the dearer order of each pair
+/// and up to 20% over on the cheaper (Uniswap selling first into PancakeSwap
+/// costs 52k more than the reverse); on the six- and eight-boundary trades it
+/// is 0.3% and 12% over. [`SIZED`] with [`LEAN`] priced the same in-range
+/// trades 40-70% over. Its check against our own receipts is P0-5's.
+pub const SIZED4: SizedGas = SizedGas {
+    read: PerVenue {
+        uniswap_v3: 41_900,
+        slipstream: 64_100,
+        slipstream_v3: 72_100,
+        slipstream_hook: 50_600,
+        pancake_v3: 44_000,
+        aerodrome_v2: 39_600,
+        uniswap_v4: 47_100,
+    },
+    step: 21_000,
+    overhead: 32_000,
+};
+
+/// P0-1, P0-2: `LeanExecutor4`'s swaps, as [`SIZED4`] fits them. Crossings
+/// are the pools' own, [`MEASURED`]'s.
+pub const LEAN4: SettlementGas = SettlementGas {
+    hop: PerVenue {
+        uniswap_v3: 92_000,
+        slipstream: 143_000,
+        slipstream_v3: 166_500,
+        slipstream_hook: 285_500,
+        pancake_v3: 102_000,
+        aerodrome_v2: 120_700,
+        uniswap_v4: 83_000,
+    },
+    ..MEASURED
+};
+
+/// P0-7: what a hooked hop saves when its pool has already swapped this
+/// block, `hookSaving` in plan 4: R44's fork, 365,911 for the hooked pool's
+/// first swap of a block less 228,218 for its second. `LeanExecutor4Fork`
+/// measured 132,650 on a whole trade, within the 5% it is held to.
+pub const HOOK_SAVING4: u32 = 137_693;
+
 /// A slot written from zero, 22,100 cold, over one already non-zero, 5,000.
 pub const ZERO_SLOT_PREMIUM: u64 = 17_100;
 

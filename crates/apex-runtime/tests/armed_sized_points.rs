@@ -63,7 +63,7 @@ fn px() -> Pricing {
 }
 
 fn terms() -> SizedTerms {
-    SizedTerms { cap: U256::exp10(18) * 5, rate: None, overhead: 60_000, swap_gas: 250_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 30_000 }
+    SizedTerms { cap: U256::exp10(18) * 5, rate: None, overhead: 60_000, swap_gas: 250_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 30_000, plan4: None }
 }
 
 /// Both pools at one price: a slot whose trigger must move to open a gap.

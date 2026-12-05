@@ -40,7 +40,7 @@
 //! naming any other source — or none — is refused rather than built into a plan
 //! that reverts.
 
-use crate::live::book::PoolBook;
+use crate::live::book::{PoolBook, PoolSnapshot};
 use crate::live::frontier::{Cycle, Leg};
 use crate::live::inventory::Venue;
 use crate::live::pricing::LiveCycle;
@@ -153,6 +153,40 @@ pub fn lean3_hop(leg: &Leg, spacing: i32, cross_gas: u64) -> Result<apex_exec::l
         }
     };
     Ok(Lean3Hop { kind, pool, token_out: leg.token_out, fee, tick_spacing, cross_gas })
+}
+
+/// P0-1: a hop as `LeanExecutor4` runs it. `pool` is the leg's pool in the
+/// book: its tick spacing, and two fees plan 4 carries that plan 3 read on
+/// chain. An Aerodrome v2 pool's is the book's, the factory's in basis points
+/// times 100, which is exact. A hooked Slipstream pool's is what the block's
+/// first swap on it would pay at its tick ([`DynamicFee::first_in_block`]):
+/// the executor uses it only when the pool has not swapped in the block, and
+/// reads the hook's cache when it has. A pool the hook charges nothing is
+/// carried at 1 ppm: 0 would have the executor run `fee()` (about 104k gas,
+/// which [`crate::live::gas::SIZED4`] does not count) to learn the same, and
+/// 1 ppm only has it expect a hair less than the pool pays.
+///
+/// [`DynamicFee::first_in_block`]: crate::live::book::DynamicFee::first_in_block
+pub fn lean4_hop(leg: &Leg, pool: &PoolSnapshot, cross_gas: u64) -> Result<apex_exec::lean4::Lean4Hop, String> {
+    use apex_exec::lean4::{Hop4Kind, Lean4Hop};
+    let cross_gas = u16::try_from(cross_gas).map_err(|_| format!("a crossing's gas {cross_gas} does not fit two bytes"))?;
+    let spacing = pool.state.tick_spacing;
+    let (kind, address, fee, tick_spacing) = match leg.venue {
+        Venue::UniswapV3 => (Hop4Kind::UniswapV3, leg.pool, leg.fee_ppm, spacing),
+        Venue::PancakeV3 => (Hop4Kind::PancakeV3, leg.pool, leg.fee_ppm, spacing),
+        Venue::Slipstream | Venue::SlipstreamV3 => (Hop4Kind::Slipstream, leg.pool, 0, spacing),
+        Venue::SlipstreamHook => {
+            let fee = pool.dynamic_fee.map_or(pool.state.fee_ppm, |d| d.first_in_block(pool.state.tick));
+            (Hop4Kind::SlipstreamHooked, leg.pool, fee.max(1), spacing)
+        }
+        Venue::AerodromeV2 => (Hop4Kind::AerodromeV2, leg.pool, pool.state.fee_ppm, 0),
+        Venue::UniswapV4 => {
+            let k = leg.v4.ok_or_else(|| format!("the v4 pool {:#x} has no key", leg.pool))?;
+            let kind = if k.native { Hop4Kind::UniswapV4Native } else { Hop4Kind::UniswapV4 };
+            (kind, k.hooks, k.fee, k.tick_spacing)
+        }
+    };
+    Ok(Lean4Hop { kind, pool: address, token_out: leg.token_out, fee, tick_spacing, cross_gas })
 }
 
 pub fn lean2_hop(leg: &Leg, quote: U256, min_out: U256) -> Result<apex_exec::lean2::Lean2Hop, String> {

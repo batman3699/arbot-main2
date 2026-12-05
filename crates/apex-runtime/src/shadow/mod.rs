@@ -810,17 +810,18 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     // R40.1: the sized lane, beside R39's on the same book: built only on
     // its executor's configured code. Live refuses to boot without it; in
     // shadow it is left out with a warning.
+    // P0-1: the lane's executor is `LeanExecutor4` when configured.
     let armed_sized = match &config.armed.sized {
         Some(sz) => {
-            let e = &sz.executor3;
+            let (name, e) = sz.lane_executor();
             let found = match &e.runtime_code {
                 Some(path) => std::fs::read_to_string(path)
-                    .map_err(|err| format!("armed.sized.executor3.runtime_code {}: {err}", path.display()))
-                    .and_then(|t| alloy_primitives::hex::decode(t.trim()).map_err(|err| format!("armed.sized.executor3.runtime_code: {err}")))
+                    .map_err(|err| format!("{name}.runtime_code {}: {err}", path.display()))
+                    .and_then(|t| alloy_primitives::hex::decode(t.trim()).map_err(|err| format!("{name}.runtime_code: {err}")))
                     .map(alloy_primitives::keccak256),
-                None => reads.code_hash(e.address, head).await.map_err(|err| format!("armed.sized.executor3's code: {err}")),
+                None => reads.code_hash(e.address, head).await.map_err(|err| format!("{name}'s code: {err}")),
             };
-            match found.and_then(|h| config::check_executor3_hash(e, h)) {
+            match found.and_then(|h| sz.check_lane_executor_hash(h)) {
                 Ok(()) => {
                     let a = &config.armed;
                     let settings = crate::armed::sized::SizedSettings {
@@ -830,7 +831,8 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         band_cap_bps: sz.band_cap_bps,
                         liquidity_floor_bps: a.liquidity_floor_bps,
                         tier2_multiple: sz.tier2_multiple,
-                        executor3: e.address,
+                        executor3: sz.executor3.address,
+                        executor4: sz.executor4.as_ref().map(|e| e.address),
                         chain_id: base.0,
                         max_size_wei: a.max_size_wei,
                         max_size_usdc: a.max_size_usdc,
@@ -862,7 +864,8 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         }
                     }
                     info!(
-                        executor3 = %e.address,
+                        executor = %e.address,
+                        plan = if sz.executor4.is_some() { 4 } else { 3 },
                         mode = ?sz.mode,
                         senders = sz.max_senders,
                         spike_tiers = sz.tiers.len(),
@@ -874,7 +877,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                 }
                 Err(why) if sz.mode == config::ArmedMode::Live => return Err(ShadowError::Boot(why)),
                 Err(why) => {
-                    warn!(%why, "LeanExecutor3 is not the configured code: the sized lane arms nothing");
+                    warn!(%why, "the sized lane's executor is not the configured code: the sized lane arms nothing");
                     None
                 }
             }
@@ -1221,11 +1224,12 @@ impl LaneBoot {
         }
     }
 
-    /// The sized lane: to `LeanExecutor3`, on its own budget, tiers and reserve.
+    /// The sized lane: to `LeanExecutor3`, or `LeanExecutor4` when configured
+    /// (P0-1), on its own budget, tiers and reserve.
     fn sized(config: &ShadowConfig, sz: &config::SizedConfig, keys: Vec<LaneKey>, ledger: std::path::PathBuf, window_blocks: u64) -> Self {
         Self {
             keys,
-            executor: sz.executor3.address,
+            executor: sz.lane_executor().1.address,
             ledger,
             budget_wei: config.sized_budget_wei(),
             window_blocks,

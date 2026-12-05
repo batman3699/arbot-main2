@@ -732,6 +732,63 @@ bytes, the lenders, kinds 0 to 4 and the storage layout are unchanged; a kind
   §5c with this revision: R51's code was never deployed, so the owner's one
   deploy carries both.
 
+### f. P0-1: `LeanExecutor4` (shadow first)
+
+`LeanExecutor4` sizes as `LeanExecutor3` does, to the wei (`LeanSizer4`), and
+borrows from no lender: hop 0's pool pays its output first, the route runs in
+its callback, and hop 0 is paid from what the route returns. It reads an
+Aerodrome v2 pool's fee and a hooked Slipstream pool's first-swap fee from the
+plan, and the hook's block cache when the pool has already swapped
+(`hookSaving` then comes off its floor). Its plan is version 6, `87 + 49n`
+bytes (`crates/apex-exec/src/lean4.rs`). On the Base fork
+(`test/fork/LeanExecutor4Fork.t.sol`) an in-range Uniswap/PancakeSwap trade is
+259k or 312k gas by its order, and the hooked pair 379k when the hooked pool
+has swapped in the block, 502k when ours is its first swap.
+
+The runtime prices a plan 4 arm with its own model (`SIZED4`, `LEAN4`,
+`crates/apex-runtime/src/live/gas.rs`): no lender's gas, each pool's swap as
+its block's first, and 21,000 for each boundary past the first. A plan 3 arm
+keeps `SIZED` and `LEAN`, which priced the same in-range trades 40 to 70% over.
+
+- **Configure it** with `armed.sized.executor4` (`address`, `code_hash`, and
+  `runtime_code` before the deploy). Set, every arm of the lane is plan 4's,
+  sent to `executor4`, and the boot checks that code instead of
+  `executor3`'s; `executor3` stays required and is not sent to. Unset, nothing
+  changes. Its address may be neither `executor3`'s nor `armed.executor2`'s,
+  and live refuses its `runtime_code`.
+- **Shadow first**, as §5a: the placeholder address and `runtime_code`.
+  `ops/host/deploy.sh` packages `dist/LeanExecutor4.runtime.hex` and refuses
+  unless its keccak is the revision's `armed.sized.executor4.code_hash`:
+
+```
+# install -o apex -g apex -m 0644 /root/dist/LeanExecutor4.runtime.hex /opt/apex/var/armed/LeanExecutor4.runtime.hex
+```
+
+  The boot logs "the sized lane arms beside R39's" with `plan=4`; on a hash
+  mismatch, "the sized lane's executor is not the configured code: the sized
+  lane arms nothing". `apex armed-eval` simulates each fire against that code
+  and reads its `Traded` (no lender's fee: the gross is `out − amountIn`).
+- **Deploy and authorize** (the owner): `forge build
+  script/DeployLeanExecutor4.s.sol`, a dry run, the broadcast; the printed
+  hash and address go into `executor4`, `runtime_code` goes. Authorize the
+  lane's senders in one transaction, `AuthorizeArmedSenders --sig
+  "runBatchFrom(string)"` with the senders file's `executor` set to the new
+  address (`LeanExecutor4` has `setExecutors`).
+- **Switch with the lane stopped and its arms expired**: a pending arm is its
+  executor's, and the worker sends only to its configured executor. Stop
+  `apex-canary`, wait `armed.sized.window_s` past the last arm, change the
+  config, start it.
+- **Rollback**: remove `executor4`, restart. `LeanExecutor3` stays deployed
+  and authorized.
+- A profit that nets in PoolManager (a route that starts on a v4 pool) is
+  taken straight to the recipient: its `Transfer` is from PoolManager, which
+  the receipt reader counts as paid. In our own transaction only our
+  executor's `take` can make it.
+- Not yet: three- and four-hop plans (the executor trades them; the runtime
+  arms two hops), and pricing a hooked hop that is not its block's first
+  (P0-7: the model charges every hooked hop as the first, which is
+  conservative). The model's check against our own receipts is P0-5's.
+
 ## 6. R43: spike tiers on the sized lane
 
 Over 2026-11-03..09, 41 trades of $100 or more held 56% of the value on the

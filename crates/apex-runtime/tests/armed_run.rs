@@ -915,6 +915,11 @@ fn a_simulated_sized_fires_gross_is_traded_net_of_the_loan_and_fee() {
     let call = |topic: &str| serde_json::json!({ "logs": [{ "topics": [topic, "0x00"], "data": data }] });
     assert_eq!(simulated_gross(&call(TRADED)), Some(U256::from(9_000u64)));
     assert_eq!(simulated_gross(&call(NO_TRADE)), None, "a NoTrade grossed nothing");
+    // P0-1: LeanExecutor4's borrows nothing: out − amountIn.
+    let words4 = [0u128, 2_000_000, 2_010_000, 4_000, 5, 3, 0];
+    let data4 = format!("0x{}", words4.iter().map(|w| format!("{w:064x}")).collect::<String>());
+    let call4 = serde_json::json!({ "logs": [{ "topics": [apex_runtime::canary::chain::TRADED4, "0x00"], "data": data4 }] });
+    assert_eq!(simulated_gross(&call4), Some(U256::from(10_000u64)));
 }
 
 #[test]
@@ -964,6 +969,21 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
     let mut fixed = sized_arm();
     fixed.sized = None;
     assert!(sized_terms_of(&fixed, &cycle).is_none());
+    // P0-1: a plan 4 line's terms carry it, and its reads are its model's.
+    use apex_runtime::armed::lines::Plan4;
+    use apex_runtime::live::gas::SIZED4;
+    let mut four = sized_arm();
+    let p4 = Plan4 { hook_saving: 137_693, step_gas: SIZED4.step };
+    four.sized.as_mut().unwrap().plan4 = Some(p4);
+    let t4 = sized_terms_of(&four, &cycle).unwrap();
+    assert_eq!(t4.plan4, Some(p4));
+    assert_eq!(t4.read_gas, SIZED4.read.of(cycle.legs[0].venue) + SIZED4.read.of(cycle.legs[1].venue));
+    assert_eq!(four.no_trade_gas(), SIZED4.no_trade(cycle.legs[0].venue, cycle.legs[1].venue));
+    // A plan 4 line reads back as written, and a plan 3 line writes no field.
+    let line = serde_json::to_value(&four).unwrap();
+    assert_eq!(line["sized"]["plan4"], serde_json::json!({ "hook_saving": 137_693, "step_gas": SIZED4.step }));
+    assert_eq!(serde_json::from_value::<apex_runtime::armed::lines::Arm>(line).unwrap().sized.unwrap().plan4, Some(p4));
+    assert!(serde_json::to_value(&arm).unwrap()["sized"].get("plan4").is_none(), "plan 3's lines are unchanged");
 }
 
 /// R54: a sized arm that does not trade at its fire is still included, and

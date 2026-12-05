@@ -67,7 +67,7 @@ fn weth_route() -> (BTreeMap<Address, Arc<PoolSnapshot>>, Cycle) {
 }
 
 fn terms(cap: U256) -> SizedTerms {
-    SizedTerms { cap, rate: None, overhead: 60_000, swap_gas: 250_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 30_000 }
+    SizedTerms { cap, rate: None, overhead: 60_000, swap_gas: 250_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 30_000, plan4: None }
 }
 
 #[test]
@@ -247,4 +247,171 @@ fn no_gap_and_a_floor_too_high_are_no_trades() {
     let mut gone = snap.clone();
     gone.remove(&c.legs[1].pool);
     assert_eq!(sized_outcome(&c, &gone, &terms(U256::MAX), U256::one(), &LEAN), SizedOutcome::NoTrade(2));
+}
+
+// ------------------------------------------------- P0-1: LeanExecutor4
+
+const EXECUTOR4: Address = address!("00000000000000000000000000000000000e3e04");
+
+fn terms4(cap: U256) -> SizedTerms {
+    use apex_runtime::armed::lines::Plan4;
+    use apex_runtime::live::gas::{HOOK_SAVING4, SIZED4};
+    SizedTerms { plan4: Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step }), ..terms(cap) }
+}
+
+#[test]
+fn a_plan4_call_carries_the_cycle_its_terms_and_no_lender() {
+    use apex_exec::lean4::{lean4_commitment, run4_calldata, Hop4Kind};
+    use apex_runtime::live::gas::HOOK_SAVING4;
+    let (snap, c) = weth_route();
+    let call = sized_call(&c, &snap, &terms4(U256::exp10(18) * 5), EXECUTOR4, 8453, 1_793_900_000, Lean2Lender::Balancer, &LEAN).unwrap();
+    let CallPlan::Lean4(plan) = call.plan() else { panic!("a LeanExecutor4 plan") };
+    assert_eq!((plan.start, plan.cap, plan.rate, plan.deadline), (WETH, 5 * 10u128.pow(18), 0, 1_793_900_000));
+    assert_eq!(
+        (plan.gas_overhead, plan.swap_gas, plan.hook_saving, plan.l1_bound, plan.min_net, plan.max_steps),
+        (60_000, 250_000, HOOK_SAVING4, 3_000_000_000, 1, 8)
+    );
+    assert_eq!(plan.hops.len(), 2);
+    assert_eq!(plan.hops[1].token_out, WETH, "ends in its start");
+    let kinds: Vec<Hop4Kind> = plan.hops.iter().map(|h| h.kind).collect();
+    let want: Vec<Hop4Kind> =
+        c.legs.iter().map(|l| if l.venue == Venue::UniswapV3 { Hop4Kind::UniswapV3 } else { Hop4Kind::PancakeV3 }).collect();
+    assert_eq!(kinds, want);
+    for (h, l) in plan.hops.iter().zip(&c.legs) {
+        assert_eq!((h.pool, h.fee, h.tick_spacing, u64::from(h.cross_gas)), (l.pool, l.fee_ppm, 10, cross_gas(l, &LEAN)));
+    }
+    assert_eq!(call.data(), &run4_calldata(plan).unwrap()[..]);
+    assert_eq!((call.to(), call.chain_id()), (EXECUTOR4, 8453));
+    assert_eq!(call.commitment(), lean4_commitment(plan, 8453, EXECUTOR4).unwrap(), "committed to its executor and chain");
+    // The same terms with no plan 4 are LeanExecutor3's.
+    let three = sized_call(&c, &snap, &terms(U256::exp10(18) * 5), EXECUTOR3, 8453, 1_793_900_000, Lean2Lender::Balancer, &LEAN).unwrap();
+    assert!(matches!(three.plan(), CallPlan::Lean3(_)));
+}
+
+/// A USDC route on plan 4 carries the rate, as plan 3's, and its v4 hop needs
+/// no lender: hop 0's pool, or PoolManager's unlock, pays first.
+#[test]
+fn a_plan4_usdc_route_with_a_v4_hop_carries_its_rate_and_key() {
+    use apex_exec::lean4::Hop4Kind;
+    use apex_runtime::live::v4::{key_address, V4Key, POOL_MANAGER};
+    let id = B256::repeat_byte(0x11);
+    let mut v4 = pool(key_address(id), Venue::UniswapV4, -289_960, 100);
+    (v4.spec.token0, v4.factory) = (AXIS, POOL_MANAGER);
+    v4.spec.v4 = Some(V4Key { pool_id: id, fee: 100, tick_spacing: 1, hooks: ALPHA, native: false });
+    let mut v3 = pool(UNI, Venue::UniswapV3, -289_900, 500);
+    v3.spec.token0 = AXIS;
+    let snap = book(vec![v4, v3]);
+    let (_, cycles) = frontier::build_starts(ChainId(8453), &[USDC], &snap);
+    let c = cycles.into_values().find(|c| c.legs[0].venue == Venue::UniswapV4).unwrap();
+    let mut t = terms4(U256::from(12_000_000_000u64));
+    t.rate = Some((U256::from(3u64), U256::from(1_000_000_000u64)));
+    let call = sized_call(&c, &snap, &t, EXECUTOR4, 8453, 1_793_900_000, Lean2Lender::Morpho, &LEAN).unwrap();
+    let CallPlan::Lean4(plan) = call.plan() else { panic!("a LeanExecutor4 plan") };
+    assert_eq!((plan.start, plan.rate), (USDC, 3_150_000_000));
+    let h = plan.hops[0];
+    assert_eq!((h.kind, h.pool, h.fee, h.tick_spacing), (Hop4Kind::UniswapV4, ALPHA, 100, 1), "the key's hooks, fee and spacing");
+}
+
+#[test]
+fn a_plan4_hop_carries_the_fees_plan3_read_on_chain() {
+    use apex_exec::lean4::Hop4Kind;
+    use apex_runtime::live::book::DynamicFee;
+    use apex_runtime::live::calls::lean4_hop;
+    use apex_runtime::live::v4::V4Key;
+    let (_, c) = weth_route();
+    let mut leg = c.legs[0].clone();
+    let mut p = pool(leg.pool, leg.venue, -197_350, 500);
+    p.state.tick_spacing = 60;
+    let kinds = [
+        (Venue::UniswapV3, Hop4Kind::UniswapV3, leg.fee_ppm),
+        (Venue::PancakeV3, Hop4Kind::PancakeV3, leg.fee_ppm),
+        (Venue::Slipstream, Hop4Kind::Slipstream, 0),
+        (Venue::SlipstreamV3, Hop4Kind::Slipstream, 0),
+    ];
+    for (venue, kind, fee) in kinds {
+        leg.venue = venue;
+        let h = lean4_hop(&leg, &p, 30_000).unwrap();
+        assert_eq!((h.kind, h.pool, h.fee, h.tick_spacing, h.cross_gas), (kind, leg.pool, fee, 60, 30_000), "{venue:?}");
+    }
+    // Aerodrome v2: the book's fee, 30 bps as 3,000 ppm, and no spacing.
+    leg.venue = Venue::AerodromeV2;
+    p.state.fee_ppm = 3_000;
+    let h = lean4_hop(&leg, &p, 0).unwrap();
+    assert_eq!((h.kind, h.fee, h.tick_spacing), (Hop4Kind::AerodromeV2, 3_000, 0));
+    // The hooked pool: what the block's first swap pays, at the pool's tick.
+    leg.venue = Venue::SlipstreamHook;
+    p.state.fee_ppm = 2_500;
+    assert_eq!(lean4_hop(&leg, &p, 0).unwrap().fee, 2_500, "with no fee module read, the book's fee");
+    let module = DynamicFee { base: 400, cap: 10_000, scaling: 2_000_000, initial: None, seconds_ago: 1_800, twap_tick: Some(-197_300) };
+    p.dynamic_fee = Some(module);
+    // 400 + |−197,350 − (−197,300)| × 2: 500.
+    let h = lean4_hop(&leg, &p, 0).unwrap();
+    assert_eq!((h.kind, h.fee), (Hop4Kind::SlipstreamHooked, 500));
+    p.dynamic_fee = Some(DynamicFee { initial: Some(9_000), ..module });
+    assert_eq!(lean4_hop(&leg, &p, 0).unwrap().fee, 9_000, "the first swap's fee, when the pool sets one");
+    p.dynamic_fee = Some(DynamicFee::FREE);
+    assert_eq!(lean4_hop(&leg, &p, 0).unwrap().fee, 1, "1 ppm, never 0: 0 would have the executor run fee()");
+    assert!(lean4_hop(&leg, &p, 70_000).is_err(), "a crossing's gas past two bytes");
+    // v4: the key's hooks, fee and spacing; native ETH is kind 5.
+    leg.venue = Venue::UniswapV4;
+    leg.v4 = Some(V4Key { pool_id: B256::repeat_byte(1), fee: 3_000, tick_spacing: 60, hooks: ALPHA, native: false });
+    let h = lean4_hop(&leg, &p, 0).unwrap();
+    assert_eq!((h.kind, h.pool, h.fee, h.tick_spacing), (Hop4Kind::UniswapV4, ALPHA, 3_000, 60));
+    leg.v4 = leg.v4.map(|k| V4Key { native: true, ..k });
+    assert_eq!(lean4_hop(&leg, &p, 0).unwrap().kind, Hop4Kind::UniswapV4Native);
+    leg.v4 = None;
+    assert!(lean4_hop(&leg, &p, 0).is_err(), "a v4 pool with no key");
+}
+
+/// P0-2: a plan 4 trade's gas counts each boundary past the first at the
+/// model's step, beyond its crossings; plan 3's model has no such term. The
+/// gas limit pays each step at it too.
+#[test]
+fn a_plan4_trade_pays_its_steps_and_its_limit_covers_them() {
+    use apex_math::walk::Walked;
+    use apex_runtime::live::gas::SIZED4;
+    let (three, four) = (terms(U256::MAX), terms4(U256::MAX));
+    let w = |steps| Walked { size: U256::one(), steps, capped: false, truncated: false, ladder_end: false, cross_gas: 50_000 };
+    assert_eq!(three.walk_gas(&w(3)), 50_000);
+    assert_eq!(four.walk_gas(&w(3)), 50_000 + 2 * SIZED4.step);
+    assert_eq!(four.walk_gas(&w(1)), 50_000, "the first boundary is in the swap's own figure");
+    assert_eq!(four.walk_gas(&w(0)), 50_000);
+    assert_eq!(four.trade_gas(&w(3)), 30_000 + 250_000 + 60_000 + 50_000 + 2 * SIZED4.step);
+    let (_, c) = weth_route();
+    let extra = u64::from(four.max_steps) * (SIZED4.step - apex_runtime::live::gas::SIZED.step);
+    assert_eq!(four.gas_limit(&c, &LEAN), (three.gas_limit(&c, &LEAN) * 4 / 5 + extra) * 5 / 4);
+}
+
+/// The mirror's early exit counts the same steps: a floor plan 3's model
+/// clears to the wei, plan 4's misses by the steps past the first. Ticks
+/// every 10 between the two prices: the trade crosses some on each pool.
+#[test]
+fn a_plan4_floor_counts_its_steps() {
+    let ticks: Vec<(i32, i128)> = (-197_400..=-197_240).step_by(10).map(|t| (t, 0)).collect();
+    let shallow = |addr, venue, tick, fee| {
+        let mut p = pool(addr, venue, tick, fee);
+        p.state.liquidity = L / 1_000;
+        p.ladder = TickLadder::new(ticks.clone(), tick - 20_000, tick + 20_000);
+        p
+    };
+    let snap = book(vec![shallow(UNI, Venue::UniswapV3, -197_350, 500), shallow(CAKE, Venue::PancakeV3, -197_290, 100)]);
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let price = U256::from(10_000_000u64);
+    let (c, gross, walked) = cycles
+        .into_values()
+        .find_map(|c| match sized_outcome(&c, &snap, &terms(U256::MAX), price, &LEAN) {
+            SizedOutcome::Trade { gross, walked, .. } => Some((c, gross, walked)),
+            SizedOutcome::NoTrade(_) => None,
+        })
+        .expect("a paying direction");
+    assert!(walked.steps > 1, "{} steps: the trade crosses ticks", walked.steps);
+    let three = terms(U256::MAX);
+    let cost = U256::from(three.trade_gas(&walked)) * price + U256::from(three.l1_bound);
+    let min_net = (gross - cost).as_u64();
+    let at = |t: SizedTerms| sized_outcome(&c, &snap, &SizedTerms { min_net, ..t }, price, &LEAN);
+    assert!(matches!(at(terms(U256::MAX)), SizedOutcome::Trade { .. }), "plan 3's floor is the gross, met");
+    assert_eq!(at(terms4(U256::MAX)), SizedOutcome::NoTrade(1), "plan 4's is {} gas higher", u64::from(walked.steps - 1) * 21_000);
+    let missed_by = U256::from(terms4(U256::MAX).trade_gas(&walked) - three.trade_gas(&walked)) * price;
+    let lower = SizedTerms { min_net: min_net - missed_by.as_u64(), ..terms4(U256::MAX) };
+    assert!(matches!(sized_outcome(&c, &snap, &lower, price, &LEAN), SizedOutcome::Trade { .. }), "and met when the floor is that much lower");
 }

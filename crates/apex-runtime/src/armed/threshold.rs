@@ -352,7 +352,7 @@ pub fn net_at(
     else {
         return None;
     };
-    let gas = terms.read_gas + u64::from(terms.swap_gas) + u64::from(terms.overhead) + walked.cross_gas;
+    let gas = terms.trade_gas(&walked);
     let cost = U256::from(gas).saturating_mul(price).saturating_add(U256::from(px.costs.other_wei));
     let net_wei = px.in_wei(gross).checked_sub(cost).filter(|n| !n.is_zero())?;
     Some(NetAt { net_wei, gas, size })

@@ -344,8 +344,54 @@ fn traded_reads_its_gross_flags_and_cost() {
     let r = read_receipt(&sized_receipt(true, TRADED, &words, gross), WETH, EXECUTOR, &[OWNER]).unwrap();
     assert_eq!(r.realised_wei, Some(gross));
     assert_eq!(r.paid_wei, gross);
-    let Some(SizedEvent::Traded { gross: g, amount_in, out, cost_wei, steps, flags }) = r.sized else { panic!("{:?}", r.sized) };
-    assert_eq!((g, amount_in, out, cost_wei, steps, flags), (gross, words[1], words[2], words[4], 3, 1));
+    let Some(SizedEvent::Traded { gross: g, amount_in, out, cost_wei, steps, flags, cached }) = r.sized else { panic!("{:?}", r.sized) };
+    assert_eq!((g, amount_in, out, cost_wei, steps, flags, cached), (gross, words[1], words[2], words[4], 3, 1, 0));
+}
+
+// ------------------------------------------------- P0-1: LeanExecutor4's events
+
+#[test]
+fn traded4_is_its_events_signature() {
+    use apex_runtime::canary::chain::TRADED4;
+    let k = |s: &str| format!("{:#x}", alloy_primitives::keccak256(s));
+    assert_eq!(TRADED4, k("Traded(address,address,uint256,uint256,uint256,uint8,uint8,uint8)"));
+}
+
+#[test]
+fn traded4_reads_a_gross_with_no_lender_fee() {
+    use apex_runtime::canary::chain::{SizedEvent, TRADED4};
+    // start, 2 WETH in, 2.01 out, the cost, 3 steps, capped, hop 1 cached.
+    let words = [0, 2_000_000_000_000_000_000, 2_010_000_000_000_000_000, 4_000_000_000_000, 3, 1, 2];
+    let gross = 10_000_000_000_000_000;
+    let r = read_receipt(&sized_receipt(true, TRADED4, &words, gross), WETH, EXECUTOR, &[OWNER]).unwrap();
+    assert_eq!((r.realised_wei, r.paid_wei), (Some(gross), gross), "the recipient is paid out − size");
+    let Some(SizedEvent::Traded { gross: g, amount_in, out, cost_wei, steps, flags, cached }) = r.sized else { panic!("{:?}", r.sized) };
+    assert_eq!((g, amount_in, out, cost_wei, steps, flags, cached), (gross, words[1], words[2], words[3], 3, 1, 2));
+    let below = [0, 2_000, 1_999, 0, 0, 0, 0];
+    assert!(read_receipt(&sized_receipt(true, TRADED4, &below, 0), WETH, EXECUTOR, &[OWNER]).is_err());
+    let wide = [0, 2_000, 2_001, 0, 256, 0, 0];
+    assert!(read_receipt(&sized_receipt(true, TRADED4, &wide, 0), WETH, EXECUTOR, &[OWNER]).is_err(), "steps past a byte");
+}
+
+/// A route that starts on a v4 pool and nets there has `LeanExecutor4` take
+/// the profit from PoolManager straight to the recipient: it is paid all the
+/// same. A transfer from anyone else is not ours.
+#[test]
+fn a_profit_taken_from_pool_manager_is_paid() {
+    use apex_runtime::canary::chain::TRADED4;
+    use apex_runtime::live::v4::POOL_MANAGER;
+    let words = [0, 2_000, 2_010, 0, 1, 0, 0];
+    let mut v = sized_receipt(true, TRADED4, &words, 0);
+    let logs = v["logs"].as_array_mut().unwrap();
+    for from in [POOL_MANAGER, Address::repeat_byte(0x77)] {
+        logs.push(json!({
+            "address": format!("{WETH:#x}"),
+            "topics": [TRANSFER, topic_addr(from), topic_addr(OWNER)],
+            "data": format!("0x{}", word(10)),
+        }));
+    }
+    let r = read_receipt(&v, WETH, EXECUTOR, &[OWNER]).unwrap();
+    assert_eq!((r.paid_wei, r.realised_wei), (10, Some(10)));
 }
 
 #[test]
@@ -361,7 +407,7 @@ fn no_trade_is_a_landing_that_paid_nothing() {
 fn each_inclusion_has_one_class() {
     use apex_runtime::armed::live_ledger::LandedClass;
     use apex_runtime::canary::chain::{SizedEvent, NO_TRADE, TRADED};
-    let traded = |flags| Some(SizedEvent::Traded { gross: 1, amount_in: 1, out: 2, cost_wei: 0, steps: 0, flags });
+    let traded = |flags| Some(SizedEvent::Traded { gross: 1, amount_in: 1, out: 2, cost_wei: 0, steps: 0, flags, cached: 0 });
     assert_eq!(LandedClass::of(true, traded(0)), Some(LandedClass::Traded));
     assert_eq!(LandedClass::of(true, traded(1)), Some(LandedClass::Capped));
     assert_eq!(LandedClass::of(true, traded(2)), Some(LandedClass::Truncated));

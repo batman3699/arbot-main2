@@ -29,12 +29,20 @@ const PROFIT: &str = "0x357d905f1831209797df4d55d79c5c5bf1d9f7311c976afd05e13d88
 /// uint8 steps)`.
 pub const TRADED: &str = "0xb4c0b7a3d513c247cc12e464ba0050ed1a4a83f72a141e8292104095f1b9e5dc";
 pub const NO_TRADE: &str = "0xe7f01ccb005f58cd63bbf30970d6f55b078a669e04c01feea4a1cb7778687653";
+/// P0-1: `LeanExecutor4`'s `Traded(address indexed sender, address start,
+/// uint256 amountIn, uint256 out, uint256 costWei, uint8 steps, uint8 flags,
+/// uint8 cached)`: no lender, so no lender's fee. Its `NoTrade` is
+/// `LeanExecutor3`'s, [`NO_TRADE`].
+pub const TRADED4: &str = "0x1f823eac052d2ade03a4ec98d48546e6d0a6e783884649fd6bfe4ed049c4f9ba";
 
-/// R40.1: what `LeanExecutor3` said of its run.
+/// R40.1: what `LeanExecutor3` or `LeanExecutor4` said of its run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizedEvent {
-    /// `gross` is `out − amount_in − lender_fee`, in the start token.
-    Traded { gross: u128, amount_in: u128, out: u128, cost_wei: u128, steps: u8, flags: u8 },
+    /// `gross` is `out − amount_in − lender_fee`, in the start token (no
+    /// lender's fee for `LeanExecutor4`). `cached`: P0-7's bit per hop whose
+    /// hooked fee the hook had already fixed in the block; 0 from
+    /// `LeanExecutor3`.
+    Traded { gross: u128, amount_in: u128, out: u128, cost_wei: u128, steps: u8, flags: u8, cached: u8 },
     NoTrade { reason: u8, steps: u8 },
 }
 /// A revert under this much gas stopped before the swaps: the deadline, the
@@ -46,7 +54,10 @@ pub const EARLY_REVERT_GAS: u64 = 100_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
     pub receipt: Receipt,
-    /// WETH transferred from the executor to the recipients.
+    /// The token transferred to the recipients by the executor, or by
+    /// PoolManager: P0-1's `LeanExecutor4` takes a profit that nets in
+    /// PoolManager straight to the recipient. In our own transaction only our
+    /// executor's `take` can move PoolManager's tokens to our recipient.
     pub paid_wei: u128,
     /// `Profit`'s gross, when the executor emitted it; `Traded`'s for
     /// `LeanExecutor3`.
@@ -97,7 +108,7 @@ pub fn read_receipt(v: &Value, weth: Address, executor: Address, recipients: &[A
         let topic0 = topics.first().and_then(Value::as_str).map(str::to_lowercase);
         if address == Some(weth)
             && topic0.as_deref() == Some(TRANSFER)
-            && topics.get(1).and_then(topic_address) == Some(executor)
+            && topics.get(1).and_then(topic_address).is_some_and(|from| from == executor || from == crate::live::v4::POOL_MANAGER)
             && topics.get(2).and_then(topic_address).is_some_and(|to| recipients.contains(&to))
         {
             paid_wei = paid_wei.saturating_add(data_word(log, 0).ok_or("a Transfer's amount did not decode")?);
@@ -111,7 +122,15 @@ pub fn read_receipt(v: &Value, weth: Address, executor: Address, recipients: &[A
             let small = |i| u8::try_from(word(i)?).map_err(|_| "Traded's steps or flags past a byte");
             let gross = out.checked_sub(amount_in).and_then(|g| g.checked_sub(lender_fee)).ok_or("Traded's out is below its loan")?;
             realised_wei = Some(gross);
-            sized = Some(SizedEvent::Traded { gross, amount_in, out, cost_wei, steps: small(5)?, flags: small(6)? });
+            sized = Some(SizedEvent::Traded { gross, amount_in, out, cost_wei, steps: small(5)?, flags: small(6)?, cached: 0 });
+        }
+        if address == Some(executor) && topic0.as_deref() == Some(TRADED4) {
+            let word = |i| data_word(log, i).ok_or("Traded did not decode");
+            let (amount_in, out, cost_wei) = (word(1)?, word(2)?, word(3)?);
+            let small = |i| u8::try_from(word(i)?).map_err(|_| "Traded's steps, flags or cached past a byte");
+            let gross = out.checked_sub(amount_in).ok_or("Traded's out is below its size")?;
+            realised_wei = Some(gross);
+            sized = Some(SizedEvent::Traded { gross, amount_in, out, cost_wei, steps: small(4)?, flags: small(5)?, cached: small(6)? });
         }
         if address == Some(executor) && topic0.as_deref() == Some(NO_TRADE) {
             let small = |i| data_word(log, i).and_then(|w| u8::try_from(w).ok()).ok_or("NoTrade did not decode");
