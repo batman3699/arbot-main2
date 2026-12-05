@@ -919,6 +919,76 @@ sized run `apex armed-eval` writes the lane's calibration,
   has aged out of the window. Deleting the file after a fix makes it send
   again at once.
 
+### h. P0-6: a floor on the trigger pool's liquidity (measured first)
+
+A sized arm's trigger predicate holds the trigger pool to its price alone
+(`predicate::trigger`). Base's LPs mint and burn around swaps: 7 to 13% of
+the applied swaps (README §9). The executor sizes at execution, so a fire on
+a trigger pool thinner than the one the arm was priced on trades less. It
+may also exit early (`NoTrade`) and pay its gas at the full bid. A floor
+makes the arm wait until the trigger pool holds at least a share of the
+liquidity the engine priced the threshold with. It also removes fires, so it
+is measured in shadow before anything enforces it.
+
+- **What each arm records.** Each sized arm's ledger line carries
+  `trigger_liquidity`: the trigger pool's in-range liquidity word (`address`,
+  `slot`), `threshold` (what the engine priced the threshold with) and
+  `floor_bps` (the floor enforced, if any). A reserves trigger has none,
+  because its predicates bound both reserves already. Neither do R39's
+  fixed-size arms.
+- **What the evaluator measures.** For each sized fire, `apex armed-eval`
+  rebuilds the word at the fire the way it rebuilds the predicates' words.
+  It then checks six floors: 50, 75, 90, 95, 98 and 100% of the threshold's
+  liquidity (`TRIGGER_FLOORS_BPS`). For each floor the fire falls under, it
+  finds where the arm would have fired instead: the first later transaction
+  in the window after which every predicate and the floor held, past the
+  rival if need be. It quotes that refire as the executor would size it
+  there, and nets it at the arm's own bid as if it landed. The verdict
+  carries all of this as `trigger_floor`.
+- **The summary.** `apex armed-eval --summary` reports
+  `sized.trigger_floor` by tier group (`ordinary`, `tiers[k]`), then by
+  floor in bps:
+
+  | field | meaning |
+  |---|---|
+  | `fires` | unshadowed fires with the word rebuilt |
+  | `removed` | fires under the floor |
+  | `removed_no_trades` | removed fires whose own bid landed and that would have exited early: the `NoTrade`s the floor prevents |
+  | `removed_trades` | removed fires whose own bid landed and that would have traded: the wins it gives up |
+  | `removed_net_usd_optimistic`, `_pessimistic` | what the removed fires netted where they landed. The floor gives this up; a negative value is what it saves |
+  | `refires`, `refire_net_usd_bound` | removed fires that fire again later, and what those refires would net were every one to land. This is an upper bound: their landing is not judged |
+
+  On the host, `ops/host/remote.sh armed-sized` prints it as
+  `sized_trigger_floor`.
+- **Choosing a floor.** A floor pays where both `removed_net_usd_*` are
+  negative: it prevents more `NoTrade` cost than it gives up in trades. Add
+  `refire_net_usd_bound` when it is negative, because those refires would
+  cost that much too. When it is positive, the refires can win back at most
+  that much. Wait for at least 30 removed fires that landed
+  (`removed_no_trades` + `removed_trades`), so that one fire does not decide
+  it. Then take the floor that saves the most, not the highest one that
+  pays: a higher floor removes every fire a lower one does, and the trades
+  in between can make it worse. The key holds the whole lane to one floor,
+  so judge it on the groups that send, summed: the shipped lane is
+  `tiers[0]` alone. The evaluator cannot see the fires that an enforced
+  floor removes, so once a floor is enforced, only the floors above it are
+  still measured.
+- **Enforcing it.** Set `armed.sized.trigger_liquidity_floor_bps: <bps>`
+  (1 to 10000) in `ops/canary.base.yaml`, the process that builds the arms.
+  Set the same value in `ops/shadow.base.yaml` to keep the two configs
+  alike. Then restart. Each new arm then carries the floor as a storage
+  predicate on the trigger pool's liquidity word (low 128 bits, `>=`), and
+  its line carries `floor_bps`. Neither shipped config sets the key: no floor
+  is enforced until the sweep has chosen one.
+- **A renewal keeps its floor.** The engine renews an arm whose tier, step,
+  other-pool edges and bid are unchanged, and the renewal keeps the arm's
+  predicates. A burn that leaves those four unchanged therefore holds an
+  enforced arm back until the pool's liquidity recovers or the arm is
+  rebuilt. The sweep measures this same behaviour, because the measured
+  arms renew the same way. The engine's expected net does not model the
+  floor. The `NoTrade` rates that P0-5 measures (§5g) take it in as the
+  live fires come.
+
 ## 6. R43: spike tiers on the sized lane
 
 Over 2026-11-03..09, 41 trades of $100 or more held 56% of the value on the

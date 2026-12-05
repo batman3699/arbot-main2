@@ -21,7 +21,10 @@
 //! The lean executor sells all hop 1 returns, so a fire leaves no intermediate
 //! residue: `residue` is absent from verdicts since R36's lean quote.
 
-use super::eval::{self, bid_wei_per_gas, judge_or_stale, land_held, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
+use super::eval::{
+    self, bid_wei_per_gas, judge_or_stale, land_held, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE,
+    TRIGGER_FLOORS_BPS,
+};
 use super::lines::{Arm, ArmedLine};
 use super::predicate::{layout, price_mask};
 use crate::live::book::{LiquidityWrite, PoolBook, StateWrite, SwapApplied, SwapWrite, SyncWrite};
@@ -289,7 +292,7 @@ pub struct SimCheck {
 pub const EVAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A fire or rival position: block, transaction index, hash, flashblock.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub block: u64,
     pub tx_index: u64,
@@ -370,6 +373,44 @@ pub struct Verdict {
     /// book and is not judged (`fired` false, `trigger_met` absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_start: Option<Position>,
+    /// P0-6: a sized fire's trigger liquidity, against what the engine priced
+    /// the threshold with, and the swept floors it fell under. Absent for an
+    /// unfired arm, a reserves trigger, and before P0-6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_floor: Option<TriggerFloorVerdict>,
+}
+
+/// P0-6: what floors on the trigger pool's liquidity would have done to a fire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerFloorVerdict {
+    /// Decimal liquidity: what the engine priced the threshold with, and what
+    /// the trigger pool held after the fire.
+    pub threshold: String,
+    pub at_fire: String,
+    /// The floor the arm carried, in bps: its fires were held to it already,
+    /// and no floor at or under it can fall on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_bps: Option<u32>,
+    /// Each floor of [`TRIGGER_FLOORS_BPS`] the fire fell under: the arm would
+    /// not have fired there. A floor not listed held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedFire>,
+}
+
+/// P0-6: a fire one floor holds back, and where the arm fires instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedFire {
+    pub floor_bps: u32,
+    /// The first later transaction in the window after which every predicate
+    /// and the floor held. Absent: the arm would not have fired at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire: Option<Position>,
+    /// The refire as the executor would size it there, and its net in wei at
+    /// the arm's own bid as if it landed: its landing is not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire_net_wei: Option<String>,
 }
 
 /// R40.1: what the executor would do at a sized arm's fire, by the mirror.
@@ -766,6 +807,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         gross_usd: None,
         sized: None,
         stale_start: j.stale.as_ref().map(|p| Position { block: p.block, tx_index: p.tx_index, tx: p.tx.clone(), flashblock: None }),
+        trigger_floor: None,
     };
     let Some(fire) = &j.fire else { return v };
     report.fired += 1;
@@ -862,7 +904,57 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
     v.own = arm.bid_wei_per_gas.parse::<u128>().ok().map(judged);
     v.alt = arm.alt_bid_wei_per_gas.as_deref().and_then(|b| b.parse::<u128>().ok()).map(judged);
     v.base = Some(judged(1));
+    // P0-6: the trigger's liquidity at the fire, and each floor it fell under.
+    if let Some(floors) = &j.floors {
+        let bid = arm.bid_wei_per_gas.parse::<u128>().unwrap_or(0);
+        v.trigger_floor = Some(trigger_floor(ctx, arm, fire, floors, base_fee, bid).await);
+    }
     v
+}
+
+/// P0-6: a fire's trigger liquidity, and each swept floor it fell under, with
+/// where the arm would have fired instead: that refire quoted at the arm's
+/// own bid, as if it landed. A refire several floors share is quoted once.
+async fn trigger_floor(ctx: &Ctx<'_>, arm: &Arm, fire: &Point, floors: &eval::TriggerFloors, base_fee: u128, bid: u128) -> TriggerFloorVerdict {
+    let mut valued: BTreeMap<(u64, u64), (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut removed = Vec::new();
+    for (floor_bps, at) in floors.removed(fire) {
+        let (refire_outcome, refire_net_wei) = match at {
+            Some(r) => match valued.get(&(r.block, r.tx_index)) {
+                Some(known) => known.clone(),
+                None => {
+                    let value = refire_value(ctx, arm, r, (fire.block, base_fee), bid).await;
+                    valued.insert((r.block, r.tx_index), value.clone());
+                    value
+                }
+            },
+            None => (None, None),
+        };
+        let refire = at.map(|r| Position { block: r.block, tx_index: r.tx_index, tx: r.tx.clone(), flashblock: locate(ctx.flashblocks, r.block, r.tx_index) });
+        removed.push(RemovedFire { floor_bps, refire, refire_outcome, refire_net_wei });
+    }
+    TriggerFloorVerdict {
+        threshold: floors.threshold.to_string(),
+        at_fire: floors.at_fire.to_string(),
+        enforced_bps: arm.trigger_liquidity.as_ref().and_then(|t| t.floor_bps),
+        removed,
+    }
+}
+
+/// P0-6: a refire as the executor would size it there, and what it nets in
+/// wei at `bid` if it lands: its outcome, and its net. The fire's base fee
+/// stands for its own block's.
+async fn refire_value(ctx: &Ctx<'_>, arm: &Arm, at: &Point, (fire_block, fire_base_fee): (u64, u128), bid: u128) -> (Option<String>, Option<String>) {
+    let Ok((gross, sized)) = quote_at_fire(ctx.reads, ctx.specs, ctx.hooks, arm, at, ctx.logs).await else { return (None, None) };
+    let base_fee = if at.block == fire_block {
+        fire_base_fee
+    } else {
+        block_object(ctx.rpc, at.block, false).await.and_then(|b| hex_u128(b.get("baseFeePerGas")?)).unwrap_or(fire_base_fee)
+    };
+    let other: u128 = arm.other_wei.parse().unwrap_or(0);
+    let gas = fire_gas(arm, sized.as_ref());
+    let net = fire_gross(arm.start, gross, ctx.weth_usd).wei.map(|g| net_wei(g, gas, base_fee, bid, other).to_string());
+    (sized.map(|z| z.outcome), net)
 }
 
 /// The book of `pools` as it stood after transaction `tx_index` of `block`: the
@@ -1390,6 +1482,34 @@ pub struct Summary {
     /// R40.1: the sized lane's verdicts, summarised on their own (gate C).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sized: Option<Box<Summary>>,
+    /// P0-6: by tier group (`ordinary`, `tiers[k]`), then floor in bps of the
+    /// trigger's liquidity at the threshold: what the floor would have done
+    /// to the fires, at the arms' own bids. Empty but in the sized lane's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_floor: BTreeMap<String, BTreeMap<u32, FloorTally>>,
+}
+
+/// P0-6: one floor on one tier group's fires.
+#[derive(Debug, Default, Serialize)]
+pub struct FloorTally {
+    /// Unshadowed fires whose trigger liquidity was rebuilt.
+    pub fires: u64,
+    /// Fires under the floor: the arm would not have fired there.
+    pub removed: u64,
+    /// Removed fires whose own bid landed (optimistic), priced: ones that
+    /// would have exited early, the `NoTrade`s the floor prevents, and ones
+    /// that would have traded, the wins it gives up.
+    pub removed_no_trades: u64,
+    pub removed_trades: u64,
+    /// What the removed fires netted where their own bid landed, in USD: the
+    /// floor gives this up. Negative: it saves that much.
+    pub removed_net_usd_optimistic: f64,
+    pub removed_net_usd_pessimistic: f64,
+    /// Removed fires that would have fired again later in their window, and
+    /// those refires' net at the own bid were they all to land: an upper
+    /// bound, their landing not judged.
+    pub refires: u64,
+    pub refire_net_usd_bound: f64,
 }
 
 /// R40.1: one UTC day of the sized lane's fires.
@@ -1415,6 +1535,31 @@ pub fn summary(dir: &Path) -> Result<Summary, String> {
     let sized = summary_of(dir, "armed-sized-verdicts-")?;
     s.sized = (sized.arms_judged > 0).then(|| Box::new(sized));
     Ok(s)
+}
+
+/// P0-6: one fire, `v`, counted into its tier group's floors.
+fn floor_tally(by_floor: &mut BTreeMap<u32, FloorTally>, v: &Verdict, tf: &TriggerFloorVerdict, usd_of: &dyn Fn(&Option<String>) -> f64) {
+    let outcome = v.sized.as_ref().map(|z| z.outcome.starts_with("early_exit"));
+    for bps in TRIGGER_FLOORS_BPS {
+        let t = by_floor.entry(bps).or_default();
+        t.fires += 1;
+        let Some(r) = tf.removed.iter().find(|r| r.floor_bps == bps) else { continue };
+        t.removed += 1;
+        if let Some(own) = &v.own {
+            if own.landing.optimistic {
+                t.removed_no_trades += u64::from(outcome == Some(true));
+                t.removed_trades += u64::from(outcome == Some(false));
+                t.removed_net_usd_optimistic += usd_of(&own.net_wei);
+            }
+            if own.landing.pessimistic {
+                t.removed_net_usd_pessimistic += usd_of(&own.net_wei);
+            }
+        }
+        if r.refire.is_some() {
+            t.refires += 1;
+            t.refire_net_usd_bound += usd_of(&r.refire_net_wei);
+        }
+    }
 }
 
 /// One lane's verdict files in `dir`, by their name's prefix.
@@ -1465,6 +1610,9 @@ fn summary_of(dir: &Path, prefix: &str) -> Result<Summary, String> {
                     d.simulated += 1;
                     d.sim_agreed += u64::from(sim.agrees);
                 }
+            }
+            if let Some(tf) = &v.trigger_floor {
+                floor_tally(s.trigger_floor.entry(super::calibration::TierGroup::of(v.rung).key()).or_default(), &v, tf, &usd_of);
             }
             for (judged, by_day) in [(&v.own, &mut s.own), (&v.alt, &mut s.alt), (&v.base, &mut s.base)] {
                 let Some(o) = judged else { continue };

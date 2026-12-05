@@ -195,6 +195,7 @@ fn arm(arm_id: u64, slot: u16, bid: u128, gas_limit: u64) -> Arm {
         model_version: None,
         start_at: Vec::new(),
         sized: None,
+        trigger_liquidity: None,
     }
 }
 

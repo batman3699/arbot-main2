@@ -830,6 +830,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         block_time_ms: a.block_time_ms,
                         band_cap_bps: sz.band_cap_bps,
                         liquidity_floor_bps: a.liquidity_floor_bps,
+                        trigger_liquidity_floor_bps: sz.trigger_liquidity_floor_bps,
                         tier2_multiple: sz.tier2_multiple,
                         executor3: sz.executor3.address,
                         executor4: sz.executor4.as_ref().map(|e| e.address),

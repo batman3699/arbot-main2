@@ -1,10 +1,11 @@
 //! R26: judging an arm against what the chain did.
 
 use apex_runtime::armed::eval::{
-    bid_wei_per_gas, judge, landing, merge_renewals, net_wei, next_flashblock, own_landing, Landing, Logged, Point, TxEffect, Write, F_PERMILLE,
+    bid_wei_per_gas, judge, landing, merge_renewals, net_wei, next_flashblock, own_landing, Landing, Logged, Point, TxEffect, Write,
+    F_PERMILLE, TRIGGER_FLOORS_BPS,
 };
-use apex_runtime::armed::lines::{Arm, ArmedLine, Renewal, StartAt, Word};
-use apex_runtime::armed::predicate::{expiry, Op, Predicate};
+use apex_runtime::armed::lines::{Arm, ArmedLine, Renewal, StartAt, TriggerLiquidity, Word};
+use apex_runtime::armed::predicate::{expiry, trigger_floor, Op, Predicate};
 use ethers_core::types::U256;
 
 const A: &str = "0x00000000000000000000000000000000000000aa";
@@ -66,6 +67,7 @@ fn arm() -> Arm {
         model_version: None,
         start_at: Vec::new(),
         sized: None,
+        trigger_liquidity: None,
     }
 }
 
@@ -470,4 +472,99 @@ fn a_bid_under_the_validity_floor_is_not_held() {
     assert_eq!(land_held(&alone, false, 1, 0, 0), land(&alone, false, 1, 0), "without a floor, as before");
     // Our own send landed at its bid: the chain held it there, floor or not.
     assert_eq!(land_held(&alone, true, 150, 150, 200_000_000), BOTH);
+}
+
+/// P0-6: `arm()` with its trigger's liquidity recorded: A's word at slot 4,
+/// 1000 at the threshold and when armed, its tick 0.
+fn floored_arm() -> Arm {
+    let mut a = arm();
+    a.start_words.push(Word { address: A.into(), slot: "0x4".into(), value: "0x3e8".into() });
+    a.start_ticks.push((A.into(), 0));
+    a.trigger_liquidity = Some(TriggerLiquidity { address: A.into(), slot: "0x4".into(), threshold: "1000".into(), floor_bps: None });
+    a
+}
+
+/// An LP's mint (delta > 0) or burn on A, in range.
+fn lp(delta: i128) -> Write {
+    Write::Liquidity { address: A.into(), slot: U256::from(4), pool: A.into(), lower: -10, upper: 10, delta }
+}
+
+fn at(block: u64, i: u64) -> Option<Point> {
+    Some(Point { block, tx_index: i, tx: format!("0x{block}{i}") })
+}
+
+/// An LP burns 12% of A, the trigger then fires the arm on 880; a mint of 100
+/// follows (980), the rival closes the gap, and a second move reopens it on
+/// 1010. A floor the fire falls under holds the arm back to the first
+/// transaction after which the floor holds too, past the rival if need be.
+fn thinned() -> Vec<TxEffect> {
+    vec![
+        tx(101, 1, vec![lp(-120)]),
+        tx(102, 2, vec![set(A, 0, 55)]),
+        tx(102, 3, vec![lp(100)]),
+        tx(103, 1, vec![set(A, 0, 41)]),
+        tx(104, 1, vec![set(A, 0, 60), lp(30)]),
+    ]
+}
+
+#[test]
+fn a_floor_the_fire_falls_under_holds_the_arm_to_its_next_fire() {
+    assert_eq!(TRIGGER_FLOORS_BPS, [5_000, 7_500, 9_000, 9_500, 9_800, 10_000]);
+    let j = judge(&floored_arm(), &thinned()).unwrap();
+    assert_eq!((j.fire.clone(), j.rival.clone()), (at(102, 2), at(103, 1)), "the floor is measured, not enforced");
+    let f = j.floors.expect("a fired arm with its trigger's liquidity");
+    assert_eq!((f.threshold, f.at_fire), (U256::from(1_000), U256::from(880)));
+    assert_eq!(
+        f.fires,
+        vec![
+            at(102, 2), // 500: the fire
+            at(102, 2), // 750: the fire
+            at(102, 3), // 900: the mint
+            at(102, 3), // 950: the mint
+            at(102, 3), // 980: the mint, exactly
+            at(104, 1), // 1000: past the rival, the second move
+        ]
+    );
+    let (fire, mint, second) = (at(102, 2).unwrap(), at(102, 3).unwrap(), at(104, 1).unwrap());
+    let removed: Vec<(u32, Option<&Point>)> = f.removed(&fire).collect();
+    assert_eq!(removed, [(9_000, Some(&mint)), (9_500, Some(&mint)), (9_800, Some(&mint)), (10_000, Some(&second))], "the floors over 880");
+    // A thinner pool that never recovers in the window: no refire.
+    let mut never = thinned();
+    never.truncate(2);
+    let f = judge(&floored_arm(), &never).unwrap().floors.unwrap();
+    assert_eq!(f.fires, vec![at(102, 2), at(102, 2), None, None, None, None]);
+    let fire = at(102, 2).unwrap();
+    assert_eq!(f.removed(&fire).collect::<Vec<_>>(), [(9_000, None), (9_500, None), (9_800, None), (10_000, None)]);
+}
+
+/// Enforced, the floor is one of the arm's predicates: the fire is where it
+/// held, and no floor at or under it falls on the fire.
+#[test]
+fn an_enforced_floor_moves_the_fire_itself() {
+    let mut a = floored_arm();
+    a.predicates.insert(1, trigger_floor(A.parse().unwrap(), U256::from(4), 1_000, 9_000));
+    a.trigger_liquidity.as_mut().unwrap().floor_bps = Some(9_000);
+    let j = judge(&a, &thinned()).unwrap();
+    assert_eq!((j.fire.clone(), j.rival.clone()), (at(102, 3), at(103, 1)), "held back to the mint");
+    assert!(j.trigger_met, "the trigger pool's predicates, its floor among them, held");
+    let f = j.floors.unwrap();
+    assert_eq!(f.at_fire, U256::from(980));
+    assert_eq!(f.fires, vec![at(102, 3), at(102, 3), at(102, 3), at(102, 3), at(102, 3), at(104, 1)]);
+    let fire = at(102, 3).unwrap();
+    assert_eq!(f.removed(&fire).map(|(bps, _)| bps).collect::<Vec<_>>(), [10_000], "only the floor over the enforced one's 980");
+}
+
+/// Without its trigger's liquidity (a fixed-size or reserves arm, or one
+/// before P0-6), unfired, or stale, an arm has no floors.
+#[test]
+fn an_arm_without_its_trigger_s_liquidity_or_a_fire_has_no_floors() {
+    assert_eq!(judge(&arm(), &thinned()).unwrap().floors, None);
+    let unfired = vec![tx(101, 1, vec![set(A, 0, 45)])];
+    assert_eq!(judge(&floored_arm(), &unfired).unwrap().floors, None);
+    let mut stale = floored_arm();
+    stale.start_at = vec![StartAt { pool: A.into(), block: 90, log_index: None }];
+    let effects = [vec![tx(95, 1, vec![set(A, 0, 45)])], thinned()].concat();
+    let j = judge_or_stale(&stale, &effects, 20, 2).unwrap();
+    assert!(j.stale.is_some());
+    assert_eq!(j.floors, None);
 }

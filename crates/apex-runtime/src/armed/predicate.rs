@@ -148,7 +148,7 @@ pub fn band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], floor_bps: u32) -> Opti
             ])
         }
         (None, _, Some(price), Some(liquidity)) => {
-            let floor = U256::from(p.state.liquidity) * U256::from(floor_bps) / U256::from(10_000u32);
+            let floor = liquidity_floor(p.state.liquidity, floor_bps);
             Some(vec![
                 storage(pool, price, Some(price_mask()), Op::AtLeast, lo.state.sqrt_price_x96),
                 storage(pool, price, Some(price_mask()), Op::AtMost, hi.state.sqrt_price_x96),
@@ -181,7 +181,7 @@ pub fn adverse_band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], adverse_up: boo
             ])
         }
         (None, _, Some(price), Some(liquidity)) => {
-            let floor = U256::from(p.state.liquidity) * U256::from(floor_bps) / U256::from(10_000u32);
+            let floor = liquidity_floor(p.state.liquidity, floor_bps);
             let op = if adverse_up { Op::AtMost } else { Op::AtLeast };
             Some(vec![
                 storage(pool, price, Some(price_mask()), op, edge.state.sqrt_price_x96),
@@ -190,6 +190,32 @@ pub fn adverse_band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], adverse_up: boo
         }
         _ => None,
     }
+}
+
+/// `floor_bps` of `liquidity`, as a liquidity predicate compares the word to.
+pub fn liquidity_floor(liquidity: u128, floor_bps: u32) -> U256 {
+    U256::from(liquidity) * U256::from(floor_bps) / U256::from(10_000u32)
+}
+
+/// P0-6: a concentrated trigger pool's in-range liquidity word (whose
+/// address, slot), and what the pool holds there at `at`, its threshold. None
+/// for a reserves pool, whose trigger bounds both reserves already, and for a
+/// v4 pool without its key.
+pub fn trigger_liquidity(p: &PoolSnapshot, at: &PoolSnapshot) -> Option<(Address, U256, u128)> {
+    let l = layout_of(p);
+    match (&p.reserves, l.liquidity_slot) {
+        (None, Some(slot)) => Some((l.address, slot, at.state.liquidity)),
+        _ => None,
+    }
+}
+
+/// P0-6: the trigger pool's in-range liquidity at least `floor_bps` of
+/// `threshold`, what it holds at the threshold ([`trigger_liquidity`]).
+/// [`trigger`] holds the trigger to its price alone, and a sized arm sizes at
+/// execution: on a pool its LPs have thinned it trades less, or exits early
+/// and pays its gas at the full bid.
+pub fn trigger_floor(address: Address, slot: U256, threshold: u128, floor_bps: u32) -> Predicate {
+    storage(address, slot, Some(liquidity_mask()), Op::AtLeast, liquidity_floor(threshold, floor_bps))
 }
 
 /// No later than `to_block`.

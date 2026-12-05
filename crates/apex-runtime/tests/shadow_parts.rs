@@ -503,6 +503,9 @@ fn the_shipped_canary_config_parses() {
     }
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
+    // P0-6: no trigger floor is enforced until the evaluator's sweep has
+    // chosen one (ARMED.md §5h).
+    assert_eq!(sz.trigger_liquidity_floor_bps, None);
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's
     // revision, which composes a v4 pool's protocol fee; R43's deployed
     // LeanExecutor3 (0xf7E3…17Da) refuses those pools, so the lane no longer
@@ -517,6 +520,7 @@ fn the_shipped_canary_config_parses() {
     let shadow = ShadowConfig::load(&path.replace("canary", "shadow"), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!((&c.executor, &c.universe), (&shadow.executor, &shadow.universe));
     assert_eq!(shadow.armed.sized.as_ref().map(|s| &s.executor3), Some(&sz.executor3), "the evaluator simulates the same code");
+    assert_eq!(shadow.armed.sized.as_ref().map(|s| s.trigger_liquidity_floor_bps), Some(None), "P0-6: the shadow measures its floors");
     // Deployed, the lane may go live (plan step 13, its own yes); a copy that
     // still carried the pre-deploy runtime_code is refused (ARMED.md §5c).
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1164,7 +1168,10 @@ fn the_sized_section_loads_and_its_checks_hold() {
     let s = c.armed.sized.expect("the section");
     assert_eq!((s.max_senders, s.band_cap_bps, s.window_s, s.tier2_multiple), (16, 20, 10, 10));
     assert_eq!((s.min_net_wei, s.max_steps, s.p_no_trade_ppm, s.p_revert_ppm, s.send_rate_per_s), (1, 8, 20_000, 0, 0));
+    assert_eq!(s.trigger_liquidity_floor_bps, None, "P0-6: unset, the trigger floor is measured, not enforced");
     assert!(ShadowConfig::from_yaml_str(&base, &e).unwrap().armed.sized.is_none(), "absent, nothing changes");
+    let floored = ShadowConfig::from_yaml_str(&with(&format!("{sized}    trigger_liquidity_floor_bps: 9000\n")), &e).unwrap();
+    assert_eq!(floored.armed.sized.and_then(|s| s.trigger_liquidity_floor_bps), Some(9_000));
 
     let refused = |text: String, field: &str| match ShadowConfig::from_yaml_str(&text, &e) {
         Err(ShadowConfigError::Invalid(m)) => assert!(m.contains(field), "{m} should name {field}"),
@@ -1176,6 +1183,9 @@ fn the_sized_section_loads_and_its_checks_hold() {
     refused(with(&format!("{sized}    max_senders: 65\n")), "armed.sized");
     refused(with(&format!("{sized}    tier2_multiple: 1\n")), "armed.sized");
     refused(with(&format!("{sized}    p_no_trade_ppm: 1000001\n")), "armed.sized");
+    for bad in ["0", "10001"] {
+        refused(with(&format!("{sized}    trigger_liquidity_floor_bps: {bad}\n")), "armed.sized.trigger_liquidity_floor_bps: 1-10000");
+    }
     let both = with(&sized.replace("mode: shadow", "mode: live")).replace("  mode: shadow\n  ledger: var/a.jsonl", "  mode: live\n  ledger: var/a.jsonl");
     refused(both, "both live");
     refused(with(&sized.replace("mode: shadow", "mode: live")), "never `apex shadow`");

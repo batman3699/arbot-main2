@@ -25,7 +25,7 @@
 use super::bid::{BidModel, ShareSample};
 use super::engine::{position, words_of, BidInputs, EngineStats, RouteBids};
 use super::targets::RouteWinners;
-use super::lines::{Arm, ArmedLine, Plan4, SizedLine, StartAt};
+use super::lines::{Arm, ArmedLine, Plan4, SizedLine, StartAt, TriggerLiquidity};
 use super::moves::{spread_key, MoveStats};
 use super::plan::{sized_call, sized_trade, SizedOutcome, SizedTerms};
 use super::predicate;
@@ -137,6 +137,11 @@ pub struct SizedSettings {
     pub block_time_ms: u64,
     pub band_cap_bps: u32,
     pub liquidity_floor_bps: u32,
+    /// P0-6: a floor on the trigger pool's in-range liquidity, in bps of what
+    /// the engine priced the threshold with (`armed.sized`'s
+    /// `trigger_liquidity_floor_bps`). None: the arm records the threshold's
+    /// liquidity, and `apex armed-eval` measures floors on its fires.
+    pub trigger_liquidity_floor_bps: Option<u32>,
     pub tier2_multiple: u32,
     pub executor3: Address,
     /// P0-1: `LeanExecutor4`, when configured: the lane's arms are then plan
@@ -957,6 +962,19 @@ impl SizedEngine {
         let trigger_pool = snapshot.get(&c.legs[t].pool)?;
         let other_pool = snapshot.get(&c.legs[o].pool)?;
         let mut predicates = predicate::trigger(trigger_pool, &point.trigger, trigger_up(c, t))?;
+        // P0-6: the trigger's liquidity at the threshold, recorded on every
+        // concentrated trigger and held to its floor where one is set.
+        let trigger_liquidity = predicate::trigger_liquidity(trigger_pool, &point.trigger).map(|(address, slot, threshold)| {
+            if let Some(bps) = s.trigger_liquidity_floor_bps {
+                predicates.push(predicate::trigger_floor(address, slot, threshold, bps));
+            }
+            TriggerLiquidity {
+                address: format!("{address:#x}"),
+                slot: format!("{slot:#x}"),
+                threshold: threshold.to_string(),
+                floor_bps: s.trigger_liquidity_floor_bps,
+            }
+        });
         // R58: the other pool bounded on the side that closes the gap alone,
         // as `adverse_edge` prices it: the executor sizes at execution.
         predicates.extend(predicate::adverse_band(other_pool, &point.edges, !trigger_up(c, o), s.liquidity_floor_bps)?);
@@ -1035,6 +1053,7 @@ impl SizedEngine {
                 max_steps: terms.max_steps,
                 plan4: terms.plan4,
             }),
+            trigger_liquidity,
         })
     }
 }
@@ -1099,6 +1118,7 @@ mod tests {
             block_time_ms: 200,
             band_cap_bps: 5,
             liquidity_floor_bps: 9_800,
+            trigger_liquidity_floor_bps: None,
             tier2_multiple: 10,
             executor3: Address::repeat_byte(0xe3),
             executor4: None,

@@ -580,6 +580,7 @@ impl Engine {
                 })
                 .collect(),
             sized: None,
+            trigger_liquidity: None,
         })
     }
 

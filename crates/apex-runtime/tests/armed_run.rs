@@ -217,6 +217,75 @@ fn the_summary_reads_the_sized_lane_on_its_own() {
     assert_eq!((d.simulated, d.sim_agreed), (2, 1));
 }
 
+/// P0-6: each tier group's fires, by swept floor: the ones the floor removes,
+/// of them the `NoTrade`s it prevents and the trades it gives up where the
+/// arm's own bid landed, their net in dollars, and the refires' bound.
+#[test]
+fn the_summary_tallies_what_each_trigger_floor_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = |landed: bool, net_wei: &str| {
+        serde_json::json!({ "bid_wei_per_gas": "5", "landing": { "optimistic": landed, "pessimistic": landed }, "net_wei": net_wei })
+    };
+    let sized = |outcome: &str| {
+        serde_json::json!({ "outcome": outcome, "size": "1", "gross": "1", "beyond_cap": "0", "beyond_steps": "0", "steps": 1, "ladder_end": false })
+    };
+    let removed = |floors: &[u32], refire: Option<&str>| -> serde_json::Value {
+        floors
+            .iter()
+            .map(|f| match refire {
+                Some(net) => serde_json::json!({
+                    "floor_bps": f, "refire": { "block": 9, "tx_index": 1, "tx": "0x91", "flashblock": null },
+                    "refire_outcome": "traded", "refire_net_wei": net,
+                }),
+                None => serde_json::json!({ "floor_bps": f }),
+            })
+            .collect()
+    };
+    let floor = |at_fire: &str, gone: serde_json::Value| serde_json::json!({ "threshold": "1000", "at_fire": at_fire, "removed": gone });
+    let lines = [
+        // A NoTrade on a pool thinned to 85%, landed: -0.0004 WETH ($1) that
+        // floors of 90% and up prevent.
+        verdict(1, true, serde_json::json!({
+            "sized": sized("early_exit 2"), "own": own(true, "-400000000000000"),
+            "trigger_floor": floor("850", removed(&[9_000, 9_500, 9_800, 10_000], None)),
+        })),
+        // A trade at 97%, landed: 0.004 WETH ($10) the 98% and 100% floors give
+        // up, and a refire they would take, $2.50 if it landed.
+        verdict(2, true, serde_json::json!({
+            "sized": sized("traded"), "own": own(true, "4000000000000000"),
+            "trigger_floor": floor("970", removed(&[9_800, 10_000], Some("1000000000000000"))),
+        })),
+        // A fire the rival took: removed under every floor, worth nothing.
+        verdict(3, true, serde_json::json!({
+            "sized": sized("traded"), "own": own(false, "4000000000000000"),
+            "trigger_floor": floor("400", removed(&[5_000, 7_500, 9_000, 9_500, 9_800, 10_000], None)),
+        })),
+        // A spike tier's fire on a deeper pool than priced: no floor falls on it.
+        verdict(4, true, serde_json::json!({
+            "rung": 3, "sized": sized("traded"), "own": own(true, "4000000000000000"),
+            "trigger_floor": floor("1200", serde_json::json!([])),
+        })),
+        // Shadowed, and fired without the trigger's liquidity: neither counts.
+        verdict(5, true, serde_json::json!({ "shadowed": true, "trigger_floor": floor("1", removed(&[5_000], None)) })),
+        verdict(6, true, serde_json::json!({ "sized": sized("traded") })),
+    ];
+    std::fs::write(dir.path().join("armed-sized-verdicts-2026-12-05.jsonl"), lines.join("\n") + "\n").unwrap();
+    let z = summary(dir.path()).unwrap().sized.expect("the sized lane");
+    assert_eq!(z.trigger_floor.keys().collect::<Vec<_>>(), ["ordinary", "tiers[0]"]);
+    let ordinary = &z.trigger_floor["ordinary"];
+    assert_eq!(ordinary.keys().copied().collect::<Vec<u32>>(), [5_000, 7_500, 9_000, 9_500, 9_800, 10_000]);
+    let row = |bps: u32| {
+        let t = &ordinary[&bps];
+        (t.fires, t.removed, t.removed_no_trades, t.removed_trades, t.removed_net_usd_optimistic, t.removed_net_usd_pessimistic, t.refires, t.refire_net_usd_bound)
+    };
+    assert_eq!(row(5_000), (3, 1, 0, 0, 0.0, 0.0, 0, 0.0), "the rival's fire alone, which cost nothing");
+    assert_eq!(row(9_000), (3, 2, 1, 0, -1.0, -1.0, 0, 0.0), "the NoTrade prevented: $1 saved");
+    assert_eq!(row(9_800), (3, 3, 1, 1, 9.0, 9.0, 1, 2.5), "and the $10 trade given up, with its refire's bound");
+    let spike = &z.trigger_floor["tiers[0]"][&10_000];
+    assert_eq!((spike.fires, spike.removed), (1, 0));
+    assert!(summary(dir.path()).unwrap().trigger_floor.is_empty(), "R39's lane has none");
+}
+
 /// Without sized verdicts there is no sized summary.
 #[test]
 fn the_summary_has_no_sized_lane_without_its_verdicts() {

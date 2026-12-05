@@ -211,6 +211,7 @@ fn sized_settings(max_senders: usize, tiers: Vec<SpikeTier>, reserve: Reserve) -
         block_time_ms: 200,
         band_cap_bps: 20,
         liquidity_floor_bps: 9_800,
+        trigger_liquidity_floor_bps: None,
         tier2_multiple: 10,
         executor3: EXECUTOR3,
         executor4: None,
@@ -666,6 +667,52 @@ fn a_sized_arm_bounds_its_other_pool_on_the_adverse_side_alone() {
         assert_eq!(other.len(), 2, "one price bound and the floor: {other:?}");
         assert_eq!(trigger.len(), 1, "{trigger:?}");
         assert_ne!(other[0]["params"]["op"], trigger[0]["params"]["op"], "arm {}: {other:?} against {trigger:?}", a.arm_id);
+    }
+}
+
+/// P0-6: every sized arm on a concentrated trigger records the trigger's
+/// liquidity word and what the engine priced its threshold with, among the
+/// words the evaluator starts from. Unset, the floor is only measured: the
+/// trigger's price is its one predicate. Set, the arm holds the word to the
+/// floor's share of the threshold's liquidity.
+#[test]
+fn a_sized_arm_records_its_trigger_s_liquidity_and_holds_it_to_a_floor_when_set() {
+    for floor in [None, Some(9_000u32)] {
+        let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
+            [(UNI, pool(UNI, Venue::UniswapV3, -197_350, 500)), (CAKE, pool(CAKE, Venue::PancakeV3, -197_350, 100))]
+                .into_iter()
+                .map(|(a, p)| (a, Arc::new(p)))
+                .collect();
+        let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+        let settings = SizedSettings { trigger_liquidity_floor_bps: floor, ..sized_settings(16, Vec::new(), Reserve::NoTrade) };
+        let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+        let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+        let armed = arms(&lines);
+        assert_eq!(armed.len(), 4, "{floor:?}: a floor changes no arm's choice");
+        for a in &armed {
+            let pool = &a.pools[usize::from(a.trigger_leg)];
+            let t = a.trigger_liquidity.as_ref().expect("a concentrated trigger's liquidity");
+            assert_eq!(&t.address, pool, "the pool's own storage");
+            assert_eq!(t.slot, if *pool == format!("{UNI:#x}") { "0x4" } else { "0x5" });
+            assert_eq!(t.threshold, L.to_string(), "the threshold sits in the pool's one range");
+            assert_eq!(t.floor_bps, floor);
+            assert!(a.start_words.iter().any(|w| w.address == t.address && w.slot == t.slot), "the evaluator rebuilds the word");
+            let v = serde_json::to_value(&a.predicates).unwrap();
+            let on_trigger: Vec<&serde_json::Value> = v.as_array().unwrap().iter().filter(|p| p["params"]["address"].as_str() == Some(pool.as_str())).collect();
+            match floor {
+                None => assert_eq!(on_trigger.len(), 1, "the trigger's price alone: {on_trigger:?}"),
+                Some(bps) => {
+                    assert_eq!(on_trigger.len(), 2, "the price and the floor: {on_trigger:?}");
+                    let f = on_trigger[1];
+                    assert_eq!(f["params"]["slot"], t.slot.as_str());
+                    assert_eq!(f["params"]["mask"], "0xffffffffffffffffffffffffffffffff");
+                    assert_eq!(f["params"]["op"], ">=");
+                    assert_eq!(f["params"]["value"], format!("{:#x}", U256::from(L) * U256::from(bps) / U256::from(10_000)));
+                }
+            }
+            let back: apex_runtime::armed::lines::ArmedLine = serde_json::from_str(&serde_json::to_string(&ArmedLine::Arm(Box::new((*a).clone()))).unwrap()).unwrap();
+            assert_eq!(back, ArmedLine::Arm(Box::new((*a).clone())), "the line reads back");
+        }
     }
 }
 

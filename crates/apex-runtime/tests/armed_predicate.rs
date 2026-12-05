@@ -153,6 +153,56 @@ fn an_adverse_band_on_reserves_holds_each_reserve_on_the_adverse_edge_s_side() {
     }
 }
 
+/// P0-6: a concentrated trigger's liquidity word, in its venue's verified
+/// slot, and what the pool holds there at the threshold (not now); its floor
+/// is that share of it, under the liquidity mask. A reserves pool has none:
+/// its trigger bounds both reserves already.
+#[test]
+fn a_trigger_floor_holds_the_trigger_pool_s_liquidity_word() {
+    use apex_runtime::armed::predicate::{trigger_floor, trigger_liquidity};
+    use apex_runtime::live::cp::{self, Loaded, Reserves};
+    for (venue, slot) in [(Venue::UniswapV3, 4u64), (Venue::PancakeV3, 5), (Venue::Slipstream, 16), (Venue::SlipstreamV3, 16), (Venue::SlipstreamHook, 13)] {
+        let p = pool(UNI, venue, -197_350, 500);
+        let at = p.moved(Move::Tick(-197_300)).unwrap();
+        assert_eq!(trigger_liquidity(&p, &at), Some((UNI, U256::from(slot), L)), "{venue:?}");
+    }
+    // A second position from tick -197,330 doubles the liquidity a move up
+    // to the threshold crosses into: the threshold's liquidity, not the
+    // pool's now.
+    let mut p = pool(UNI, Venue::UniswapV3, -197_350, 500);
+    let l = L as i128;
+    p.ladder = TickLadder::new(vec![(-199_350, l), (-197_330, l), (-195_350, -2 * l)], -204_350, -190_350);
+    let at = p.moved(Move::Tick(-197_300)).unwrap();
+    assert_eq!((p.state.liquidity, at.state.liquidity), (L, 2 * L));
+    assert_eq!(trigger_liquidity(&p, &at).map(|t| t.2), Some(2 * L));
+
+    let v = serde_json::to_value(trigger_floor(UNI, U256::from(4), L, 9_000)).unwrap();
+    assert_eq!(v["type"], "storage");
+    assert_eq!(v["params"]["address"], "0xd0b53d9277642d899df5c87a3966a349a798f224");
+    assert_eq!(v["params"]["slot"], "0x4");
+    assert_eq!(v["params"]["mask"], "0xffffffffffffffffffffffffffffffff", "the low 128 bits: the in-range liquidity");
+    assert_eq!(v["params"]["op"], ">=");
+    assert_eq!(v["params"]["value"], format!("{:#x}", U256::from(L) * U256::from(9_000) / U256::from(10_000)));
+
+    // A v4 pool's: PoolManager's word, its state slot plus three.
+    let p = v4_pool(-289_960);
+    let at = p.moved(Move::Tick(-289_950)).unwrap();
+    let (address, slot, threshold) = trigger_liquidity(&p, &at).unwrap();
+    assert_eq!(format!("{address:#x}"), "0x498581ff718922c3f8e6a244956af099b2652b2b");
+    assert_eq!(format!("{slot:#x}"), "0xa446a125276052ec378b11eacacc4812f36f5e00ab66ee87cd802ad56ce21aa8");
+    assert_eq!(threshold, at.state.liquidity);
+    let mut keyless = v4_pool(-289_960);
+    keyless.spec.v4 = None;
+    assert_eq!(trigger_liquidity(&keyless, &at), None, "a v4 pool without its key watches nothing");
+
+    const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
+    let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
+    let reserves = Reserves { reserve0: U256::from(10u128.pow(21)), reserve1: U256::from(3_000_000_000_000u128) };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let p = cp::snapshot(&spec, loaded, Default::default(), 100);
+    assert_eq!(trigger_liquidity(&p, &p), None);
+}
+
 /// An armed cycle closing on Aerodrome v2 asks the pool for the armed output,
 /// not the loan plus one (R29 review): the lean executor asks an Aerodrome
 /// pool for exactly the hop's minimum, so a break-even ask would leave all of

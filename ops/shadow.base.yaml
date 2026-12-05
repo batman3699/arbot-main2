@@ -120,6 +120,9 @@ armed:
     calibration:
       file: var/apex/armed-sized-calibration.json
       live_ledger: var/armed/armed-live-sized.jsonl
+    # P0-6: this evaluator measures floors on each sized fire's trigger
+    # liquidity (ARMED.md §5h); the arms carry none until the canary's
+    # armed.sized.trigger_liquidity_floor_bps is set, here alike.
     # R43: tiers for large moves, in shadow: they arm and record, and nothing
     # is sent. Eight spike senders beside the ordinary sixteen (shadow needs
     # no keys), so gate C's lane is as it was: slots 16-21 wait for a net of

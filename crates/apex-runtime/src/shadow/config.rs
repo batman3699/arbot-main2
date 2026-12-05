@@ -449,6 +449,13 @@ pub struct SizedConfig {
     /// evidence allows more.
     #[serde(default)]
     pub calibration: Option<CalibrationConfig>,
+    /// P0-6: a floor on the trigger pool's in-range liquidity, in bps (1 to
+    /// 10000) of what the engine priced the threshold with: an arm fires
+    /// only while its trigger pool holds that much. Unset, none is enforced,
+    /// and `apex armed-eval` measures a sweep of floors on the lane's fires
+    /// (ARMED.md §5h): set one only from that.
+    #[serde(default)]
+    pub trigger_liquidity_floor_bps: Option<u32>,
 }
 
 /// P0-5: `armed.sized.calibration`.
@@ -812,6 +819,9 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         return Err(invalid(
             "armed.sized: max_senders 1-64, band_cap_bps 1-20, window_s 2-50, max_steps 1-16, tier2_multiple >= 2, priors <= 1000000 ppm",
         ));
+    }
+    if sz.trigger_liquidity_floor_bps.is_some_and(|f| !(1..=10_000).contains(&f)) {
+        return Err(invalid("armed.sized.trigger_liquidity_floor_bps: 1-10000, bps of the trigger's liquidity at the threshold"));
     }
     if let Some(budget) = sz.daily_loss_budget_wei {
         let most = SIZED_DAILY_LOSS_CEILING_WEI;

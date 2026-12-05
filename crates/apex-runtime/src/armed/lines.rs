@@ -123,6 +123,29 @@ pub struct Arm {
     /// fixed-size arm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<SizedLine>,
+    /// P0-6: a sized arm's concentrated trigger: its liquidity word and what
+    /// the engine priced the threshold with, which a floor holds it to.
+    /// Absent for a reserves trigger, a fixed-size arm, and before P0-6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_liquidity: Option<TriggerLiquidity>,
+}
+
+/// P0-6: the trigger pool's in-range liquidity word, the liquidity the engine
+/// priced the arm's threshold with, and the floor its predicates hold the
+/// word to, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerLiquidity {
+    /// Whose storage the word is, lowercase 0x: the pool's, or PoolManager's
+    /// for a v4 pool.
+    pub address: String,
+    pub slot: String,
+    /// Decimal.
+    pub threshold: String,
+    /// `armed.sized.trigger_liquidity_floor_bps` when the arm was built: its
+    /// predicates hold the word to that share of `threshold`. Absent: the
+    /// floor is measured, not enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bps: Option<u32>,
 }
 
 /// R40.1: a sized arm's plan terms, decimal strings for the amounts.
