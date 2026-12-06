@@ -6,9 +6,12 @@ FIX = Path(__file__).resolve().parent / "fixtures"
 
 
 def fixture(name):
+    # Recorded once and committed, so a missing one is a defect, not a test to
+    # skip: CI runs a clean checkout, and a skip there is green.
     p = FIX / f"{name}.json"
     if not p.exists():
-        raise unittest.SkipTest(f"fixture {name} not recorded yet")
+        raise AssertionError(f"fixture {name} is missing: record it with "
+                             "`python3 -m arb_census.record_fixtures` and commit it")
     return json.loads(p.read_text())
 
 
