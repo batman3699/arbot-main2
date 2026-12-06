@@ -2,7 +2,8 @@
 //! executor can run happens, start-in pool first, and what their winners
 //! paid per gas, as `scripts/data/arb_census/targets.py` writes them each
 //! day. R37: a route starts in WETH or USDC, and a v4 pool is named by its
-//! 32-byte pool ID.
+//! 32-byte pool ID. P1-3: or, for `LeanExecutor4`, in any token the census
+//! saw it start and gain.
 
 use alloy_primitives::{Address, B256};
 use ethers_core::types::U256;
@@ -35,6 +36,12 @@ fn key_of(start: Address, pools: &[Address]) -> RouteKey {
 
 /// P1-2: the most pools a route may name: `LeanExecutor4`'s hops.
 pub const MAX_POOLS: usize = apex_exec::lean4::MAX_HOPS;
+
+/// P1-3: whether `start` is a start token other than WETH and USDC: one only
+/// `LeanExecutor4` trades.
+pub fn is_other_start(start: Address) -> bool {
+    start != crate::live::frontier::WETH && start != apex_exec::lean2::USDC
+}
 
 /// R41.2: the band edges in wei, ascending, and each band's winners: one
 /// more list than edges.
@@ -283,6 +290,13 @@ impl Targets {
     /// token: what the frontier builds cycles through (`build_routes`).
     pub fn longer_routes(&self) -> Vec<(Address, Vec<Address>)> {
         self.routes.iter().filter(|r| r.pools.len() > 2).map(|r| (r.start, r.pools.clone())).collect()
+    }
+
+    /// P1-3: the targeted routes that start in a token other than WETH and
+    /// USDC, each with its start token: the frontier enumerates no cycle
+    /// from one, and builds each through its pools (`build_routes`).
+    pub fn other_start_routes(&self) -> Vec<(Address, Vec<Address>)> {
+        self.routes.iter().filter(|r| is_other_start(r.start)).map(|r| (r.start, r.pools.clone())).collect()
     }
 
     /// Whether the route `start_in`, then `other`, is targeted, in any start

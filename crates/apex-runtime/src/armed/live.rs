@@ -263,6 +263,8 @@ struct Counts {
     /// P1-4: sends the rate held for later, and the endpoint's 429s.
     held: u64,
     rate_refused: u64,
+    /// P1-3: what landings paid in each start token but WETH, in its units.
+    paid_start: BTreeMap<Address, U256>,
 }
 
 impl Inner {
@@ -274,9 +276,13 @@ impl Inner {
             LiveRecord::Answered { accepted: Some(false), .. } => c.refused += 1,
             LiveRecord::Answered { accepted: None, .. } => c.silent += 1,
             LiveRecord::Skipped { reason, .. } => *c.skipped.entry(reason.clone()).or_default() += 1,
-            LiveRecord::Landed { sender, gross_wei, paid_wei, cost_wei, at_ms, paid_start, .. } => {
+            LiveRecord::Landed { sender, gross_wei, paid_wei, cost_wei, at_ms, paid_start, start, .. } => {
                 c.landed += 1;
                 c.won += u64::from(*paid_wei > 0 || paid_start.as_deref().is_some_and(|p| p != "0"));
+                if let (Some(token), Some(paid)) = (start, paid_start.as_deref().and_then(|p| U256::from_dec_str(p).ok())) {
+                    let held = c.paid_start.entry(*token).or_default();
+                    *held = held.saturating_add(paid);
+                }
                 c.gross_wei = c.gross_wei.saturating_add(*gross_wei);
                 c.cost_wei = c.cost_wei.saturating_add(*cost_wei);
                 self.spends.push_back((*at_ms, *sender, *cost_wei));
@@ -331,6 +337,11 @@ pub struct LiveReport {
     pub held_now: usize,
     /// P1-4: this worker's sends the endpoint refused as too many (429).
     pub rate_refused: u64,
+    /// P1-3: what landings since boot paid in each start token but WETH, in
+    /// its own units: the profit the recipient holds in it until it is
+    /// converted off chain.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub paid_by_start: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -579,6 +590,7 @@ impl ArmedLive {
             held: c.held,
             held_now: inner.held.len(),
             rate_refused: c.rate_refused,
+            paid_by_start: c.paid_start.iter().map(|(t, u)| (format!("{t:#x}"), u.to_string())).collect(),
         }
     }
 
@@ -852,13 +864,16 @@ impl ArmedLive {
         }
         // R37: a USDC arm's size is USDC's units, held to USDC's cap. R40.1: a
         // sized arm's plan clamps to its cap on chain, so its size is a
-        // prediction; R43: what is held is the cap its plan carries.
-        let usdc = read.start == Some(apex_exec::lean2::USDC);
-        let cap = match (spike, usdc) {
-            (Some(t), true) => U256::from(t.max_size_usdc),
-            (Some(t), false) => U256::from(t.max_size_wei),
-            (None, true) => self.policy.max_size_usdc,
-            (None, false) => self.policy.max_size_wei,
+        // prediction; R43: what is held is the cap its plan carries. P1-3: an
+        // arm in another start token is held to the wei cap at its own rate,
+        // as the engine capped it; one without a readable rate is not sent.
+        let rate = read.start_per_eth.as_ref().and_then(|[num, den]| Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?)));
+        let (cap_wei, cap_usdc) = match spike {
+            Some(t) => (t.max_size_wei, t.max_size_usdc),
+            None => (self.policy.max_size_wei.low_u128(), self.policy.max_size_usdc.low_u128()),
+        };
+        let Some(cap) = super::threshold::cap_in(read.start.unwrap_or(WETH), cap_wei, cap_usdc, rate) else {
+            return self.skip(arm.arm_id, sender, "size", now_ms);
         };
         let held = match &arm.sized {
             Some(s) => match U256::from_dec_str(&s.cap) {

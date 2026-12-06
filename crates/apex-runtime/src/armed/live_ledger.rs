@@ -39,7 +39,7 @@ pub enum LiveRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<Address>,
         /// Decision 4: the arm's rate (`Arm::start_per_eth`), which values a
-        /// USDC landing in wei.
+        /// landing in USDC (P1-3: or another start token) in wei.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_per_eth: Option<[String; 2]>,
     },
@@ -69,6 +69,8 @@ pub enum LiveRecord {
         /// R37: a USDC trade's start token, and what it paid in it.
         /// `gross_wei` and `paid_wei` are then 0, and `net_wei` values the USDC
         /// paid at its arm's rate (decision 4); with no rate, at nothing.
+        /// P1-3: the same for any other start token, whose profit the
+        /// recipient holds in that token until it is converted off chain.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<Address>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,7 +162,8 @@ pub struct PendingTx {
     pub accepted: Option<bool>,
     /// R37: the start token when not WETH.
     pub start: Option<Address>,
-    /// Decision 4: its arm's rate, for a USDC landing's value in wei.
+    /// Decision 4: its arm's rate, for the value in wei of a landing in
+    /// USDC or (P1-3) another start token.
     pub start_per_eth: Option<[String; 2]>,
 }
 

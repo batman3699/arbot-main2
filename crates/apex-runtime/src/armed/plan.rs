@@ -450,6 +450,12 @@ fn sized_call4(
         max_steps: terms.max_steps,
         hops: (0..cycle.legs.len()).map(hop).collect::<Result<Vec<_>, String>>()?,
     };
+    // P1-3: the executor charges its costs at the plan's rate, and 1:1, as
+    // wei, at 0. A plan from any start token but WETH without one would be
+    // floored in the wrong units: never built.
+    if plan.rate == 0 && cycle.start != crate::live::frontier::WETH {
+        return Err(format!("a plan from {:#x} carries no rate", cycle.start));
+    }
     let declared = lean4_commitment(&plan, chain_id, executor4).map_err(|e| e.to_string())?;
     let checked = SignedLean4Plan::check(plan, declared, chain_id, executor4).map_err(|e| e.to_string())?;
     Ok(ExecutorCall::from_lean4(checked))

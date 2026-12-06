@@ -1086,6 +1086,61 @@ async fn a_usdc_landing_counts_only_its_gas_against_the_budget() {
     assert_eq!((*start, paid_start.as_deref()), (Some(usdc), Some("151259004")), "the USDC paid, apart");
 }
 
+const CBBTC: &str = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf";
+
+/// P1-3: cbBTC's units a wei at about $2,690 an ether and $100,000 a bitcoin.
+fn cbbtc_rate() -> Option<[String; 2]> {
+    Some(["269".into(), "100000000000000".into()])
+}
+
+/// P1-3: an arm in another start token is held to the wei cap at its own
+/// rate, as the engine capped it (10 ETH: 26,900,000 cbBTC units), and is not
+/// sent without one: nothing would hold it.
+#[tokio::test]
+async fn an_arm_in_another_start_token_is_held_to_the_wei_cap_at_its_rate() {
+    let cb: Address = CBBTC.parse().unwrap();
+    let f = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&f).await;
+    let over = Arm { size_wei: "26900001".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(1, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(over))], 0, NOW).await;
+    let unpriced = Arm { size_wei: "1".into(), start: Some(cb), ..arm(2, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(unpriced))], 0, NOW).await;
+    assert!(f.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&f.ledger), vec!["size".to_string(), "size".to_string()], "over its cap; with no rate, no cap");
+    let at = Arm { size_wei: "26900000".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(3, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(at))], 0, NOW).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "at the cap: sent");
+}
+
+/// P1-3: a landing in another start token is valued in wei at its arm's
+/// rate, as a USDC one is (decision 4): 26,900 cbBTC units are 0.01 ETH, less
+/// 0.00035 ETH of gas. The report counts what landings paid in each such
+/// token: the profit the recipient holds in it until it is converted.
+#[tokio::test]
+async fn a_landing_in_another_start_token_is_valued_at_its_arms_rate() {
+    let cb: Address = CBBTC.parse().unwrap();
+    let f = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&f).await;
+    let a = Arm { size_wei: "2690000".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(1, 0, 1_000_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(a))], 0, NOW).await;
+    let sent = keccak256(&f.script.sent.lock().unwrap()[0].0);
+    f.chain.nonces.lock().unwrap().insert(key(1).address(), 8);
+    let landed = receipt_in(cb, sent, true, 300_000, 1_000_000_000, 50_000_000_000_000, 26_900, 26_900);
+    f.chain.receipts.lock().unwrap().insert(sent, landed);
+    f.live.on_head(105, NOW + 10_000, None, NOW + 10_000).await;
+    let landed: Vec<_> = records(&f.ledger).into_iter().filter(|r| matches!(r, LiveRecord::Landed { .. })).collect();
+    let [LiveRecord::Landed { gross_wei, paid_wei, cost_wei, net_wei, start, paid_start, .. }] = &landed[..] else { panic!("{landed:?}") };
+    assert_eq!((*gross_wei, *paid_wei, *cost_wei), (0, 0, 350_000_000_000_000), "no wei paid; the gas spent");
+    assert_eq!(*net_wei, 9_650_000_000_000_000, "the cbBTC paid at the arm's rate, less the gas");
+    assert_eq!((*start, paid_start.as_deref()), (Some(cb), Some("26900")));
+    let r = f.live.report(NOW + 10_000);
+    assert_eq!((r.landed, r.won, r.loss_today_wei.as_str()), (1, 1, "0"), "a win is no loss");
+    assert_eq!(r.paid_by_start, BTreeMap::from([(CBBTC.to_string(), "26900".to_string())]));
+    let empty = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    let json = serde_json::to_value(empty.live.report(NOW)).unwrap();
+    assert!(json.get("paid_by_start").is_none(), "absent until a landing pays in another token");
+}
+
 
 // ------------------------------------------------------------------ R41: Denim
 

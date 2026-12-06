@@ -666,17 +666,34 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     let (frontier, cycles) = frontier::build(base, WETH, &over_floor);
     // P1-2: the census's routes of three or four pools are cycles only for
     // LeanExecutor4, the one executor that sizes them: built only when the
-    // sized lane trades on it, and armed by that lane alone.
-    let longer = match (&targets, config.armed.sized.as_ref().and_then(|sz| sz.executor4.as_ref())) {
-        (Some(t), Some(_)) => t.longer_routes(),
-        _ => Vec::new(),
+    // sized lane trades on it, and armed by that lane alone. P1-3: so are its
+    // routes in a start token other than WETH and USDC.
+    let (longer, others) = match (&targets, config.armed.sized.as_ref().and_then(|sz| sz.executor4.as_ref())) {
+        (Some(t), Some(_)) => (t.longer_routes(), t.other_start_routes()),
+        _ => (Vec::new(), Vec::new()),
     };
-    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_routes(base, &[WETH, apex_exec::lean2::USDC], &longer, &everything).1);
+    let named: Vec<(Address, Vec<Address>)> = longer.iter().chain(others.iter().filter(|r| r.1.len() == 2)).cloned().collect();
+    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_routes(base, &[WETH, apex_exec::lean2::USDC], &named, &everything).1);
     if !longer.is_empty() {
         let built = armed_set.values().filter(|c| c.legs.len() > 2).count();
         info!(routes = longer.len(), cycles = built, "the sized lane arms the census's longer routes on LeanExecutor4");
         if built < longer.len() {
             warn!(missing = longer.len() - built, "a longer route's pools are not all loaded, or do not chain: it is not armed");
+        }
+    }
+    if !others.is_empty() {
+        let built: Vec<&frontier::Cycle> = armed_set.values().filter(|c| crate::armed::targets::is_other_start(c.start)).collect();
+        let tokens: std::collections::BTreeSet<Address> = others.iter().map(|r| r.0).collect();
+        info!(routes = others.len(), cycles = built.len(), tokens = tokens.len(), "the sized lane arms the census's routes in other start tokens on LeanExecutor4");
+        if built.len() < others.len() {
+            warn!(missing = others.len() - built.len(), "a route in another start token has pools not all loaded, or that do not chain: it is not armed");
+        }
+        // Priced only at the book's rate for its start token: from a pool
+        // pairing it with WETH or USDC.
+        for token in tokens {
+            if crate::armed::threshold::start_rate(&everything, token).is_none() {
+                warn!(%token, "no loaded pool pairs this start token with WETH or USDC: its routes are never priced");
+            }
         }
     }
     if targets.is_some() {

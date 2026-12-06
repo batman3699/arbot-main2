@@ -33,6 +33,13 @@ the lane trades and has measured, and only LeanExecutor4 arms a triangle. The
 default is none. A day cached before the race census recorded trade order
 ranks no triangle of its own; the file names those days
 (``triangles.unordered_days``).
+
+P1-3: ``--other-starts N`` adds the N most valuable routes that start in, and
+gain only, one token other than WETH and USDC (pairs, and triangles with
+``--triangles``), beside the WETH and USDC routes and taking none of their
+places. Only LeanExecutor4 arms them: it borrows nothing, so any start token
+needs no lender. Their profit is paid in that token. The file's
+``other_starts`` block says what the census found in each such token.
 """
 from __future__ import annotations
 
@@ -61,7 +68,8 @@ MAX_U128 = (1 << 128) - 1
 BAND_EDGES_USD = (race.VALUED_USD, 3.0, 10.0)
 # R41.2: the cheap winners whose receipts are read, per selected route and day.
 SMALL_SAMPLE = 40
-# R37: the tokens a route may start in, and gain.
+# R37: the tokens a route may start in, and gain. P1-3: any one token, for
+# the --other-starts cut.
 STARTS = frozenset({WETH, USDC})
 VENUES = race.OURS | {race.V4}
 # P1-2: the most hops a route may have. LeanExecutor4's search arms three
@@ -237,7 +245,12 @@ def _route_key(arb: Mapping[str, Any]) -> tuple[str, ...] | None:
     return route_key(arb)
 
 
-def select(arb: Mapping[str, Any], max_hops: int = DEFAULT_MAX_HOPS) -> bool:
+def is_other_start(start: str | None) -> bool:
+    """P1-3: whether ``start`` is a start token other than WETH and USDC."""
+    return start is not None and start not in {_normalise(token) for token in STARTS}
+
+
+def select(arb: Mapping[str, Any], max_hops: int = DEFAULT_MAX_HOPS, any_start: bool = False) -> bool:
     """Whether an observed arbitrage belongs in the phase-1 target universe.
 
     Eligibility matches the R36 implementation-plan contract, as R37
@@ -245,6 +258,7 @@ def select(arb: Mapping[str, Any], max_hops: int = DEFAULT_MAX_HOPS) -> bool:
     v4, WETH or USDC as the sole positive gain token, a known start-in pool,
     and offset zero (the trigger block itself). P1-2: up to ``max_hops``
     hops (at most ``MAX_HOPS``), a longer route's in a known trade order.
+    P1-3: with ``any_start``, any one token as the sole gain and start.
     """
     if not isinstance(arb, Mapping):
         return False
@@ -263,7 +277,8 @@ def select(arb: Mapping[str, Any], max_hops: int = DEFAULT_MAX_HOPS) -> bool:
     if any(not isinstance(venue, str) or venue.lower() not in our_venues for venue in venues):
         return False
 
-    if route_start(arb) not in {_normalise(token) for token in STARTS}:
+    start = route_start(arb)
+    if start is None or (not any_start and is_other_start(start)):
         return False
 
     if _integer(arb.get("offset")) != 0:
@@ -303,7 +318,7 @@ def sample_small(day: Mapping[str, Any], selected: set[tuple[str, ...]], rpc: An
     by_route: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for arb in day.get("arbs", []):
         # Any route of the cut's: `selected` holds only those.
-        if not select(arb, MAX_HOPS):
+        if not select(arb, MAX_HOPS, any_start=True):
             continue
         key = _build_key(arb)
         usd = _finite_number(arb.get("usd"))
@@ -332,7 +347,7 @@ def fill_trigger_pools(day: Mapping[str, Any], selected: set[tuple[str, ...]], r
     again. Returns how many were given a pool."""
     want: list[dict[str, Any]] = []
     for arb in day.get("arbs", []):
-        if not select(arb, MAX_HOPS) or arb.get("trigger_pool") or arb.get("trigger_unread") or not arb.get("trigger"):
+        if not select(arb, MAX_HOPS, any_start=True) or arb.get("trigger_pool") or arb.get("trigger_unread") or not arb.get("trigger"):
             continue
         usd = _finite_number(arb.get("usd"))
         if _build_key(arb) in selected and usd is not None and usd >= race.VALUED_USD:
@@ -388,7 +403,7 @@ def _selected_route_observations(
     for day in days:
         daily: list[int] = []
         for arb in day.get("arbs", []):
-            if not select(arb, MAX_HOPS):
+            if not select(arb, MAX_HOPS, any_start=True):
                 continue
             key = _build_key(arb)
             if key not in selected_routes:
@@ -423,7 +438,7 @@ def _all_finite(value: Any) -> bool:
 
 def build(days: Sequence[Mapping[str, Any]], top: int = 50,
           refuse: Callable[[str], str | None] | None = None,
-          triangles: int = 0) -> dict[str, Any]:
+          triangles: int = 0, other_starts: int = 0) -> dict[str, Any]:
     """Build Task 2's ``targets.json`` from daily R34 race results.
 
     Route ranking uses accumulated trigger-block arbitrage value. Bid samples
@@ -435,12 +450,19 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
 
     P1-2: and the `triangles` most valuable three-hop routes, beside the
     `top` pairs: a triangle never takes a pair's place.
+
+    P1-3: and the `other_starts` most valuable routes in a start token other
+    than WETH and USDC (pairs, and triangles when `triangles` asks for
+    them), in a cut of their own: they take no WETH or USDC route's place.
     """
     if isinstance(top, bool) or not isinstance(top, int) or top < 0:
         raise ValueError("top must be a non-negative integer")
     if isinstance(triangles, bool) or not isinstance(triangles, int) or triangles < 0:
         raise ValueError("triangles must be a non-negative integer")
+    if isinstance(other_starts, bool) or not isinstance(other_starts, int) or other_starts < 0:
+        raise ValueError("other_starts must be a non-negative integer")
     max_hops = MAX_HOPS if triangles else DEFAULT_MAX_HOPS
+    any_start = other_starts > 0
 
     by_route: dict[tuple[str, ...], dict[str, Any]] = {}
     day_labels: list[str] = []
@@ -460,7 +482,7 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
             unordered_days.append(label or "<unknown>")
 
         for arb in arbs:
-            if not select(arb, max_hops):
+            if not select(arb, max_hops, any_start):
                 continue
             key = _build_key(arb)
             if key is None:
@@ -511,19 +533,24 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
     ordered = sorted(by_route.items(), key=lambda pair: (-pair[1]["usd"], pair[0]))
     skipped: dict[str, int] = {}
     skipped_usd = 0.0
-    # P1-2: each length fills its own cut, in the one ranking.
-    cuts, taken = {2: top, 3: triangles}, {2: 0, 3: 0}
+    # P1-2: each length fills its own cut, in the one ranking. P1-3: and the
+    # routes in other start tokens fill theirs, whatever their length.
+    def cut_of(item: Mapping[str, Any]) -> int | str:
+        return "other" if is_other_start(item["start"]) else len(item["pools"])
+
+    cuts = {2: top, 3: triangles, "other": other_starts}
+    taken = {cut: 0 for cut in cuts}
     selected_pairs = []
     for key, item in ordered:
         if taken == cuts:
             break
-        hops = len(item["pools"])
-        if taken[hops] == cuts[hops]:
+        cut = cut_of(item)
+        if taken[cut] == cuts[cut]:
             continue
         why = None if refuse is None else next((w for w in (refuse(pool) for pool in item["pools"]) if w), None)
         if why is None:
             selected_pairs.append((key, item))
-            taken[hops] += 1
+            taken[cut] += 1
         else:
             skipped[why] = skipped.get(why, 0) + 1
             skipped_usd += item["usd"]
@@ -592,18 +619,34 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
                               "by_reason": dict(sorted(skipped.items()))}
     if triangles:
         # P1-2: the triangles' own cut, what the census found of them, and
-        # the days whose own triangles could not rank.
-        found = [item for item in by_route.values() if len(item["pools"]) == 3]
-        chosen = [r for r in routes if len(r["pools"]) == 3]
+        # the days whose own triangles could not rank. P1-3: a triangle in
+        # another start token is the other starts' (below), not counted twice.
+        found = [item for item in by_route.values() if cut_of(item) == 3]
+        chosen = [r for r in routes if cut_of(r) == 3]
         payload["triangles"] = {"top": triangles, "routes": len(chosen), "usd": sum(r["usd"] for r in chosen),
                                 "eligible": {"routes": len(found), "usd": sum(item["usd"] for item in found)},
                                 "unordered_days": unordered_days}
+    if other_starts:
+        # P1-3: the other start tokens' cut, and what the census found in
+        # each token, the most valuable first.
+        found = [item for item in by_route.values() if is_other_start(item["start"])]
+        chosen = [r for r in routes if is_other_start(r["start"])]
+        tokens: dict[str, dict[str, Any]] = {}
+        for item in found:
+            t = tokens.setdefault(item["start"], {"routes": 0, "usd": 0.0, "selected": 0})
+            t["routes"] += 1
+            t["usd"] += item["usd"]
+        for r in chosen:
+            tokens[r["start"]]["selected"] += 1
+        payload["other_starts"] = {"top": other_starts, "routes": len(chosen), "usd": sum(r["usd"] for r in chosen),
+                                   "eligible": {"routes": len(found), "usd": sum(item["usd"] for item in found)},
+                                   "by_token": dict(sorted(tokens.items(), key=lambda kv: (-kv[1]["usd"], kv[0])))}
     payload["ok"] = bool(enough_days and routes and finite_source_data and _all_finite(payload))
     return payload
 
 
 def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping[str, Any]],
-                   max_hops: int = DEFAULT_MAX_HOPS) -> list[dict[str, Any]]:
+                   max_hops: int = DEFAULT_MAX_HOPS, any_start: bool = False) -> list[dict[str, Any]]:
     """Compare trigger-block market value with realised Landed records by day/route.
 
     Task 8 records route pools WETH-in first. Matching preserves that order,
@@ -613,11 +656,18 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
 
     P1-2: routes of up to ``max_hops`` pools, a longer one's in trade order
     on both sides (the arm records its legs' pools so).
+
+    P1-3: a route is its pools and its start token: WETH into a WETH/cbBTC
+    pool and cbBTC into it are opposite trades (before P1-3 a WETH and a
+    USDC route through the same pools were one row). A row names its start
+    token when it is not WETH, as the ledger does. With ``any_start``, routes
+    in any start token.
     """
     labelled_days = {label for day in days if (label := _day_label(day))}
     use_days = bool(labelled_days)
-    market: dict[tuple[str | None, tuple[str, ...]], float] = defaultdict(float)
-    ours: dict[tuple[str | None, tuple[str, ...]], dict[str, int]] = defaultdict(
+    weth = _normalise(WETH)
+    market: dict[tuple[str | None, tuple[str, ...], str], float] = defaultdict(float)
+    ours: dict[tuple[str | None, tuple[str, ...], str], dict[str, int]] = defaultdict(
         lambda: {"ours_landed": 0, "ours_net_wei": 0}
     )
 
@@ -627,12 +677,12 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
         if not isinstance(arbs, list):
             continue
         for arb in arbs:
-            if not select(arb, max_hops):
+            if not select(arb, max_hops, any_start):
                 continue
-            key = route_key(arb)
+            key, start = route_key(arb), route_start(arb)
             usd = _finite_number(arb.get("usd"))
-            if key is not None and usd is not None and usd >= 0:
-                market[(label if use_days else None, key)] += usd
+            if key is not None and start is not None and usd is not None and usd >= 0:
+                market[(label if use_days else None, key, start)] += usd
 
     for record in landings:
         if not isinstance(record, Mapping) or record.get("kind") != "landed":
@@ -644,6 +694,9 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
         if any(pool is None for pool in normalised) or len(set(normalised)) != len(normalised):
             continue
         route: tuple[str, ...] = tuple(str(pool) for pool in normalised)
+        start = _normalise(record.get("start")) if record.get("start") is not None else weth
+        if start is None or (not any_start and is_other_start(start)):
+            continue
         at_ms = _integer(record.get("at_ms"))
         if use_days:
             if at_ms is None:
@@ -658,25 +711,28 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
         net = _integer(record.get("net_wei"))
         if net is None:
             raise ValueError(f"Landed record for pools {pools!r} has invalid net_wei")
-        ours[(label_for_key, route)]["ours_landed"] += 1
-        ours[(label_for_key, route)]["ours_net_wei"] += net
+        ours[(label_for_key, route, start)]["ours_landed"] += 1
+        ours[(label_for_key, route, start)]["ours_net_wei"] += net
 
     keys = set(market) | set(ours)
     rows: list[dict[str, Any]] = []
-    for day_label, pools in keys:
+    for key in keys:
+        day_label, pools, start = key
         row: dict[str, Any] = {
             "pools": list(pools),
-            "market_usd": market.get((day_label, pools), 0.0),
-            "ours_landed": ours[(day_label, pools)]["ours_landed"],
-            "ours_net_wei": ours[(day_label, pools)]["ours_net_wei"],
+            "market_usd": market.get(key, 0.0),
+            "ours_landed": ours[key]["ours_landed"],
+            "ours_net_wei": ours[key]["ours_net_wei"],
         }
+        if start != weth:
+            row["start"] = start
         if use_days and day_label is not None:
             row["day"] = day_label
         rows.append(row)
     if use_days:
-        rows.sort(key=lambda row: (row.get("day", ""), -row["market_usd"], row["pools"]))
+        rows.sort(key=lambda row: (row.get("day", ""), -row["market_usd"], row["pools"], row.get("start", "")))
     else:
-        rows.sort(key=lambda row: (-row["market_usd"], row["pools"]))
+        rows.sort(key=lambda row: (-row["market_usd"], row["pools"], row.get("start", "")))
     return rows
 
 def fork_block(rpc: Any, resolver: Any) -> int | None:
@@ -984,6 +1040,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--triangles", type=int, default=0,
                         help="P1-2: the most valuable three-hop routes to add beside the --top pairs (default: 0). "
                              "Only with armed.sized.executor4 configured: the runtime builds no triangle without it")
+    parser.add_argument("--other-starts", type=int, default=0,
+                        help="P1-3: the most valuable routes starting in a token other than WETH and USDC to add "
+                             "beside the others (default: 0). Only with armed.sized.executor4 configured: the "
+                             "runtime builds none without it. Their profit is paid in that token")
     args = parser.parse_args(argv)
     global VENUES
     VENUES = venues_for(Path(args.data))
@@ -1005,6 +1065,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--top must be >= 1")
     if args.triangles < 0:
         parser.error("--triangles must be >= 0")
+    if args.other_starts < 0:
+        parser.error("--other-starts must be >= 0")
     if not math.isfinite(args.rate) or args.rate <= 0:
         parser.error("--rate must be finite and > 0")
 
@@ -1027,7 +1089,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # R41.2: the selected routes' cheap winners, read once into each day's
     # cache; the ranking is by value alone, so the second build selects the
     # same routes.
-    selected = {(*r["pools"], r["start"]) for r in build(days, args.top, refuse, args.triangles)["routes"]}
+    selected = {(*r["pools"], r["start"])
+                for r in build(days, args.top, refuse, args.triangles, args.other_starts)["routes"]}
     for day, data in zip(days_to_process, days):
         read = sample_small(data, selected, rpc)
         # R49: and the pools their triggers were on, where the cache has none.
@@ -1035,7 +1098,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if read or pools:
             _atomic_gzip_json(race_dir / f"race-{day}.json.gz", data)
             print(f"{day}: read {read} cheap winners' receipts, {pools} trigger pools", flush=True)
-    targets = build(days, args.top, refuse, args.triangles)
+    targets = build(days, args.top, refuse, args.triangles, args.other_starts)
     passed, eligible = targets["skipped"], targets["eligible"]
     if passed["routes"]:
         print(f"P1-1: {passed['routes']} routes the runtime would not load passed over (${passed['usd']:,.0f}): "
@@ -1051,6 +1114,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if t["unordered_days"]:
             print(f"P1-2: {len(t['unordered_days'])} days cached before the census recorded trade order rank no "
                   f"triangle of their own: {', '.join(t['unordered_days'])}", flush=True)
+    if "other_starts" in targets:
+        o = targets["other_starts"]
+        print(f"P1-3: {o['routes']} of them start in another token, holding ${o['usd']:,.0f} of the "
+              f"${o['eligible']['usd']:,.0f} the census found on {o['eligible']['routes']} eligible routes in "
+              f"{len(o['by_token'])} tokens", flush=True)
+        for token, t in list(o["by_token"].items())[:10]:
+            print(f"P1-3: {token}: ${t['usd']:,.0f} on {t['routes']} routes, {t['selected']} selected", flush=True)
     # R38: the armed bid's contest sample, from our own judged fires. It
     # never changes whether the targets publish.
     contest.attach_contest(targets, var_dir, Path(args.live_ledger), days_to_process)
@@ -1066,7 +1136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.share_out:
         landings = _load_landings(Path(args.live_ledger))
-        comparison = ours_vs_market(days, landings, MAX_HOPS if args.triangles else DEFAULT_MAX_HOPS)
+        comparison = ours_vs_market(days, landings, MAX_HOPS if args.triangles else DEFAULT_MAX_HOPS,
+                                    any_start=args.other_starts > 0)
         _atomic_json(Path(args.share_out), comparison)
         print(f"wrote {len(comparison)} per-day/per-route market comparisons to {args.share_out}", flush=True)
     return 0 if published else 1

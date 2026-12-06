@@ -30,10 +30,10 @@ use super::lines::{Arm, ArmedLine, Plan4, SizedLine, StartAt, TriggerLiquidity};
 use super::moves::{gap_key, spread_key, MoveStats};
 use super::plan::{sized_call, sized_trade, SizedOutcome, SizedTerms};
 use super::predicate;
-use super::threshold::{expected_net, sized_points, spike_point, trigger_up, Pricing, SizedArmPoint, SpikeTier, BAND_WIDTHS, SPIKE_TIER_BASE, TIER1_BID_STEPS};
+use super::threshold::{expected_net, sized_points, spike_point, trigger_up, Pricing, SizedArmPoint, SpikeTier, StartRates, BAND_WIDTHS, SPIKE_TIER_BASE, TIER1_BID_STEPS};
 use crate::live::book::PoolSnapshot;
 use crate::live::frontier::Cycle;
-use crate::live::gas::{SettlementGas, HOOK_SAVING4, LEAN, LEAN4, N_HOP_LIMIT, SIZED, SIZED4};
+use crate::live::gas::{SettlementGas, HOOK_SAVING4, LEAN, LEAN4, N_HOP_LIMIT, SIZED, SIZED4, ZERO_SLOT_PREMIUM};
 use alloy_primitives::{keccak256, Address};
 use apex_exec::lean2::Lean2Lender;
 use apex_search::frontier::RouteId;
@@ -198,8 +198,10 @@ impl SizedSettings {
         (self.window_s * 1_000).div_ceil(self.block_time_ms.max(1)).max(1)
     }
 
-    pub fn max_size(&self, start: Address) -> U256 {
-        U256::from(if start == apex_exec::lean2::USDC { self.max_size_usdc } else { self.max_size_wei })
+    /// The size cap in `start`'s units. P1-3: another start token's is the
+    /// wei cap at `rate` ([`super::threshold::cap_in`]); zero without one.
+    pub fn max_size(&self, start: Address, rate: Option<(U256, U256)>) -> U256 {
+        super::threshold::cap_in(start, self.max_size_wei, self.max_size_usdc, rate).unwrap_or_default()
     }
 
     /// The executor the lane's arms call: `LeanExecutor4` when configured,
@@ -446,6 +448,9 @@ pub struct SizedEngine {
     validity_floor: u128,
     settings: SizedSettings,
     unarmable: BTreeSet<Address>,
+    /// P1-3: the start tokens of its cycles other than WETH and USDC, priced
+    /// each pass at the book's rate ([`super::threshold::start_rates`]).
+    other_starts: BTreeSet<Address>,
     state: Mutex<State>,
     arms: AtomicU64,
     renewals: AtomicU64,
@@ -467,8 +472,11 @@ impl SizedEngine {
             senders: vec![0; settings.max_senders],
             next_arm_id: 0,
         };
+        let other_starts =
+            cycles.values().map(|c| c.start).filter(|t| *t != crate::live::frontier::WETH && *t != apex_exec::lean2::USDC).collect();
         Self {
             cycles,
+            other_starts,
             bids: Arc::new(|_, _| RouteWinners::default()),
             rank: Arc::new(|_| 0.0),
             trigger_usd: Arc::new(|_| None),
@@ -619,12 +627,18 @@ impl SizedEngine {
     /// P1-2: on three or four hops, each venue's read, swap and fee writes
     /// summed, and the steps [`steps_for`] allows, which may be none: the
     /// terms then carry 0 steps, and the slot is not priced.
+    ///
+    /// P1-3: a cycle that starts in a token other than WETH and USDC pays its
+    /// profit to a recipient that may hold none of it: its balance written
+    /// from zero ([`ZERO_SLOT_PREMIUM`]), counted every time, as converting
+    /// the profit may empty it again.
     fn terms4(&self, c: &Cycle, trigger: usize, pools: &[Arc<PoolSnapshot>], px: &Pricing, l1_upper_wei: u128, max: U256) -> SizedTerms {
         let s = &self.settings;
         let read: u64 = c.legs.iter().map(|l| SIZED4.read.of(l.venue)).sum();
         let fee_writes = pools.iter().filter(|p| p.v4_protocol_fee_on()).count() as u64 * crate::live::gas::PROTOCOL_FEE_WRITE;
         let wraps = pools.iter().filter(|p| p.spec.v4.is_some_and(|k| k.native)).count() as u64 * crate::live::gas::NATIVE_WRAP;
-        let swap = c.legs.iter().map(|l| LEAN4.hop.of(l.venue)).sum::<u64>() + fee_writes + wraps;
+        let fresh = if c.start == crate::live::frontier::WETH || c.start == apex_exec::lean2::USDC { 0 } else { ZERO_SLOT_PREMIUM };
+        let swap = c.legs.iter().map(|l| LEAN4.hop.of(l.venue)).sum::<u64>() + fee_writes + wraps + fresh;
         let terms = SizedTerms {
             cap: max,
             rate: px.rate,
@@ -669,14 +683,36 @@ impl SizedEngine {
             .map_or(BAND_WIDTHS[0], |(b, _)| b)
     }
 
-    fn price_slot(&self, c: &Cycle, leg: u8, snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>, px: &Pricing, l1_upper_wei: u128, moves: &MoveStats) -> Option<Priced> {
+    /// P1-3: `px` for `c`: WETH and USDC as R37 prices them
+    /// ([`Pricing::for_cycle`]); a cycle in any other start token only on
+    /// `LeanExecutor4`, at the book's rate for it this pass ([`Pricing::for_start`]).
+    /// None for one without a rate, which is not priced.
+    fn pricing(&self, c: &Cycle, px: &Pricing, rates: &StartRates) -> Option<Pricing> {
+        match px.for_cycle(c) {
+            Some(p) => Some(p),
+            None if self.settings.executor4.is_some() => rates.get(&c.start).map(|r| px.for_start(*r)),
+            None => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_slot(
+        &self,
+        c: &Cycle,
+        leg: u8,
+        snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
+        px: &Pricing,
+        rates: &StartRates,
+        l1_upper_wei: u128,
+        moves: &MoveStats,
+    ) -> Option<Priced> {
         // P1-2: three hops or more trade only on `LeanExecutor4`.
         if c.legs.len() != 2 && self.settings.executor4.is_none() {
             return None;
         }
         let pair: Vec<Arc<PoolSnapshot>> = c.legs.iter().map(|l| snapshot.get(&l.pool).cloned()).collect::<Option<_>>()?;
-        let pxc = px.for_cycle(c)?;
-        let (terms, lender) = self.terms_for(c, usize::from(leg), &pair, &pxc, l1_upper_wei, self.settings.max_size(c.start));
+        let pxc = self.pricing(c, px, rates)?;
+        let (terms, lender) = self.terms_for(c, usize::from(leg), &pair, &pxc, l1_upper_wei, self.settings.max_size(c.start, pxc.rate));
         // P1-2: a longer route whose limit is over the dearest pair's at
         // every step count.
         if terms.max_steps == 0 {
@@ -717,7 +753,7 @@ impl SizedEngine {
         let up = trigger_up(c, l);
         let chance = |s: u32| moves.p_at_least(key, up, s);
         for (k, tier) in self.settings.tiers.iter().enumerate() {
-            let max = U256::from(if c.start == apex_exec::lean2::USDC { tier.max_size_usdc } else { tier.max_size_wei });
+            let max = tier.max_size(c.start, pxc.rate);
             let mut plan = self.terms_for(c, l, &pair, &pxc, l1_upper_wei, max);
             // R57.3: and its own steps; P1-2: on a longer route, as many as
             // its limit allows.
@@ -779,6 +815,8 @@ impl SizedEngine {
         if l1_upper_wei == 0 {
             return Vec::new();
         }
+        // P1-3: the book's rate for each other start token, once a pass.
+        let rates = super::threshold::start_rates(snapshot, &self.other_starts);
 
         // Reprice: the changed first, then the oldest, while the pass has time.
         let mut stale: Vec<((RouteId, u8), (bool, u64))> = Vec::new();
@@ -810,7 +848,7 @@ impl SizedEngine {
                     return done;
                 }
                 let (id, leg) = work[i];
-                if let Some(mut p) = self.price_slot(&self.cycles[&id], leg, snapshot, px, l1_upper_wei, moves) {
+                if let Some(mut p) = self.price_slot(&self.cycles[&id], leg, snapshot, px, &rates, l1_upper_wei, moves) {
                     p.at_ns = now_ns;
                     done.push(((id, leg), p));
                 }
@@ -878,7 +916,7 @@ impl SizedEngine {
             // R43.1: and never more than `armed`'s own budget.
             let ordinary = budget_left_wei.saturating_sub(held).min(s.ordinary_budget_wei).max(1);
             chosen.extend(fill(&cands, senders.ordinary(), ordinary, |cand, in_group| {
-                self.marginal(cand, in_group.iter().map(|i| &cands[*i]), priced, moves, snapshot, px, base_fee_wei)
+                self.marginal(cand, in_group.iter().map(|i| &cands[*i]), priced, moves, snapshot, (px, &rates), base_fee_wei)
             }));
             chosen
         };
@@ -941,7 +979,7 @@ impl SizedEngine {
                 break;
             };
             let to_block = window_end(head, sender, slots, window);
-            let Some(arm) = self.arm(c, leg, point, p, snapshot, (head, to_block), base_fee_wei, px, now_ns, sender, st.next_arm_id) else { continue };
+            let Some(arm) = self.arm(c, leg, point, p, snapshot, (head, to_block), base_fee_wei, (px, &rates), now_ns, sender, st.next_arm_id) else { continue };
             st.next_arm_id += 1;
             st.senders[sender] = to_block;
             // R42: the arm this sender carried is no longer the worker's, as in
@@ -999,7 +1037,7 @@ impl SizedEngine {
         priced: &BTreeMap<(RouteId, u8), Priced>,
         moves: &MoveStats,
         snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
-        px: &Pricing,
+        (px, rates): (&Pricing, &StartRates),
         base_fee_wei: u128,
     ) -> f64 {
         let (id, leg, tier) = cand.key;
@@ -1030,7 +1068,7 @@ impl SizedEngine {
             let pc = &self.cycles[&pid];
             let Some(pp) = priced.get(&(pid, pleg)) else { continue };
             let pl = usize::from(pleg);
-            let Some(pxc) = px.for_cycle(pc) else { continue };
+            let Some(pxc) = self.pricing(pc, px, rates) else { continue };
             // The prior route's book, its trigger where the trades before it
             // left it.
             let shared = Arc::new(after.clone());
@@ -1061,8 +1099,8 @@ impl SizedEngine {
         if ev <= 0.0 {
             return ev;
         }
-        let alone = self.reference_net(c, l, &trigger, snapshot, px);
-        let left = self.reference_net(c, l, &after, snapshot, px);
+        let alone = self.reference_net(c, l, &trigger, snapshot, (px, rates));
+        let left = self.reference_net(c, l, &after, snapshot, (px, rates));
         if alone <= 0.0 {
             return 0.0;
         }
@@ -1070,8 +1108,15 @@ impl SizedEngine {
     }
 
     /// The gross `c` trades with its trigger at `trigger`, in wei.
-    fn reference_net(&self, c: &Cycle, leg: usize, trigger: &PoolSnapshot, snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>, px: &Pricing) -> f64 {
-        let Some(pxc) = px.for_cycle(c) else { return 0.0 };
+    fn reference_net(
+        &self,
+        c: &Cycle,
+        leg: usize,
+        trigger: &PoolSnapshot,
+        snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
+        (px, rates): (&Pricing, &StartRates),
+    ) -> f64 {
+        let Some(pxc) = self.pricing(c, px, rates) else { return 0.0 };
         let trigger = Arc::new(trigger.clone());
         let Some(pools) = c
             .legs
@@ -1083,7 +1128,7 @@ impl SizedEngine {
             return 0.0;
         };
         let book: BTreeMap<Address, Arc<PoolSnapshot>> = c.legs.iter().map(|l| l.pool).zip(pools.iter().cloned()).collect();
-        let (terms, _) = self.terms_for(c, leg, &pools, &pxc, 0, self.settings.max_size(c.start));
+        let (terms, _) = self.terms_for(c, leg, &pools, &pxc, 0, self.settings.max_size(c.start, pxc.rate));
         match sized_trade(c, &book, &terms, U256::from(pxc.costs.wei_per_gas), &pxc.gas) {
             SizedOutcome::Trade { gross, .. } => pxc.in_wei(gross).as_u128() as f64,
             SizedOutcome::NoTrade(_) => 0.0,
@@ -1100,7 +1145,7 @@ impl SizedEngine {
         snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
         (head, to_block): (u64, u64),
         base_fee_wei: u128,
-        px: &Pricing,
+        (px, rates): (&Pricing, &StartRates),
         now_ns: u64,
         sender: usize,
         arm_id: u64,
@@ -1133,7 +1178,7 @@ impl SizedEngine {
             predicates.extend(predicate::adverse_band(pools[*i], point.edges.get(k)?, !trigger_up(c, *i), s.liquidity_floor_bps)?);
         }
         let deadline = now_ns / 1_000_000_000 + s.window_s + 1;
-        let pxc = px.for_cycle(c)?;
+        let pxc = self.pricing(c, px, rates)?;
         let call = sized_call(c, snapshot, terms, s.executor(), s.chain_id, deadline, plan_lender, &px.gas).ok()?;
         let read_order: Vec<&Arc<PoolSnapshot>> = std::iter::once(t).chain(others.iter().copied()).map(|i| pools[i]).collect();
         let mut start_words: Vec<_> = read_order.iter().flat_map(|q| words_of(q)).collect();
@@ -1384,8 +1429,8 @@ mod tests {
         let (Some(first), Some(second)) = (by_other.get(&CAKE).cloned(), by_other.get(&SLIP).cloned()) else {
             panic!("both routes priced: {:?}", by_other.keys().collect::<Vec<_>>())
         };
-        let alone = e.marginal(&second, std::iter::empty(), &st.priced, &st.moves, &snap, &px, 1);
-        let after = e.marginal(&second, std::iter::once(&first), &st.priced, &st.moves, &snap, &px, 1);
+        let alone = e.marginal(&second, std::iter::empty(), &st.priced, &st.moves, &snap, (&px, &StartRates::new()), 1);
+        let after = e.marginal(&second, std::iter::once(&first), &st.priced, &st.moves, &snap, (&px, &StartRates::new()), 1);
         assert!(alone > 0.0);
         assert!(after < alone, "{after} after the first against {alone} alone");
         assert!(after > 0.0, "a deeper second pool keeps some of the move");

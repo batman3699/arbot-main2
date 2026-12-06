@@ -366,6 +366,10 @@ pub struct Verdict {
     /// R37: the gross in USD: USDC at 1:1, WETH at the run's price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gross_usd: Option<f64>,
+    /// P1-3: a fire in a start token other than WETH and USDC: its arm's
+    /// rate, the token's units a wei, which values its amounts in wei.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_per_eth: Option<[String; 2]>,
     /// R40.1: a sized arm's fire, as `LeanExecutor3` would size it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<SizedVerdict>,
@@ -441,7 +445,7 @@ pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerm
     let s = arm.sized.as_ref()?;
     let model = if s.plan4.is_some() { crate::live::gas::SIZED4 } else { crate::live::gas::SIZED };
     let rate = match &arm.start_per_eth {
-        Some([num, den]) => Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?)),
+        Some(_) => Some(arm_rate(arm)?),
         None => None,
     };
     Some(super::plan::SizedTerms {
@@ -508,12 +512,25 @@ pub fn fire_gas(arm: &Arm, sized: Option<&SizedVerdict>) -> u64 {
 
 /// The arm's surplus in wei, which its bids per gas are swept on: a USDC
 /// arm's USDC units at the run's WETH price (R37), and nothing without one.
+/// P1-3: another start token's at its arm's rate.
 pub fn surplus_in_wei(arm: &Arm, weth_usd: f64) -> U256 {
     let surplus = U256::from_dec_str(&arm.surplus_wei).unwrap_or_default();
     match arm.start {
         None => surplus,
-        Some(_) => fire_gross(arm.start, surplus, weth_usd).wei.unwrap_or_default(),
+        Some(_) => fire_gross(arm.start, arm_rate(arm), surplus, weth_usd).wei.unwrap_or_default(),
     }
+}
+
+/// P1-3: whether `start` is a start token other than WETH and USDC.
+pub fn other_start(start: Option<Address>) -> bool {
+    start.is_some_and(|t| t != WETH && t != apex_exec::lean2::USDC)
+}
+
+/// The arm's rate, its start token's units a wei as the book stood when it
+/// was armed (R37's decision 4); None for WETH, or a line without one.
+pub fn arm_rate(arm: &Arm) -> Option<(U256, U256)> {
+    let [num, den] = arm.start_per_eth.as_ref()?;
+    Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?))
 }
 
 /// A fire's gross, in its start token's units, in wei, and in USD (R37).
@@ -527,18 +544,26 @@ pub struct FireGross {
 }
 
 /// `gross` of the start token `start` (None: WETH) valued: USDC at a dollar,
-/// and in ETH at `weth_usd`; WETH at `weth_usd`. Reporting only: no arm is
-/// sized or sent on it.
-pub fn fire_gross(start: Option<Address>, gross: U256, weth_usd: f64) -> FireGross {
+/// and in ETH at `weth_usd`; WETH at `weth_usd`. P1-3: another start token in
+/// wei at `rate`, its arm's, and in USD from that at `weth_usd`; at nothing
+/// without a rate. Before P1-3 every token but WETH was valued as USDC: six
+/// decimals at a dollar. Reporting only: no arm is sized or sent on it.
+pub fn fire_gross(start: Option<Address>, rate: Option<(U256, U256)>, gross: U256, weth_usd: f64) -> FireGross {
     let priced = weth_usd.is_finite() && weth_usd > 0.0;
     let units = gross.low_u128() as f64;
     match start {
         None => FireGross { start_units: None, wei: Some(gross), usd: priced.then(|| units * weth_usd / 1e18) },
-        Some(_) => FireGross {
+        Some(t) if t == WETH => FireGross { start_units: None, wei: Some(gross), usd: priced.then(|| units * weth_usd / 1e18) },
+        Some(t) if t == apex_exec::lean2::USDC => FireGross {
             start_units: Some(gross),
             wei: priced.then(|| U256::from((units * 1e12 / weth_usd) as u128)),
             usd: Some(units / 1e6),
         },
+        Some(_) => {
+            let wei = rate.map(|r| super::threshold::to_wei(gross, r));
+            let usd = wei.filter(|_| priced).map(|w| w.low_u128() as f64 * weth_usd / 1e18);
+            FireGross { start_units: Some(gross), wei, usd }
+        }
     }
 }
 
@@ -805,6 +830,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         start: arm.start,
         gross_start: None,
         gross_usd: None,
+        start_per_eth: arm.start_per_eth.clone().filter(|_| other_start(arm.start)),
         sized: None,
         stale_start: j.stale.as_ref().map(|p| Position { block: p.block, tx_index: p.tx_index, tx: p.tx.clone(), flashblock: None }),
         trigger_floor: None,
@@ -822,7 +848,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         Ok((gross, sized)) => {
             report.quoted += 1;
             v.sized = sized;
-            let g = fire_gross(arm.start, gross, ctx.weth_usd);
+            let g = fire_gross(arm.start, arm_rate(arm), gross, ctx.weth_usd);
             v.gross_wei = g.wei.map(|w| w.to_string());
             v.gross_start = g.start_units.map(|u| u.to_string());
             v.gross_usd = g.usd;
@@ -953,7 +979,7 @@ async fn refire_value(ctx: &Ctx<'_>, arm: &Arm, at: &Point, (fire_block, fire_ba
     };
     let other: u128 = arm.other_wei.parse().unwrap_or(0);
     let gas = fire_gas(arm, sized.as_ref());
-    let net = fire_gross(arm.start, gross, ctx.weth_usd).wei.map(|g| net_wei(g, gas, base_fee, bid, other).to_string());
+    let net = fire_gross(arm.start, arm_rate(arm), gross, ctx.weth_usd).wei.map(|g| net_wei(g, gas, base_fee, bid, other).to_string());
     (sized.map(|z| z.outcome), net)
 }
 
@@ -1103,11 +1129,14 @@ pub fn cycle_through<'a>(cycles: &'a BTreeMap<RouteId, Cycle>, start: Address, p
 
 /// The cycles an arm's route can be on `snap`, its pools reloaded: every
 /// two-pool cycle from WETH or USDC, and P1-2's route through the arm's
-/// pools when it names more than two.
+/// pools when it names more than two. P1-3: and the route through them from
+/// its start token when that is another token: no two-pool cycle is
+/// enumerated from one.
 pub fn arm_cycles(arm: &Arm, snap: &BTreeMap<Address, Arc<crate::live::book::PoolSnapshot>>) -> Result<BTreeMap<RouteId, Cycle>, String> {
     let pools: Vec<Address> = arm.pools.iter().map(|p| p.parse().map_err(|_| format!("the arm's pool {p} does not read"))).collect::<Result<_, _>>()?;
-    let longer: Vec<(Address, Vec<Address>)> = if pools.len() > 2 { vec![(arm.start.unwrap_or(WETH), pools)] } else { Vec::new() };
-    Ok(frontier::build_routes(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &longer, snap).1)
+    let named = pools.len() > 2 || other_start(arm.start);
+    let routes: Vec<(Address, Vec<Address>)> = if named { vec![(arm.start.unwrap_or(WETH), pools)] } else { Vec::new() };
+    Ok(frontier::build_routes(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &routes, snap).1)
 }
 
 /// The armed call simulated where it would have run: the fire block's earlier
@@ -1608,7 +1637,13 @@ fn summary_of(dir: &Path, prefix: &str) -> Result<Summary, String> {
             s.ours += u64::from(v.ours);
             if let Some(z) = &v.sized {
                 // In the start token's units.
+                // P1-3: another start token's at its arm's rate.
+                let rate = v.start_per_eth.as_ref().and_then(|[n, d]| Some((U256::from_dec_str(n).ok()?, U256::from_dec_str(d).ok()?)));
                 let usd = |units: &str| {
+                    if other_start(v.start) {
+                        let wei = U256::from_dec_str(units).ok().zip(rate).map(|(u, r)| super::threshold::to_wei(u, r));
+                        return wei.map_or(0.0, |w| w.low_u128() as f64 / 1e18 * v.weth_usd);
+                    }
                     let units = units.parse::<f64>().unwrap_or(0.0);
                     if v.start == Some(apex_exec::lean2::USDC) { units / 1e6 } else { units / 1e18 * v.weth_usd }
                 };

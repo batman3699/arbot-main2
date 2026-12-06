@@ -19,6 +19,9 @@ ExecStartPre=-/usr/sbin/runuser -u apex -- /usr/bin/python3 v4_inventory.py --ou
 # gives its place to the next. P1-2: no --triangles (none) until the sized lane
 # runs on LeanExecutor4 (armed.sized.executor4); then the N most valuable
 # three-hop routes join the pairs, taking none of their places (ARMED.md §9).
+# P1-3: no --other-starts (none) until the sized lane runs on LeanExecutor4
+# and a run by hand has measured them (ARMED.md §10b); then the N most
+# valuable routes starting in another token join, in a cut of their own.
 ExecStart=/usr/sbin/runuser -u apex -- /usr/bin/nice -n 19 /usr/bin/python3 -m arb_census.targets --race /opt/apex/var/census --days 7 --top 50 --out /opt/apex/var/armed/targets.json --share-out /opt/apex/var/apex/armed-share.json --var /opt/apex/var/apex --meta /opt/apex/var/census/meta.json --gaps /opt/apex/var/census/r33-gaps.json --live-ledger /opt/apex/var/armed/armed-live.jsonl --data /opt/apex/data/base --v4-hooks /opt/apex/ops/v4-hooks.base.json
 # R37: the targeted pools no inventory holds (new pools under the census's
 # routes), read from their factories, before the restart loads them.

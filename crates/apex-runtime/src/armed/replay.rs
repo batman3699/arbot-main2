@@ -11,7 +11,7 @@
 use super::eval::merge_renewals;
 use super::lines::{Arm, ArmedLine};
 use super::run::{book_after, cycle_through, get_logs, Verdict};
-use crate::live::frontier::{self, WETH};
+use crate::live::frontier::WETH;
 use crate::live::gas::{self, SettlementGas};
 use crate::live::inventory;
 use crate::live::pricing::LiveCycle;
@@ -20,7 +20,6 @@ use crate::shadow::config::ShadowConfig;
 use alloy_primitives::Address;
 use apex_chain::rpc::failover::{FailoverSettings, FailoverTransport};
 use apex_chain::rpc::RpcTransport;
-use apex_types::ids::ChainId;
 use ethers_core::types::U256;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -117,7 +116,8 @@ async fn replay_one(reads: &ChainReads, rpc: &dyn RpcTransport, config: &ShadowC
     if arm.pools.len() != 2 {
         return Err("replay sizes two-pool routes: a longer one is LeanExecutor4's search".into());
     }
-    let (_, cycles) = frontier::build_starts(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &snap);
+    // P1-3: the route from any start token, as the evaluator rebuilds it.
+    let cycles = super::run::arm_cycles(&arm, &snap)?;
     let cycle = cycle_through(&cycles, arm.start.unwrap_or(WETH), &arm.pools).ok_or("the route is not in the reloaded pools")?;
     let live = LiveCycle::new(cycle, &snap).ok_or("a pool left its ladder")?;
     let armed = U256::from_dec_str(&arm.size_wei).map_err(|e| e.to_string())?;

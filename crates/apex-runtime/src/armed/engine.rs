@@ -228,8 +228,14 @@ pub(super) fn words_of(p: &PoolSnapshot) -> Vec<Word> {
 impl Engine {
     pub fn new(cycles: BTreeMap<RouteId, Cycle>, settings: EngineSettings, unarmable: BTreeSet<Address>) -> Self {
         // P1-2: a threshold arm is a pair's; a longer cycle is the sized
-        // lane's alone (LeanExecutor4 sizes it).
-        let cycles: BTreeMap<RouteId, Cycle> = cycles.into_iter().filter(|(_, c)| c.legs.len() == 2).collect();
+        // lane's alone (LeanExecutor4 sizes it). P1-3: and so is a cycle that
+        // starts in any token but WETH and USDC, which R39's executors cannot
+        // start in: never a slot here.
+        let usdc = apex_exec::lean2::USDC;
+        let cycles: BTreeMap<RouteId, Cycle> = cycles
+            .into_iter()
+            .filter(|(_, c)| c.legs.len() == 2 && (c.start == crate::live::frontier::WETH || c.start == usdc))
+            .collect();
         let state = State {
             moves: MoveStats::new(settings.window_s * 1_000_000_000),
             computed: BTreeMap::new(),

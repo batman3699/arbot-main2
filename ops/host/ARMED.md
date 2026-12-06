@@ -1856,6 +1856,132 @@ the operator asks for triangles, and the lane is on `LeanExecutor4` (§5f).
 - **Four hops: not targeted.** A route of four hooked pools has no step
   under the limit, and the census's six-to-eight-hop BTC routes are out of
   reach anyway.
-- **Start tokens stay WETH and USDC.** cbBTC, cbETH and EURC take part as a
-  triangle's middle tokens wherever the census found value. Starting in them
-  is P1-3.
+- **Start tokens: WETH and USDC, unless P1-3 is asked for.** cbBTC, cbETH
+  and EURC take part as a triangle's middle tokens wherever the census found
+  value. A triangle that starts in one is P1-3's (§10): it takes a place in
+  `--other-starts`, not `--triangles`.
+
+## 10. P1-3: any start token
+
+The audit (P1-3) asks for routes that start in any token: with callback
+chaining the start token needs no lender, so take the profit in the token the
+cycle closes in and convert it off chain. Built so: `LeanExecutor4` borrows
+nothing (hop 0's pool pays first), so the census may name a route that starts
+in, and gains, any token, and the sized lane arms it on `LeanExecutor4`, paid
+in that token. Nothing is armed until the operator asks for such routes and
+the lane is on `LeanExecutor4` (§5f).
+
+### a. What is built (2026-12-06)
+
+- **`arb_census.targets --other-starts N` (default 0)** adds the N most
+  valuable routes that start in, and gain only, one token other than WETH
+  and USDC: pairs, and triangles when `--triangles` asks for them. They fill
+  a cut of their own: none takes a WETH or USDC route's place, and a
+  triangle in another token counts here, not against `--triangles`. The
+  other rules are the pairs': our venues and v4, offset 0, P1-1's loadable
+  pools, and a known start-in pool (a day cached before R37 names none: its
+  routes in other tokens are skipped, never guessed). The file's
+  `other_starts` block (`top`, `routes`, `usd`, `eligible`, and `by_token`:
+  each token's routes, value, and how many were selected) and these lines
+  say what the census found, the second for the ten most valuable tokens:
+
+  ```
+  P1-3: <n> of them start in another token, holding $<usd> of the $<usd> the census found on <n> eligible routes in <n> tokens
+  P1-3: <token>: $<usd> on <n> routes, <n> selected
+  ```
+
+  With `--other-starts 0` the census does not look at other tokens at all.
+  `--share-out` keys a route by its pools and its start token (before P1-3 a
+  WETH and a USDC route through the same pools were one row) and names the
+  start token of a row that is not WETH's.
+- **The runtime builds such a route only for `LeanExecutor4`.** With
+  `armed.sized.executor4` set, each one becomes a cycle through its pools
+  from its token (`frontier::build_routes`: the frontier enumerates no cycle
+  from one). The boot logs "the sized lane arms the census's routes in other
+  start tokens on LeanExecutor4" with `routes`, `cycles` and `tokens`; warns
+  with `missing` for a route whose pools did not all load or do not chain;
+  and warns, per token, "no loaded pool pairs this start token with WETH or
+  USDC: its routes are never priced". Without `executor4` they are ignored.
+  R39 and plan 3 never take one: their executors start in WETH and USDC
+  alone.
+- **Its price in wei is the book's.** Each pass the engine reads each such
+  token's rate, its units a wei, from the loaded pool pairing it with WETH,
+  or with USDC at the book's USDC rate, that the inventory holds deepest
+  (`depth_usd`, then the most liquidity in range): a concentrated pool's
+  price now, or a volatile Aerodrome pool's reserves. A route whose token has
+  no rate is not priced. The rate:
+  - converts what the plan's floor charges for gas, with 5% added
+    (`RATE_CUSHION_PERCENT`), as for USDC;
+  - converts the size caps: `max_size_wei`, and each tier's, at the rate, so
+    a route in cbBTC sizes up to the same value in ETH as a WETH route. The
+    live worker holds the plan to that cap at the arm's own rate, and sends
+    no arm in another token that carries none;
+  - values the bid's surplus, the evaluator's fires (`start_per_eth` on the
+    arm and the verdict) and a landing's `net_wei`, as decision 4 values
+    USDC's.
+- **Gas: the recipient's balance written from zero.** The recipient may
+  hold none of a new token, and converting its profit off chain may empty it
+  again, so a route in another token is priced 17,100 gas more
+  (`ZERO_SLOT_PREMIUM`), every time. The executor's floor measures the real
+  gas either way.
+- **A token that does not move exactly is never armed.** R37's transfer
+  check at boot leaves out the pools of a token with a fee on transfer, or a
+  failing transfer, start token or not.
+- **No plan 4 without a rate.** At rate 0 the executor charges its gas 1:1,
+  as wei; a plan from any start token but WETH that carries none is never
+  built.
+- **The profit stays in that token.** `LeanExecutor4` pays it to its
+  `profitRecipient` in the start token. The live report's `paid_by_start`
+  sums what landings paid in each such token, in its own units: what the
+  recipient holds until the operator converts it. Converting it is not
+  built: it is the operator's, off chain.
+
+### b. The steps (the host)
+
+1. **Measure, before anything is armed.** Once the day's `apex-targets` run
+   has cached every day, run the census once by hand to a file of its own:
+   the canary's targets and its book are untouched.
+
+   ```
+   # cd /opt/apex/scripts/data && runuser -u apex -- nice -n 19 python3 -m arb_census.targets --race /opt/apex/var/census --days 7 --top 50 --other-starts 50 --out /opt/apex/var/census/targets-p1-3.json --meta /opt/apex/var/census/meta.json --live-ledger /opt/apex/var/armed/armed-live.jsonl --data /opt/apex/data/base --v4-hooks /opt/apex/ops/v4-hooks.base.json
+   ```
+
+   Read the P1-3 lines against the pairs' value (`eligible`). This is every
+   winner's take on the trigger block, not ours.
+2. **Ask for them during `LeanExecutor4`'s shadow (§5f)**, and only if step
+   1 found value worth the risks below, so that one shadow day judges them
+   with the WETH and USDC routes:
+
+   ```
+   # sed -i 's/ --top \([0-9]*\) / --top \1 --other-starts 10 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+   Each route adds its pools to the canary's book, read through the first
+   endpoint like P1-1's (§8b): keep N small until the own node is first.
+3. **Read the day's `apex armed-eval`** for their arms and fires, valued at
+   their arms' rates. Keep them for the live switch only if they net
+   positive after gas; otherwise set `--other-starts 0` first.
+4. **Live: convert the profit.** Read `paid_by_start` in the live report,
+   and convert what the recipient holds on a schedule of the operator's
+   choosing: until then it carries the token's price risk.
+
+### c. What to expect, and the risks
+
+- **The value is unmeasured here.** R37 left other tokens out with USDT's
+  gain value at $6.6k in 9 days before Denim
+  (`docs/superpowers/specs/2026-10-28-v4-usdc-armed-lane-design.md`), the
+  market's, before our share. The census's `other_starts` block (step 1) is
+  the first measurement after Denim. Expect it to be smaller than the WETH
+  and USDC routes', and concentrated in a few tokens.
+- **The rate is a price read off the book.** A pool's price can move between
+  the arm and the fire. Within the 5% cushion, the floor still covers the
+  gas; beyond it (a stale or manipulated rate pool), a landed trade can net
+  less in ETH than the floor meant. The deepest pool is chosen to make that
+  hard; a thin token's deepest pool may still be thin.
+- **The profit carries the token's price** until it is converted, and
+  converting costs a swap's fee and slippage. A small-cap token's profit can
+  lose more on the way out than the trade made. Prefer tokens with deep
+  pools against WETH or USDC.
+- **Each landing writes a fresh balance slot** when the recipient holds none
+  of the token: 17,100 gas more, priced in.

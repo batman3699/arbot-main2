@@ -88,8 +88,9 @@ pub struct Arm {
     /// Folded in by `merge_renewals`; never written with the arm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renewals: Vec<Renewal>,
-    /// R37: the cycle's start token when it is not WETH (USDC): its size,
-    /// mid, output, surplus and cost are in that token's units. Absent: WETH.
+    /// R37: the cycle's start token when it is not WETH (USDC; P1-3, on
+    /// `LeanExecutor4`, any other): its size, mid, output, surplus and cost
+    /// are in that token's units. Absent: WETH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<alloy_primitives::Address>,
     /// R37: the executor the arm was built for, and the only one it is sent
@@ -99,6 +100,9 @@ pub struct Arm {
     /// Decision 4 (2026-10-29): a USDC arm's rate, the book's USDC units a
     /// wei as `[num, den]` in decimal, which its costs were converted at and
     /// its landing is valued at. Absent for WETH, and before decision 4.
+    /// P1-3: another start token's, the same way: its units a wei, from the
+    /// pool pairing it with WETH or USDC that the book holds deepest
+    /// ([`super::threshold::start_rate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_per_eth: Option<[String; 2]>,
     /// R38: the rule the bid came from: `best_bid`, `best_share`, or

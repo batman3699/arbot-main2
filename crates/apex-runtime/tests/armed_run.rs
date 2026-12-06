@@ -825,11 +825,11 @@ fn the_pre_deploy_simulation_overrides_code_and_trader() {
 fn a_usdc_fire_s_gross_is_reported_in_usdc_and_usd() {
     use apex_runtime::armed::run::fire_gross;
     let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-    let g = fire_gross(Some(usdc), U256::from(2_500_000u64), 2_500.0);
+    let g = fire_gross(Some(usdc), None, U256::from(2_500_000u64), 2_500.0);
     assert_eq!((g.start_units, g.wei, g.usd), (Some(U256::from(2_500_000u64)), Some(U256::exp10(15)), Some(2.5)));
-    let w = fire_gross(None, U256::exp10(15), 2_500.0);
+    let w = fire_gross(None, None, U256::exp10(15), 2_500.0);
     assert_eq!((w.start_units, w.wei, w.usd), (None, Some(U256::exp10(15)), Some(2.5)));
-    assert_eq!(fire_gross(Some(usdc), U256::from(1u64), 0.0).wei, None, "no WETH price: no ETH value");
+    assert_eq!(fire_gross(Some(usdc), None, U256::from(1u64), 0.0).wei, None, "no WETH price: no ETH value");
 }
 
 /// A recorder of `eth_getLogs` filters, answering none.
