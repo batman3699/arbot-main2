@@ -506,6 +506,28 @@ fn an_unchanged_arm_renews_and_a_size_change_alone_does_not_rearm() {
     assert!(arms(&after).is_empty(), "the executor sizes: a deeper pool is the same arm");
 }
 
+/// P1-4: each sender's window ends on its own phase, slot k of 16 at 50k/16
+/// blocks past a multiple of 50, and a renewal at its end takes a whole
+/// window: the lane's senders renew a few at a time, not in one block.
+#[test]
+fn each_sender_s_window_ends_on_its_own_phase() {
+    let (e, snap) = engine(16);
+    let first = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+    let ends: BTreeMap<u16, u64> = arms(&first).iter().map(|a| (a.sender_slot, a.to_block)).collect();
+    assert_eq!(ends, BTreeMap::from([(0, 1_050), (1, 1_003), (2, 1_006), (3, 1_009)]));
+    let slot_of: BTreeMap<u64, u16> = arms(&first).iter().map(|a| (a.arm_id, a.sender_slot)).collect();
+    for head in [1_003, 1_006, 1_009, 1_050] {
+        let lines = e.tick(&snap, head, 300_000, &px(), (head - 999) * 200_000_000, 10_000_000_000_000_000, 1_500_000_000);
+        let renewed: Vec<(u16, u64)> = lines
+            .iter()
+            .filter_map(|l| if let ArmedLine::Renew { arm_id, to_block, .. } = l { Some((slot_of[arm_id], *to_block)) } else { None })
+            .collect();
+        assert_eq!(renewed.len(), 1, "head {head}: the one window ending there: {renewed:?}");
+        assert_eq!(renewed[0], (*ends.iter().find(|(_, end)| **end == head).unwrap().0, head + 50), "head {head}");
+        assert!(arms(&lines).is_empty(), "head {head}: renewed, not re-armed");
+    }
+}
+
 #[test]
 fn a_moved_price_rearms_once_its_sender_is_free() {
     let (e, snap) = engine(16);
@@ -515,7 +537,9 @@ fn a_moved_price_rearms_once_its_sender_is_free() {
     let mut p = snap[&UNI].moved(Move::Tick(-197_330)).unwrap();
     p.seq = 2;
     moved.insert(UNI, Arc::new(p));
-    let busy = e.tick(&moved, 1_010, 300_000, &px(), 2_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
+    // P1-4: the four senders' windows end on their phases, 1,050, 1,003,
+    // 1,006 and 1,009: at 1,002 every one is still pending.
+    let busy = e.tick(&moved, 1_002, 300_000, &px(), 2_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
     assert!(arms(&busy).is_empty(), "changed, but its sender is pending");
     let freed = e.tick(&moved, 1_000 + 51, 300_000, &px(), 11_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
     let new: Vec<_> = arms(&freed).into_iter().filter(|a| !ids.contains(&a.arm_id)).collect();

@@ -24,7 +24,7 @@
 //!   pool's liquidity moving doesn't re-arm.
 
 use super::bid::{BidModel, ShareSample};
-use super::engine::{position, words_of, BidInputs, EngineStats, RouteBids};
+use super::engine::{position, window_end, words_of, BidInputs, EngineStats, RouteBids};
 use super::targets::RouteWinners;
 use super::lines::{Arm, ArmedLine, Plan4, SizedLine, StartAt, TriggerLiquidity};
 use super::moves::{spread_key, MoveStats};
@@ -812,7 +812,8 @@ impl SizedEngine {
                 *busy = 0;
             }
         }
-        let to_block = head + s.window_blocks();
+        // P1-4: each sender's window ends on its own phase.
+        let (window, slots) = (s.window_blocks(), st.senders.len());
         let mut out = Vec::new();
         for i in chosen {
             let key = cands[i].key;
@@ -845,6 +846,7 @@ impl SizedEngine {
                         let (terms, lender) = p.plan(tier);
                         let Ok(call) = sized_call(c, snapshot, terms, s.executor(), s.chain_id, deadline, lender, &px.gas) else { continue };
                         let calldata = format!("0x{}", alloy_primitives::hex::encode(call.data()));
+                        let to_block = window_end(head, usize::from(live.arm.sender_slot), slots, window);
                         live.arm.to_block = to_block;
                         live.arm.deadline = deadline;
                         live.arm.calldata.clone_from(&calldata);
@@ -867,6 +869,7 @@ impl SizedEngine {
                 }
                 break;
             };
+            let to_block = window_end(head, sender, slots, window);
             let Some(arm) = self.arm(c, leg, point, p, snapshot, (head, to_block), base_fee_wei, px, now_ns, sender, st.next_arm_id) else { continue };
             st.next_arm_id += 1;
             st.senders[sender] = to_block;

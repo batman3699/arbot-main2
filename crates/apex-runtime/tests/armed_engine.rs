@@ -44,7 +44,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
     }
 }
 
-use apex_runtime::armed::engine::{Engine, EngineSettings, REPRICE_BUDGET};
+use apex_runtime::armed::engine::{window_end, Engine, EngineSettings, REPRICE_BUDGET};
 use apex_runtime::armed::eval::Words;
 use apex_runtime::armed::lines::{Arm, ArmedLine, Word};
 use apex_runtime::armed::moves::MoveStats;
@@ -166,7 +166,11 @@ fn the_engine_arms_its_best_slots_and_renews_them() {
     let arms: Vec<_> = first.iter().filter_map(|l| if let ArmedLine::Arm(a) = l { Some(a) } else { None }).collect();
     assert_eq!(arms.len(), 4, "four senders, more than four armable rungs");
     for a in &arms {
-        assert_eq!(a.to_block, 1_005, "10 s of 2 s blocks");
+        // P1-4: a window of 10 s of 2 s blocks, each sender's ending on its
+        // own phase: slot k of 4 on blocks 5k/4 past a multiple of 5, so
+        // slot 0's first window is whole and the others' are cut back to
+        // their phase.
+        assert_eq!(a.to_block, [1_005, 1_001, 1_002, 1_003][usize::from(a.sender_slot)], "slot {}", a.sender_slot);
         assert_eq!(a.armed_block, 1_000);
         assert!(a.predicates.iter().any(|p| matches!(p, Predicate::BlockNumber { .. })));
         assert!(a.calldata.starts_with("0x") && a.calldata.len() > 10);
@@ -185,28 +189,73 @@ fn the_engine_arms_its_best_slots_and_renews_them() {
     assert_eq!(senders.len(), arms.len(), "one sender per live arm");
     // Same head, same book: nothing new.
     assert!(engine.tick(&snap, 1_000, 5_000_000, &px(), 2).is_empty());
-    // A head is a sealed block: at 1,004 the window still holds block 1,005.
-    assert!(engine.tick(&snap, 1_004, 5_000_000, &px(), 3).is_empty());
-    // Block 1,005 sealed 12 s after arming, the book unchanged: renewed at
-    // once, so block 1,006 is covered too; not re-armed. A renewal is a new
-    // transaction: its deadline runs from now, as the arm's did (0 + 10 + 1).
-    let later = engine.tick(&snap, 1_005, 5_000_000, &px(), 12_000_000_000);
-    assert_eq!(later.len(), 4);
     // `run(bytes)`: the plan starts at byte 68, and its deadline is the five
     // bytes at plan offset 17 (R29).
     let deadline_of = |calldata: &str| {
         let data = alloy_primitives::hex::decode(calldata.trim_start_matches("0x")).unwrap();
         data[85..90].iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b))
     };
-    for l in &later {
-        let ArmedLine::Renew { arm_id, to_block: 1_010, deadline: Some(23), calldata: Some(c), .. } = l else { panic!("a renewal: {l:?}") };
-        let a = arms.iter().find(|a| a.arm_id == *arm_id).unwrap();
-        assert_eq!(a.deadline, 11);
-        assert_eq!(deadline_of(&a.calldata), 11);
-        assert_eq!(deadline_of(c), 23, "re-signed with the new deadline");
+    // A head is a sealed block: a window ends when its last block is the
+    // head. Each head from 1,001, 2 s apart (block 1,005 sealed 12 s after
+    // arming), the book unchanged: the arm whose window ends there is renewed
+    // at once, so the next block is covered too, for a whole window; nothing
+    // is re-armed. A renewal is a new transaction: its deadline runs from
+    // now, as the arm's did (0 + 10 + 1).
+    for head in 1_001..=1_005u64 {
+        let now_s = 2 * (head - 1_000) + 2;
+        let later = engine.tick(&snap, head, 5_000_000, &px(), now_s * 1_000_000_000);
+        let ending: Vec<_> = arms.iter().filter(|a| a.to_block == head).collect();
+        assert_eq!(later.len(), ending.len(), "head {head}: one renewal per window ending there");
+        assert_eq!(later.len(), usize::from(head != 1_004), "head {head}: no sender's phase is 4");
+        for l in &later {
+            let ArmedLine::Renew { arm_id, to_block, deadline: Some(deadline), calldata: Some(c), .. } = l else { panic!("a renewal: {l:?}") };
+            let a = arms.iter().find(|a| a.arm_id == *arm_id).unwrap();
+            assert_eq!((a.to_block, *to_block), (head, head + 5), "its own window's end, then a whole window");
+            assert_eq!(a.deadline, 11);
+            assert_eq!(deadline_of(&a.calldata), 11);
+            assert_eq!((*deadline, deadline_of(c)), (now_s + 11, now_s + 11), "re-signed with the new deadline");
+        }
     }
     let s = engine.stats();
     assert_eq!((s.arms, s.renewals), (4, 4));
+}
+
+/// P1-4: the senders renew a few at a time. Both engines once ended every arm
+/// of a pass in one block, so R39's 16 renewed in one second every window.
+/// Spread by slot, four senders over a five-block window renew one a head,
+/// each once a window, on its own phase.
+#[test]
+fn the_senders_renew_one_at_a_time_on_their_own_phases() {
+    let (engine, snap) = setup(4);
+    let mut ends: BTreeMap<u16, u64> = BTreeMap::new();
+    let mut renewals: BTreeMap<u16, Vec<u64>> = BTreeMap::new();
+    let mut slot_of = BTreeMap::new();
+    for head in 1_000..1_100u64 {
+        let lines = engine.tick(&snap, head, 5_000_000, &px(), (head - 1_000) * 2_000_000_000 + 1);
+        if head > 1_000 {
+            assert!(lines.len() <= 1, "head {head}: {} lines", lines.len());
+        }
+        for l in &lines {
+            match l {
+                ArmedLine::Arm(a) => {
+                    slot_of.insert(a.arm_id, a.sender_slot);
+                    ends.insert(a.sender_slot, a.to_block);
+                }
+                ArmedLine::Renew { arm_id, to_block, .. } => {
+                    let slot = slot_of[arm_id];
+                    assert_eq!(ends[&slot], head, "slot {slot} renewed at its window's end");
+                    assert_eq!(to_block % 5, u64::from(slot) * 5 / 4, "slot {slot} keeps its phase");
+                    ends.insert(slot, *to_block);
+                    renewals.entry(slot).or_default().push(head);
+                }
+            }
+        }
+    }
+    assert_eq!(ends.len(), 4, "every sender armed");
+    for (slot, heads) in &renewals {
+        assert!(heads.windows(2).all(|w| w[1] - w[0] == 5), "slot {slot}: a whole window apart: {heads:?}");
+    }
+    assert_eq!(engine.stats().arms, 4, "renewed, never re-armed");
 }
 
 #[test]
@@ -861,4 +910,46 @@ fn the_worker_holds_every_arm_the_engine_renews() {
         renewals -= arms;
         assert!(arms > max_arms && renewals > 0, "{max_arms} senders: {arms} arms, {renewals} renewals");
     }
+}
+
+/// P1-4: a window ends on its slot's phase, never more than a window after
+/// the head, and a whole window after a head on that phase.
+#[test]
+fn a_window_ends_on_its_slot_s_phase_within_one_window() {
+    for window in 1..=60u64 {
+        for slots in 1..=70usize {
+            for slot in 0..slots {
+                let phase = slot as u64 * window / slots as u64;
+                for head in 990..1_000 + 2 * window {
+                    let end = window_end(head, slot, slots, window);
+                    assert!(end > head && end <= head + window, "window {window}, slot {slot} of {slots}, head {head}: {end}");
+                    assert_eq!(end % window, phase, "window {window}, slot {slot} of {slots}, head {head}");
+                    if head % window == phase {
+                        assert_eq!(end, head + window, "on its phase: a whole window");
+                    }
+                }
+            }
+        }
+    }
+    // Nothing panics on a configuration that should not happen.
+    assert_eq!(window_end(1_000, 3, 0, 0), 1_001);
+    assert!((1_001..=1_050).contains(&window_end(1_000, 99, 16, 50)));
+    assert_eq!(window_end(u64::MAX, 0, 1, 50), u64::MAX);
+}
+
+/// P1-4: spread, the ramp's renewals stay under the send rate. In any second
+/// (five 200 ms blocks of a 50-block window): at most 2 of R39's 16, at most 7
+/// of 64 sized senders, and so at most 9 of both: under the 10 the canary
+/// sets, where in one block they were 16, or 80.
+#[test]
+fn spread_windows_keep_a_full_ramp_under_ten_sends_a_second() {
+    let ends = |slots: usize| -> Vec<u64> { (0..slots).map(|slot| window_end(999, slot, slots, 50)).collect() };
+    let most_in_a_second = |ends: &[u64]| (1_000..1_050u64).map(|b| ends.iter().filter(|e| (b..b + 5).contains(e)).count()).max().unwrap();
+    let (r39, sized) = (ends(16), ends(64));
+    assert_eq!(most_in_a_second(&r39), 2);
+    assert_eq!(most_in_a_second(&sized), 7);
+    let both: Vec<u64> = r39.iter().chain(&sized).copied().collect();
+    assert!(most_in_a_second(&both) <= 9, "{}", most_in_a_second(&both));
+    // Each window, every sender once: they are spread, not dropped.
+    assert_eq!(r39.iter().collect::<BTreeSet<_>>().len(), 16);
 }

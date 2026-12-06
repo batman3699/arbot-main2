@@ -221,6 +221,13 @@ armed:
     sequencer: https://mainnet-sequencer.base.org
     ledger: var/armed/armed-live.jsonl
     kill_file: var/armed/armed.disable
+    # P1-4: at most 10 sends to the sequencer in any second, both lanes
+    # together. It answered R39's bursts with 429 at a median 13 a second
+    # (R40.1's spec, "Facts"). The senders' windows are spread by slot, so
+    # 16 senders send about 1.6 a second and 64 sized ones about 6.4: the
+    # limit holds back only the bursts left, at boot and after a stall, and
+    # a send it holds waits for the next head, not dropped (ARMED.md §5j).
+    send_rate_per_s: 10
 
 executor:
   # R29: the lean executor, deployed 2026-10-19 by the owner with

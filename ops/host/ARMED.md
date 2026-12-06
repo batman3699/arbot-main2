@@ -1135,13 +1135,28 @@ The report's `armed.live` adds:
 
 `skipped.rate` counts the arms that never went.
 
-**Shipped unset, for now.** Both engines renew every arm of a pass
-together, a window (50 blocks) later, so the senders' windows stay in
-step: R39's 16 renewals land in the same second every 10 s. At 10 a second,
-6 of the 16 would wait about a second of each window. That is about 4% of
-the lane's armed time, against the 0.6-1.0% of sends the 429s cost. The
-limit is for the ramp: 32 or 64 renewals at once are well past the 13 a
-second the sequencer refused.
+**The senders' windows are spread.** Both engines once ended every arm of
+a pass in one block, a window (50 blocks) later, and renewed them together
+for as long as they ran: R39's 16 in the same second every 10 s. At 10 a
+second, 6 of the 16 would have waited about a second of each window,
+about 4% of the lane's armed time, more than the 0.6-1.0% of sends the
+429s cost. So each sender's window now ends on its own phase: slot k of n
+on the block 50k/n past a multiple of 50.
+
+- **On its phase**, a sender renews at its window's end for a whole
+  window, as before.
+- **Off it** (a new arm on a sender that sat idle, a pass after a stall)
+  the window is cut back to the phase, never lengthened, so no
+  transaction outlasts the sequencer's 15 s validity window.
+- **In any second**, at most 2 of R39's 16 renew, at most 7 of 64 sized
+  senders, and at most 9 of both lanes together.
+
+The shipped canary sets 10. The limit holds back only what bursts remain:
+the first pass after a boot arms every sender at once, and so does the
+first pass after a stall. Expect `held` to rise by a few at each boot and
+`skipped.rate` to stay near zero. A steady climb in `held` means
+something sends in bursts again. A short window is renewed early, so a
+boot also adds about one renewal a sender.
 
 ## 6. R43: spike tiers on the sized lane
 

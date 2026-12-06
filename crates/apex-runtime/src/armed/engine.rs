@@ -40,6 +40,27 @@ pub const REPRICE_FOR: Duration = Duration::from_millis(150);
 /// writes land 200 ms apart, and a pass with nothing stale takes 0.4 ms.
 pub const IDLE_PAUSE: Duration = Duration::from_millis(50);
 
+/// P1-4: the last block of `slot`'s window when it is armed or renewed at
+/// `head`: the first block after `head` on the slot's own phase, the
+/// `slots` senders spread evenly across a `window` of blocks.
+///
+/// Both engines once ended every arm of a pass in one block, a window
+/// later, and renewed them together for as long as they ran: R39's 16 in
+/// one second every 10 s, and the ramp's 32 or 64 at once, past the 13 a
+/// second the sequencer answered with 429 (R40.1's spec, "Facts"). On its
+/// phase, a sender renews at its window's end and takes a whole window, as
+/// before, and the senders renew a few at a time. Off it (a new arm on a
+/// sender that sat idle, a pass after a stall) the window is shorter, back
+/// to the phase, and never longer: no transaction outlasts the sequencer's
+/// validity window.
+pub fn window_end(head: u64, slot: usize, slots: usize, window: u64) -> u64 {
+    let window = window.max(1);
+    let slots = u64::try_from(slots.max(1)).unwrap_or(u64::MAX);
+    let phase = u64::try_from(slot).unwrap_or(u64::MAX).saturating_mul(window) / slots % window;
+    let next = head.saturating_add(1);
+    next.saturating_add((phase + window - next % window) % window)
+}
+
 /// The pause before the next pass, the last having left `waiting` stale slots:
 /// none while any wait.
 pub fn pause_after(waiting: u64) -> Duration {
@@ -400,7 +421,8 @@ impl Engine {
                 *busy = 0;
             }
         }
-        let to_block = head + s.window_blocks();
+        // P1-4: each sender's window ends on its own phase.
+        let (window, slots) = (s.window_blocks(), st.senders.len());
         let mut out = Vec::new();
         for (_, key) in ranked.into_iter().take(s.max_arms) {
             let (id, leg, index) = key;
@@ -424,6 +446,7 @@ impl Engine {
                         // as it was armed (R37).
                         let Some(pxc) = px.for_cycle(c) else { continue };
                         let Some((calldata, calldata_hash, _)) = self.calldata(c, band, snapshot, deadline, &pxc) else { continue };
+                        let to_block = window_end(head, usize::from(live.arm.sender_slot), slots, window);
                         live.arm.to_block = to_block;
                         live.arm.deadline = deadline;
                         live.arm.calldata.clone_from(&calldata);
@@ -445,6 +468,7 @@ impl Engine {
                 }
             }
             let Some(sender) = st.senders.iter().position(|b| *b == 0) else { break };
+            let to_block = window_end(head, sender, slots, window);
             let Some(arm) = self.arm(c, leg, (rung, band, bid), snapshot, (head, to_block), base_fee_wei, px, now_ns, sender, st.next_arm_id) else {
                 continue;
             };

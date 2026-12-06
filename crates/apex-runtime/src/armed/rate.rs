@@ -3,9 +3,12 @@
 //! On 2026-11-02..03, Base's sequencer refused 1,038 of R39's 179,921 sends
 //! with `http 429 Too Many Requests`. In the second before a 429 there were a
 //! median 13 sends, against 3 in an ordinary second (R40.1's spec, "Facts").
-//! The bursts were renewals: an engine renews every arm armed in one pass
-//! together, a window later, so sixteen senders renew in one batch, and 64
-//! would send 64 at once.
+//! The bursts were renewals: an engine renewed every arm armed in one pass
+//! together, a window later, so sixteen senders renewed in one batch, and 64
+//! would have sent 64 at once. Since P1-4 each sender's window ends on its
+//! own phase ([`super::engine::window_end`]), so they renew a few at a time,
+//! and what bursts remain (the first pass after a boot or a stall) are this
+//! limiter's.
 //!
 //! [`SendLimiter`] holds every worker that sends to the endpoint to at most
 //! `armed.live.send_rate_per_s` sends in any second: one limiter, shared by

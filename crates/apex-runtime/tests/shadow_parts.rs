@@ -467,6 +467,9 @@ fn the_shipped_canary_config_parses() {
     assert_eq!((a.max_size_wei, a.l1_fee_bound_wei, a.sender_reserve_wei), (5_000_000_000_000_000_000, 1_000_000_000_000, 200_000_000_000_000));
     let live = a.live.as_ref().expect("armed.live");
     assert_eq!(live.sequencer, "https://mainnet-sequencer.base.org");
+    // P1-4: under the 13 a second the sequencer answered with 429, for both
+    // lanes, their windows spread by slot.
+    assert_eq!(live.send_rate_per_s, 10);
     // R43 live (the operator, 2026-11-18): the sized lane is its eight spike
     // senders alone, to the deployed LeanExecutor3, with its own ledger and
     // day's budget. R43 shadow (the operator, 2026-11-20): it arms in shadow
