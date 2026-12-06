@@ -1222,6 +1222,7 @@ fn aero_healthy(node: &Scripted) {
     node.set(USDC, abi::call0(selector::DECIMALS), w(U256::from(6)));
     node.set(f, abi::call_address_bool(selector::GET_FEE, AERO, false), w(U256::from(30)));
     node.set(f, abi::call_address(selector::IS_POOL, AERO), w(U256::from(1)));
+    node.set(f, abi::call_address(selector::CUSTOM_FEE, AERO), w(U256::ZERO));
 }
 
 async fn aero_book(node: Arc<Scripted>) -> (PoolBook, Vec<apex_runtime::live::book::Unloaded>) {
@@ -1325,17 +1326,60 @@ async fn a_reload_keeps_a_newer_sync() {
     assert_eq!(book.get(AERO).unwrap().reserves, Some(Reserves { reserve0: eth(5), reserve1: eth(7) }));
 }
 
-/// The factory's fee manager can change a pool's fee; each head re-reads it.
+/// The factory's fee manager can change a pool's fee; each head re-reads it,
+/// and the pool's `customFee` word with it (P0-1c).
 #[tokio::test]
 async fn a_fee_refresh_follows_the_factory() {
     let node = Arc::new(Scripted::default());
     aero_healthy(&node);
+    let f = Venue::AerodromeV2.factory();
     let reads = ChainReads::new(node.clone());
     let (book, _) = PoolBook::load(&reads, &[aero_spec()], 100).await.unwrap();
+    assert_eq!(book.get(AERO).unwrap().custom_fee, Some(0), "read at load");
     assert_eq!(book.refresh_cp_fees(&reads, 101).await.unwrap(), 0, "unchanged");
-    node.set(Venue::AerodromeV2.factory(), abi::call_address_bool(selector::GET_FEE, AERO, false), w(U256::from(50)));
+    node.set(f, abi::call_address_bool(selector::GET_FEE, AERO, false), w(U256::from(50)));
+    node.set(f, abi::call_address(selector::CUSTOM_FEE, AERO), w(U256::from(50)));
     assert_eq!(book.refresh_cp_fees(&reads, 102).await.unwrap(), 1);
-    assert_eq!(book.get(AERO).unwrap().state.fee_ppm, 5_000);
+    let p = book.get(AERO).unwrap();
+    assert_eq!((p.state.fee_ppm, p.custom_fee), (5_000, Some(50)));
+    // The word alone moving, the fee not: the volatile fee, 50, set the
+    // pool's own at 50. Still a change: plan 4's guard reads the word.
+    node.set(f, abi::call_address_bool(selector::GET_FEE, AERO, false), w(U256::from(50)));
+    node.set(f, abi::call_address(selector::CUSTOM_FEE, AERO), w(U256::ZERO));
+    let seq = book.get(AERO).unwrap().seq;
+    assert_eq!(book.refresh_cp_fees(&reads, 103).await.unwrap(), 1);
+    let p = book.get(AERO).unwrap();
+    assert_eq!((p.state.fee_ppm, p.custom_fee), (5_000, Some(0)));
+    assert!(p.seq > seq, "a new version, so the engines reprice");
+}
+
+/// P0-1c: a refresh whose `customFee` read fails keeps the fee and the word
+/// it has, so the two always come from one read.
+#[tokio::test]
+async fn a_fee_refresh_keeps_both_when_either_read_fails() {
+    let node = Arc::new(Scripted::default());
+    aero_healthy(&node);
+    let f = Venue::AerodromeV2.factory();
+    let reads = ChainReads::new(node.clone());
+    let (book, _) = PoolBook::load(&reads, &[aero_spec()], 100).await.unwrap();
+    node.set(f, abi::call_address_bool(selector::GET_FEE, AERO, false), w(U256::from(50)));
+    // A word too wide for a fee: it does not decode.
+    node.set(f, abi::call_address(selector::CUSTOM_FEE, AERO), w(U256::MAX));
+    assert_eq!(book.refresh_cp_fees(&reads, 101).await.unwrap(), 0);
+    let p = book.get(AERO).unwrap();
+    assert_eq!((p.state.fee_ppm, p.custom_fee), (3_000, Some(0)));
+}
+
+/// P0-1c: a pool whose `customFee` word does not read is not loaded: plan
+/// 4's guard could not say which word sets its fee.
+#[tokio::test]
+async fn an_aerodrome_pool_whose_custom_fee_does_not_read_is_refused() {
+    let node = Arc::new(Scripted::default());
+    aero_healthy(&node);
+    node.set(Venue::AerodromeV2.factory(), abi::call_address(selector::CUSTOM_FEE, AERO), w(U256::MAX));
+    let (book, refused) = aero_book(node).await;
+    assert!(book.is_empty());
+    assert!(matches!(refused[0].why, Unloadable::Unreadable { read: "customFee" }), "{refused:?}");
 }
 
 // ------------------------------------------------------------------ R41: where the state stands

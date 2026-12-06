@@ -25,8 +25,11 @@ interface IBlockFee4 {
 /// - Kind 2, Aerodrome v2 (P0-1c): the fee is the plan's, not the factory's,
 ///   and the out is computed from the reserves read here. Two calls fewer
 ///   (`factory()`, `getFee`), and `getAmountOut` is not called at all. A fee
-///   raised after the plan was made fails the pool's k check: the plan rounds
-///   the fee up.
+///   raised past the plan's after it was made fails the pool's k check and
+///   reverts. The plan carries the fee as read, and nothing here guards it:
+///   the runtime's arm holds the factory's fee words to it with storage
+///   predicates (`armed::predicate::aerodrome_fee`), so a raised fee keeps
+///   the transaction out of the block instead.
 /// - Kind 6, Slipstream under `DynamicSwapFeeHook` (P0-1d, P0-7): when the
 ///   pool has swapped in this block, the hook's cache is the fee every later
 ///   swap pays, read in one call. Otherwise ours would be the block's first

@@ -40,6 +40,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -491,7 +492,7 @@ fn an_arm_closing_on_aerodrome_asks_for_its_output() {
         reserve0: U256::from(1_823_383_892_520_317_644_689u128),
         reserve1: U256::from(4_903_486_964_987u128),
     };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     let snap: BTreeMap<Address, Arc<PoolSnapshot>> = [
         (UNI, Arc::new(pool(UNI, Venue::UniswapV3, -197_350, 500))),
         (AERO, Arc::new(cp::snapshot(&spec, loaded, Default::default(), 100))),

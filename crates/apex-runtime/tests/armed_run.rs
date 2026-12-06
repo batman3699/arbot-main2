@@ -601,6 +601,7 @@ fn read_pool() -> apex_runtime::live::book::PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -1023,6 +1024,7 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
             dynamic_fee: None,
             seq: 0,
             reserves: None,
+            custom_fee: None,
         })
     };
     let pools = [(Address::repeat_byte(0xaa), Venue::UniswapV3), (Address::repeat_byte(0xbb), Venue::PancakeV3)];

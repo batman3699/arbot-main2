@@ -441,19 +441,22 @@ pub fn sized_points(
     let Some(reference) = at(&pair[other], bare + TIER1_BID_STEPS, 0) else { return Vec::new() };
     let bid_for = |n: &NetAt| {
         // R41.2: against the winners of gaps the point's size.
-        crate::armed::bid::arm_bid(inputs.winners_at(n.net_wei), inputs.sample, inputs.model, n.net_wei, n.gas, cap_wei_per_gas)
+        let winners = inputs.winners_at(n.net_wei);
+        let bid = crate::armed::bid::arm_bid(winners, inputs.sample, inputs.model, n.net_wei, n.gas, cap_wei_per_gas);
+        // P0-3: never under the validity pool's floor; the threshold below
+        // then moves out to where the lifted bid still pays.
+        crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, cap_wei_per_gas)
     };
     let edges = [lo, hi];
     let point = |tier: u8, step: u32, bid: crate::armed::bid::ArmBid| arm_point(cycle, pair, leg, px, terms, &edges, tier, step, bid, reference.gas);
-    let one_bid = bid_for(&reference);
+    let Some(one_bid) = bid_for(&reference) else { return Vec::new() };
     let Some(one) = smallest(bare, |s| at(&adverse, s, one_bid.sent.per_gas).is_some()) else { return Vec::new() };
     let Some(first) = point(1, one, one_bid) else { return Vec::new() };
     let mut out = vec![first];
     let target = reference.net_wei.saturating_mul(U256::from(tier2_multiple));
     let big = smallest(one, |s| at(&pair[other], s, one_bid.sent.per_gas).is_some_and(|n| n.net_wei >= target));
     if let Some(two_step) = big {
-        if let Some(surplus) = at(&pair[other], two_step, 0) {
-            let two_bid = bid_for(&surplus);
+        if let Some(two_bid) = at(&pair[other], two_step, 0).and_then(|surplus| bid_for(&surplus)) {
             let doubled = two_bid.sent.per_gas >= one_bid.sent.per_gas.saturating_mul(2) && two_bid.sent.per_gas > one_bid.sent.per_gas;
             let pays = at(&adverse, two_step, two_bid.sent.per_gas).is_some();
             if doubled && pays {
@@ -604,6 +607,9 @@ pub fn spike_point(
     } else {
         model
     };
+    // P0-3: never under the validity pool's floor; the threshold then moves
+    // out to where the lifted bid still pays at the adverse edge.
+    let bid = crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, spec.cap_wei_per_gas)?;
     let step = smallest(reach, |s| at(&adverse, s, bid.sent.per_gas).is_some())?;
     arm_point(cycle, pair, leg, px, terms, &[lo, hi], tier, step, bid, surplus.gas)
 }

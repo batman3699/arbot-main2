@@ -4,9 +4,12 @@ from arb_census import report as R
 H = 1800  # blocks an hour
 
 
-def arb(block, usd, venues, sender="0xs", pairs=(("0xa", "0xb"),), mm=False):
-    return {"tx": f"0x{block}{usd}", "block": block, "venues": list(venues), "pools": [], "pairs": [list(p) for p in pairs],
-            "hops": 2, "est_usd": usd, "banked_usd": usd, "valued_by": "banked", "gas_usd": 0.01, "sender": sender, "mm": mm}
+def arb(block, usd, venues, sender="0xs", pairs=(("0xa", "0xb"),), mm=False, target=None):
+    a = {"tx": f"0x{block}{usd}", "block": block, "venues": list(venues), "pools": [], "pairs": [list(p) for p in pairs],
+         "hops": 2, "est_usd": usd, "banked_usd": usd, "valued_by": "banked", "gas_usd": 0.01, "sender": sender, "mm": mm}
+    if target is not None:
+        a["target"] = target
+    return a
 
 
 class ReportTest(unittest.TestCase):
@@ -49,6 +52,17 @@ class ReportTest(unittest.TestCase):
         arbs = [arb(1, 4.0, ["uniswap_v3", "slipstream_5e7b"], pairs=(("0xa", "0xb"),)), arb(2, 1.0, ["curve"], pairs=(("0xa", "0xb"),))]
         row = R.pair_table(arbs, {"0xa": "AAA", "0xb": "BBB"}, set())[0]
         self.assertEqual((row["pair"], row["gross"], row["venues_seen"]), ("AAA/BBB", 5.0, 3))
+
+    def test_a_bot_is_its_contract_and_is_ranked_by_net(self):
+        # Two keys behind one contract are one bot; a call to no contract is
+        # its sender's; our executors are one row.
+        arbs = [arb(1, 5.0, ["uniswap_v3"], sender="0x1", target="0xbot"), arb(2, 4.0, ["uniswap_v3"], sender="0x2", target="0xbot"),
+                arb(3, 4.0, ["uniswap_v3"], sender="0x3", target="0xours3"), arb(4, 3.0, ["uniswap_v3"], sender="0x5", target="0xours4"),
+                arb(5, 1.0, ["uniswap_v3"], sender="0x4", target="")]
+        board = R.leaderboard(arbs, frozenset({"0xours3", "0xours4"}), days=2.0)
+        self.assertEqual([(r["rank"], r["bot"], r["senders"]) for r in board], [(1, "0xbot", 2), (2, "ours", 2), (3, "0x4", 1)])
+        self.assertEqual((board[0]["gross"], board[0]["net"], board[0]["net_per_day"]), (9.0, 8.98, 4.49))
+        self.assertEqual([r["bot"] for r in board if r["ours"]], ["ours"])
 
 
 if __name__ == "__main__":

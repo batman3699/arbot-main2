@@ -5,7 +5,9 @@
 //! A volatile pool's `Sync(reserve0, reserve1)` follows every swap, mint and
 //! burn, so a pool is its last `Sync` and the fee its factory sets. The fee is
 //! `getFee(pool, false)` in basis points, held as `state.fee_ppm` (× 100), and
-//! re-read each head: the factory's fee manager can set one per pool.
+//! re-read each head: the factory's fee manager can set one per pool. The
+//! pool's `customFee` word is read with it, to say which word sets the fee:
+//! plan 4's arms are held to it (P0-1c, `armed::predicate::aerodrome_fee`).
 //!
 //! # Quoted as the pool quotes
 //!
@@ -63,7 +65,7 @@ pub fn move_reserves(r: &Reserves, up: bool, bps: u32) -> Option<Reserves> {
 }
 
 /// The reads one pool's state takes, in the order [`decode_state`] decodes them.
-pub const READS: usize = 9;
+pub const READS: usize = 10;
 
 pub fn state_calls(s: &PoolSpec) -> Vec<(Address, Vec<u8>)> {
     let factory = s.venue.factory();
@@ -77,6 +79,7 @@ pub fn state_calls(s: &PoolSpec) -> Vec<(Address, Vec<u8>)> {
         (s.token1, abi::call0(selector::DECIMALS)),
         (factory, abi::call_address_bool(selector::GET_FEE, s.pool, false)),
         (factory, abi::call_address(selector::IS_POOL, s.pool)),
+        (factory, abi::call_address(selector::CUSTOM_FEE, s.pool)),
     ]
 }
 
@@ -87,11 +90,18 @@ pub struct Loaded {
     pub fee_ppm: u32,
     pub decimals: (u8, u8),
     pub factory: Address,
+    /// The pool's `customFee` word, read with the fee (P0-1c).
+    pub custom_fee: u64,
 }
 
 /// A `getFee` answer, basis points, as ppm.
 pub fn fee_ppm_from(answer: &[u8]) -> Option<u32> {
     abi::word_uint(answer, 0, 32).and_then(|bps| u32::try_from(bps.checked_mul(100)?).ok())
+}
+
+/// A `customFee` answer: the pool's word as stored (P0-1c).
+pub fn custom_fee_from(answer: &[u8]) -> Option<u64> {
+    abi::word_uint(answer, 0, 64).and_then(|w| u64::try_from(w).ok())
 }
 
 /// One pool's answers, or which read refused it. The inventory is not trusted:
@@ -124,7 +134,8 @@ pub fn decode_state(s: &PoolSpec, a: &[Option<Vec<u8>>]) -> Result<Loaded, Unloa
     let d0 = abi::word_uint(get(5, "decimals")?, 0, 8).ok_or(Unloadable::Unreadable { read: "decimals" })?;
     let d1 = abi::word_uint(get(6, "decimals")?, 0, 8).ok_or(Unloadable::Unreadable { read: "decimals" })?;
     let fee_ppm = fee_ppm_from(get(7, "getFee")?).ok_or(Unloadable::Unreadable { read: "getFee" })?;
-    Ok(Loaded { reserves, fee_ppm, decimals: (d0 as u8, d1 as u8), factory })
+    let custom_fee = custom_fee_from(get(9, "customFee")?).ok_or(Unloadable::Unreadable { read: "customFee" })?;
+    Ok(Loaded { reserves, fee_ppm, decimals: (d0 as u8, d1 as u8), factory, custom_fee })
 }
 
 /// A constant-product pool's book entry: reserves and fee, and an **empty**
@@ -152,5 +163,6 @@ pub fn snapshot(spec: &PoolSpec, l: Loaded, code_hash: B256, block: u64) -> Pool
         dynamic_fee: None,
         seq: 0,
         reserves: Some(l.reserves),
+        custom_fee: Some(l.custom_fee),
     }
 }

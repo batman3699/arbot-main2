@@ -354,12 +354,16 @@ pub struct ArmedConfig {
     /// (2026-10-29). At a run every five minutes, 2 is at most 576 a day.
     #[serde(default = "two_simulations")]
     pub eval_simulations_per_run: usize,
-    /// R54: the least bid, in wei a gas, Base's validity pool is taken to
-    /// hold. The pool has been full since 2026-11-13 and evicts the lowest
-    /// bid first, without a word to the sender; `apex armed-eval` judges a
-    /// bid under this as never landing. 0 is no floor.
-    #[serde(default)]
-    pub eval_validity_floor_wei_per_gas: u128,
+    /// R54, P0-3: the least bid, in wei a gas, Base's validity pool is taken
+    /// to hold. The pool has been full since 2026-11-13 and evicts the lowest
+    /// bid first, without a word to the sender. Read in three places: `apex
+    /// armed-eval` judges a bid under it as never landing; both engines lift a
+    /// bid under it to it, moving the threshold or band out to where its tip
+    /// still pays, or arm nothing; and the live worker sends nothing under
+    /// it. 0 is no floor. Was `eval_validity_floor_wei_per_gas`, which is
+    /// still read.
+    #[serde(default, alias = "eval_validity_floor_wei_per_gas")]
+    pub validity_floor_wei_per_gas: u128,
     /// R38: the rule whose bid an arm sends; the other's rides along to be
     /// judged. `best_share` sends only on a contest sample the census passed,
     /// and falls back to `best_bid` otherwise (ops/host/ARMED.md).
@@ -421,7 +425,9 @@ pub struct SizedConfig {
     pub p_no_trade_ppm: u32,
     #[serde(default)]
     pub p_revert_ppm: u32,
-    /// Sends a second at most, from Task 19; 0 is no limit.
+    /// Sends a second at most, from Task 19; 0 is no limit. Not enforced
+    /// yet: the limiter is P1-4's, before the lane scales past its tranche,
+    /// so the config refuses any other value rather than promise one.
     #[serde(default)]
     pub send_rate_per_s: u32,
     /// R43: the tiers for large moves, smallest first, at most
@@ -822,6 +828,9 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
     }
     if sz.trigger_liquidity_floor_bps.is_some_and(|f| !(1..=10_000).contains(&f)) {
         return Err(invalid("armed.sized.trigger_liquidity_floor_bps: 1-10000, bps of the trigger's liquidity at the threshold"));
+    }
+    if sz.send_rate_per_s != 0 {
+        return Err(invalid("armed.sized.send_rate_per_s: 0; no limiter enforces it yet (the audit's P1-4)"));
     }
     if let Some(budget) = sz.daily_loss_budget_wei {
         let most = SIZED_DAILY_LOSS_CEILING_WEI;

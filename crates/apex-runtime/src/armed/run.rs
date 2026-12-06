@@ -889,7 +889,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
     };
     let ours = v.ours;
     // R54: a bid under the validity pool's floor is not held.
-    let floor = ctx.config.armed.eval_validity_floor_wei_per_gas;
+    let floor = ctx.config.armed.validity_floor_wei_per_gas;
     let judge_bid = |bid: u128| land_held(&placement, ours, bid, rival_bid, floor);
     let surplus = surplus_in_wei(arm, ctx.weth_usd);
     let gross = v.gross_wei.as_deref().and_then(|g| U256::from_dec_str(g).ok());

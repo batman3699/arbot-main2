@@ -91,7 +91,7 @@ As root: `/etc/apex` is root's alone, and root reads the 0400 keys file.
 The environment file is sourced into the process, never printed.
 
 It prints one JSON line per case, each ending in `"pass": true` or `false`;
-the exit status is 0 only if all six pass. The cases:
+the exit status is 0 only if all eight pass. The cases:
 
 1. A predicate that can never hold expires.
 2. One already true lands within two blocks.
@@ -100,8 +100,27 @@ the exit status is 0 only if all six pass. The cases:
 4. The nonce is sent again after that bound has passed.
 5. An arm's eight predicates, all true, land.
 6. Five back-to-back bumps of an eighth each expire.
+7. `evicted` (P0-3, the audit of 2026-12-01): a never-true transaction at
+   1 wei a gas, far under the full pool's floor, its
+   `base_transactionStatus` asked every half second until its bound
+   (25 blocks). `status` lists each answer it gave, the head it was first
+   seen at and the milliseconds after the send.
+8. `kept`: the same at twice `armed.validity_floor_wei_per_gas` (at least
+   1 gwei), watched the same way: what a held transaction answers.
 
-It costs about two 21,000-gas transactions from sender 15.
+It costs about two 21,000-gas transactions from sender 15; 7 and 8 never
+land.
+
+**P0-3: reading 7 against 8.** Nothing in the repo yet says what an evicted
+validity transaction's status reads. If 7's answers turn to something 8's
+never show (`unknown`, an error) while 8's stay `pending`, that answer is
+the eviction signal. If 7 reads `unknown` from its first answer, "unknown"
+may also mean "not yet seen", and a sender is freed only after K such
+answers in a row. Until a run has said which, the live worker frees no
+sender on a status: an evicted arm holds its sender for its window, as
+today. The engines and the live worker already send nothing under
+`armed.validity_floor_wei_per_gas` (§5i), which stops most evictions
+before they happen.
 
 **The run on 2026-10-25** (sender 15, from the host) passed all six cases.
 The sequencer answered every send in 12–24 ms. Three findings for live:
@@ -252,6 +271,11 @@ the canary is not restarted into a live boot that would refuse it.
 - Why (2026-11-05): with $1 winners alone, the AXIS/USDC route's sample was
   the 10-29 spike's 3.2 gwei bids, so its cheap rungs ranked at about nothing
   and R39 stopped landing. Its cheap winners bid 1-80 Mwei a gas.
+- **Where we rank** (the audit's P3, 2026-12-06): from `scripts/data/`,
+  `python3 -m arb_census.report --ours <every executor we send to>` adds
+  the bots by net over the census window. A bot is the contract its keys
+  call, and ours are one row. It prints our rank. A rival behind several
+  contracts counts as several, so the rank can read better than it is.
 
 ### Denim (since 2026-11-05)
 
@@ -785,6 +809,28 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   config, start it.
 - **Rollback**: remove `executor4`, restart. `LeanExecutor3` stays deployed
   and authorized.
+- **Aerodrome's fee is held, not read** (P0-1c, since 2026-12-06). Plan 4
+  carries an Aerodrome v2 pool's fee as the book read it, and the pool
+  charges the factory's at execution: a fee raised past the plan's fails its
+  k check, and the transaction lands, reverts and pays its gas at its bid.
+  Each plan 4 arm through such a pool therefore carries two predicates on
+  the factory's words (`armed::predicate::aerodrome_fee`), read with the fee
+  each head (`customFee(pool)` beside `getFee`):
+  - on the volatile fee (the pool's `customFee` 0): the word stays 0, and
+    `volatileFee` (slot 2) at most the plan's fee;
+  - on a fee of its own: the word stays between 1 and the plan's fee;
+  - on no fee (420): the word stays 420.
+  A lower fee still holds; any other change keeps the arm out of the block
+  until it is made again, which the next head's read does (the fee words are
+  in the renew fingerprint, so a changed one is a new arm, never a renewal of
+  the old guard). The words were checked against the factory's getters on
+  chain: `customFee(pool)` is the mapping at slot 8, `keccak256(pool . 8)`.
+  The arm records the words as start words, so `apex armed-eval` judges the
+  guard as holding through the window; it does not see a fee change in the
+  window, which the book's head read catches. A pool whose `customFee` does
+  not read is not loaded. Plan 3 reads the fee at execution and carries no
+  such predicate. Not covered: the factory's pause (`isPaused`, the low byte
+  of slot 0), which reverts every Aerodrome swap, under either plan.
 - A profit that nets in PoolManager (a route that starts on a v4 pool) is
   taken straight to the recipient: its `Transfer` is from PoolManager, which
   the receipt reader counts as paid. In our own transaction only our
@@ -988,6 +1034,55 @@ is measured in shadow before anything enforces it.
   arms renew the same way. The engine's expected net does not model the
   floor. The `NoTrade` rates that P0-5 measures (§5g) take it in as the
   live fires come.
+
+### i. P0-3: nothing under the validity pool's floor
+
+The audit of 2026-12-01 (P0-3) found the floor applied only in the
+evaluator: the live worker still sent bids the full pool evicts unseen,
+and each held its sender for its window. Since 2026-12-06 one key,
+`armed.validity_floor_wei_per_gas` (it was `eval_validity_floor_wei_per_gas`,
+which is still read), holds all three places to it:
+
+- **The evaluator** judges a bid under it as never landing, as R54 did.
+- **Both engines** lift a bid under it to it. R39's band then narrows to
+  where the floor's tip still pays at both edges. A sized point's threshold
+  moves out to where it still pays at the band's adverse edge. Where nothing
+  pays, nothing is armed. A lifted arm records `bid_model:
+  "validity_floor"`. The spike tiers are anchored on the ordinary points at
+  the rules' own bids, so a floor that moves or removes an ordinary point
+  moves no spike arm. A cap under the floor arms nothing, and the boot says
+  so for each such tier.
+- **The live worker** skips as `floor` any arm whose priority, after its
+  lane's cap, is still under the floor: an arm made before the floor rose,
+  or a cap under it.
+
+Both shipped configs set 0.2 gwei, the floor of 11-20..21. **R39 changes
+with it.** Its measured winners bid 1-80 Mwei a gas, so most of its arms
+now go unarmed, and the rest bid the floor on the gaps whose net pays it.
+Before, those arms were sent, evicted unseen, and held their senders.
+Expect R39's `arms` to fall, and the live ledger's `skipped` count with
+reason `floor` to stay near zero: the engines lift first. A run of `floor`
+skips means an arm made under a lower floor or a cap under it.
+
+**Measuring the floor.** The floor moves with the pool's load, so read
+it daily, from the sends that met "txpool is full", not once:
+
+```
+apex armed-eval --floor                      # both live ledgers
+apex armed-eval --floor --ledger PATH ...    # others
+```
+
+For each ledger and UTC day it prints the sends answered, those refused
+as full, the highest tip refused as full, the lowest tip accepted, and
+the floor: one wei over the highest refused. A day with no full answer
+has no floor; it only says the pool was not full at the tips sent.
+Raise the key when the floor rises past it; a bid under the real floor
+is evicted whatever the key says. Lower it only after a week of days
+whose floors all sit under the new value. An answer whose send was
+compacted out of the ledger is not counted.
+
+**Not yet built.** Freeing a sender whose arm was evicted waits on the
+probe's cases 7 and 8 (§1d), which have not been run.
 
 ## 6. R43: spike tiers on the sized lane
 
@@ -1215,7 +1310,8 @@ fallback.
   is charged its route's `NoTrade` gas, not the trade's whole
   `gas_expected`. Each venue pair's gas is in `live::gas::SIZED.read`.
 - Every bid judged (`per_f`, `own`, `alt`, `base`) under
-  `armed.eval_validity_floor_wei_per_gas` lands nowhere: Base's validity
+  `armed.validity_floor_wei_per_gas` (P0-3's name for R54's
+  `eval_validity_floor_wei_per_gas`, §5i) lands nowhere: Base's validity
   pool is full and evicts the lowest bid first, unseen. The exception is a
   fire whose rival was our own landed send.
 - `ops/shadow.base.yaml` sets the floor to 0.2 gwei, the floor measured on

@@ -45,6 +45,7 @@ fn pool(addr: Address, token0: Address, token1: Address, tick: i32, l: u128) -> 
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 

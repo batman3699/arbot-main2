@@ -162,6 +162,8 @@ pub struct Engine {
     /// R38: the census's contest sample, and which rule's bid is sent.
     contest: Option<Arc<ShareSample>>,
     bid_model: BidModel,
+    /// P0-3: the validity pool's floor; no bid is sent under it.
+    validity_floor: u128,
     settings: EngineSettings,
     unarmable: BTreeSet<Address>,
     state: Mutex<State>,
@@ -216,6 +218,7 @@ impl Engine {
             bids: Arc::new(|_, _, _| RouteWinners::default()),
             contest: None,
             bid_model: BidModel::BestBid,
+            validity_floor: 0,
             settings,
             unarmable,
             state: Mutex::new(state),
@@ -248,6 +251,23 @@ impl Engine {
     pub fn with_contest(mut self, contest: Option<Arc<ShareSample>>, model: BidModel) -> Self {
         self.contest = contest;
         self.bid_model = model;
+        self
+    }
+
+    /// P0-3: the validity pool's floor (`armed.validity_floor_wei_per_gas`):
+    /// a bid under it is lifted to it, its band narrowed to where the tip
+    /// still pays, or the rung is not armed. With a cap under the floor,
+    /// nothing is armed at all, which is said once here.
+    #[must_use]
+    pub fn with_validity_floor(mut self, floor_wei_per_gas: u128) -> Self {
+        if floor_wei_per_gas > self.settings.max_priority_wei_per_gas {
+            tracing::warn!(
+                floor = floor_wei_per_gas,
+                cap = self.settings.max_priority_wei_per_gas,
+                "armed: the bid cap is under the validity floor: this engine arms nothing"
+            );
+        }
+        self.validity_floor = floor_wei_per_gas;
         self
     }
 
@@ -474,7 +494,13 @@ impl Engine {
                 let pair = [Arc::clone(&snapshot[&c.legs[0].pool]), Arc::clone(&snapshot[&c.legs[1].pool])];
                 let winners = (self.bids)(c.start, c.legs[0].pool, c.legs[1].pool);
                 // R41.2: each rung against the winners of gaps its size.
-                let inputs = BidInputs { winners: &winners.all, banded: Some(&winners), sample: self.contest.as_deref(), model: self.bid_model };
+                let inputs = BidInputs {
+                    winners: &winners.all,
+                    banded: Some(&winners),
+                    sample: self.contest.as_deref(),
+                    model: self.bid_model,
+                    floor_wei_per_gas: self.validity_floor,
+                };
                 // R37: priced in the cycle's own start token; a USDC cycle
                 // without a rate is priced at nothing.
                 let found: Vec<(Rung, Band, ArmBid)> = match px.for_cycle(c) {
@@ -639,12 +665,16 @@ pub struct BidInputs<'a> {
     pub banded: Option<&'a RouteWinners>,
     pub sample: Option<&'a ShareSample>,
     pub model: BidModel,
+    /// P0-3: the validity pool's floor (R54): no bid is sent under it
+    /// ([`crate::armed::bid::lift_to_floor`]). 0: none.
+    pub floor_wei_per_gas: u128,
 }
 
 impl<'a> BidInputs<'a> {
-    /// R36's inputs alone: the route's measured winners, `best_bid` sent.
+    /// R36's inputs alone: the route's measured winners, `best_bid` sent, no
+    /// floor.
     pub fn winners(winners: &'a [u128]) -> Self {
-        Self { winners, banded: None, sample: None, model: BidModel::BestBid }
+        Self { winners, banded: None, sample: None, model: BidModel::BestBid, floor_wei_per_gas: 0 }
     }
 
     /// R41.2: the winners a bid on `surplus_wei` is chosen against.
@@ -668,7 +698,11 @@ pub fn bid_and_band(
     let gas = rung.point.gas.expected.0;
     // R37: winners bid wei a gas, so the surplus is measured in wei.
     let surplus = px.in_wei(rung.point.surplus);
-    let bid = arm_bid(inputs.winners_at(surplus), inputs.sample, inputs.model, surplus, gas, s.max_priority_wei_per_gas);
+    let winners = inputs.winners_at(surplus);
+    let bid = arm_bid(winners, inputs.sample, inputs.model, surplus, gas, s.max_priority_wei_per_gas);
+    // P0-3: never under the validity pool's floor. A bid lifted to it
+    // narrows the band to where its tip still pays, or leaves none.
+    let bid = crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, s.max_priority_wei_per_gas)?;
     // And the band pays the tip in the cycle's start token.
     let tip = px.in_start(U256::from(bid.sent.per_gas).saturating_mul(U256::from(gas)));
     band_paying(cycle, pair, leg, rung, px, s.band_cap_bps, tip).map(|b| (b, bid))

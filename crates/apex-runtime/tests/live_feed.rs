@@ -59,6 +59,7 @@ fn book() -> PoolBook {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     };
     PoolBook::from_snapshots([snap], ReconstructionStatus::Verified)
 }
@@ -840,7 +841,7 @@ fn aero_book() -> PoolBook {
         reserve0: EU256::from(1_000u128 * 10u128.pow(18)),
         reserve1: EU256::from(2_500_000u128 * 10u128.pow(6)),
     };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     PoolBook::from_snapshots([cp::snapshot(&spec, loaded, B256::ZERO, 100)], ReconstructionStatus::Verified)
 }
 

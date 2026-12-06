@@ -11,6 +11,7 @@
 #   ops/host/remote.sh armed-sized   # the sized lane's summary: gate C (R40.1)
 #   ops/host/remote.sh live          # the last report's armed section: armed-live (R36)
 #   ops/host/remote.sh calibration   # the sized lane's realised evidence, gate and sender-days (P0-5)
+#   ops/host/remote.sh floor         # the validity pool's floor by day, from both live ledgers (P0-3)
 #
 # The host is the running instance tagged Name=apex-shadow. Override with
 # APEX_AWS_PROFILE, APEX_AWS_REGION or APEX_HOST_INSTANCE.
@@ -44,7 +45,8 @@ case "${1:-status}" in
   armed-sized) cmd='/opt/apex/bin/apex armed-eval --summary --dir /opt/apex/var/apex 2>/dev/null | python3 -c "import json,sys; s=json.load(sys.stdin); z=s.get(\"sized\") or {}; print(json.dumps({\"r39_own\": s.get(\"own\"), \"sized_own\": z.get(\"own\"), \"sized_days\": z.get(\"sized_days\"), \"sized_simulated\": z.get(\"simulated\"), \"sized_sim_agreed\": z.get(\"sim_agreed\"), \"sized_trigger_floor\": z.get(\"trigger_floor\")}, indent=1))" | head -400' ;;
   live) cmd='tail -1 /opt/apex/var/apex/shadow.report.jsonl | python3 -c "import json,sys; a=json.load(sys.stdin)[\"armed\"]; a.pop(\"engine\", None); print(json.dumps(a, indent=1))" | head -200' ;;
   calibration) cmd='f=/opt/apex/var/apex/armed-sized-calibration.json; [ -f "$f" ] || { echo "no $f: apex armed-eval writes it after a sized run with armed.sized.calibration set"; exit 0; }; /opt/apex/bin/apex armed-eval --calibration --file "$f" 2>/dev/null | python3 -c "import json,sys; c=json.load(sys.stdin); d={k: c.get(k) for k in (\"age_s\", \"live_ledger\", \"window_days\", \"grown\", \"groups\", \"gas_fit\")}; d[\"sender_days\"]=(c.get(\"sender_days\") or [])[-48:]; print(json.dumps(d, indent=1))" | head -400' ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  floor) cmd='cd /opt/apex && bin/apex armed-eval --floor 2>/dev/null | python3 -c "import json,sys; f=json.load(sys.stdin); print(json.dumps({k: (v or [])[-14:] if v is not None else None for k, v in f.items()}, indent=1))" | head -400' ;;
+  *) sed -n '2,17p' "$0"; exit 1 ;;
 esac
 
 params="$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["900"]}))' "$cmd")"

@@ -306,7 +306,7 @@ fn armed(mode: ArmedMode, targets: Option<&Path>) -> ArmedConfig {
         moves: None,
         executor2: None,
         eval_simulations_per_run: 2,
-        eval_validity_floor_wei_per_gas: 0,
+        validity_floor_wei_per_gas: 0,
         bid_model: Default::default(),
         sized: None,
     }
@@ -334,6 +334,7 @@ fn snapshot(addr: Address, venue: Venue) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 

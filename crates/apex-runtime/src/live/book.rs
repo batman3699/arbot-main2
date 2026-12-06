@@ -111,6 +111,13 @@ pub struct PoolSnapshot {
     /// no balances, no ladder — so a concentrated-liquidity path that missed the
     /// dispatch fails closed.
     pub reserves: Option<crate::live::cp::Reserves>,
+    /// An Aerodrome v2 pool's word in its factory's `customFee` mapping, read
+    /// with `state.fee_ppm` at the same block: 0 (the factory's volatile fee
+    /// applies), 420 (no fee) or the pool's own fee in basis points. Plan 4's
+    /// fee guard needs it to tell which word sets the fee
+    /// ([`crate::armed::predicate::aerodrome_fee`]). `None` for any other
+    /// pool, or one read before it was.
+    pub custom_fee: Option<u64>,
 }
 
 impl PoolSnapshot {
@@ -851,6 +858,7 @@ pub async fn v4_snapshot<S: apex_venues::cl_ticks::TickDataSource + ?Sized>(
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     })
 }
 
@@ -1003,6 +1011,7 @@ impl PoolBook {
                     dynamic_fee: None,
                     seq: 0,
                     reserves: None,
+                    custom_fee: None,
                 },
             );
         }
@@ -1184,7 +1193,8 @@ impl PoolBook {
 
     /// Re-read each constant-product pool's fee at `block` (R24): the
     /// factory's fee manager can set one per pool. Returns how many changed. A
-    /// pool whose fee does not decode keeps the one it has.
+    /// pool whose fee or `customFee` word does not decode keeps both it has,
+    /// so the two always come from one read (P0-1c).
     pub async fn refresh_cp_fees(&self, reads: &ChainReads, block: u64) -> Result<usize, ReadError> {
         let snap = self.snapshot();
         let targets: Vec<(Address, Address)> =
@@ -1192,16 +1202,23 @@ impl PoolBook {
         if targets.is_empty() {
             return Ok(0);
         }
-        let calls: Vec<(Address, Vec<u8>)> =
-            targets.iter().map(|(p, f)| (*f, abi::call_address_bool(selector::GET_FEE, *p, false))).collect();
+        let calls: Vec<(Address, Vec<u8>)> = targets
+            .iter()
+            .flat_map(|(p, f)| {
+                [(*f, abi::call_address_bool(selector::GET_FEE, *p, false)), (*f, abi::call_address(selector::CUSTOM_FEE, *p))]
+            })
+            .collect();
         let answers = reads.multicall(&calls, block).await?;
         Ok(self.write(|map, w, status| {
             let mut changed = 0;
-            for ((pool, _), a) in targets.iter().zip(answers) {
-                let Some(fee) = a.as_deref().and_then(crate::live::cp::fee_ppm_from) else { continue };
-                let Some(old) = map.get(pool).filter(|o| o.state.fee_ppm != fee) else { continue };
+            for ((pool, _), a) in targets.iter().zip(answers.chunks(2)) {
+                let fee = a.first().and_then(|a| a.as_deref()).and_then(crate::live::cp::fee_ppm_from);
+                let custom = a.get(1).and_then(|a| a.as_deref()).and_then(crate::live::cp::custom_fee_from);
+                let (Some(fee), Some(custom)) = (fee, custom) else { continue };
+                let Some(old) = map.get(pool).filter(|o| o.state.fee_ppm != fee || o.custom_fee != Some(custom)) else { continue };
                 let mut next = (**old).clone();
                 next.state.fee_ppm = fee;
+                next.custom_fee = Some(custom);
                 next.seq = w.seq;
                 map.insert(*pool, Arc::new(next));
                 changed += 1;

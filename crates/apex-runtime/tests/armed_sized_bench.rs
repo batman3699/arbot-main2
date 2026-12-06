@@ -69,6 +69,7 @@ fn pool(n: u8, venue: Venue, tick: i32, fee_ppm: u32, ticks: usize) -> PoolSnaps
         dynamic_fee: None,
         seq: 1,
         reserves: None,
+        custom_fee: None,
     }
 }
 

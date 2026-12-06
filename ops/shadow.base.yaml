@@ -173,8 +173,11 @@ armed:
   # lowest bid first, without a word to the sender. The least tip R39's sends
   # never met "txpool is full" at rose from 0.07 gwei (11-13..16) to 0.1
   # (11-17..19) and 0.2 (11-20..21). A bid under this is judged never to
-  # land. Measure it again before trusting a verdict near it.
-  eval_validity_floor_wei_per_gas: 200000000   # 0.2 gwei
+  # land. Measure it again before trusting a verdict near it. P0-3: renamed
+  # from eval_validity_floor_wei_per_gas (still read): both engines now lift
+  # a bid under it to it, or arm nothing, and the live worker sends nothing
+  # under it (ops/canary.base.yaml).
+  validity_floor_wei_per_gas: 200000000   # 0.2 gwei
 
 executor:
   # R29: the lean executor, deployed 2026-10-19 by the owner with

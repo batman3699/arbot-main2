@@ -158,7 +158,10 @@ pub fn lean3_hop(leg: &Leg, spacing: i32, cross_gas: u64) -> Result<apex_exec::l
 /// P0-1: a hop as `LeanExecutor4` runs it. `pool` is the leg's pool in the
 /// book: its tick spacing, and two fees plan 4 carries that plan 3 read on
 /// chain. An Aerodrome v2 pool's is the book's, the factory's in basis points
-/// times 100, which is exact. A hooked Slipstream pool's is what the block's
+/// times 100, which is exact when read. The pool charges the factory's at
+/// execution, and one raised past the plan's fails its k check, so a sized
+/// arm is held to it ([`crate::armed::predicate::aerodrome_fee`]). A hooked
+/// Slipstream pool's is what the block's
 /// first swap on it would pay at its tick ([`DynamicFee::first_in_block`]):
 /// the executor uses it only when the pool has not swapped in the block, and
 /// reads the hook's cache when it has. A pool the hook charges nothing is

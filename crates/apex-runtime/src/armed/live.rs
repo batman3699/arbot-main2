@@ -143,6 +143,11 @@ pub struct LivePolicy {
     pub reserve: super::sized::Reserve,
     /// P0-5: the sized lane's gate. None: R39's lane, which has none.
     pub calibration: Option<CalibrationGate>,
+    /// P0-3: the validity pool's floor (`armed.validity_floor_wei_per_gas`):
+    /// an arm whose priority is under it is skipped as `floor`. The pool
+    /// evicts it without a word (R54), so it would hold its sender for
+    /// nothing. 0: none.
+    pub validity_floor_wei_per_gas: u128,
 }
 
 /// P0-5: the calibration file the worker gates the sized lane's senders on,
@@ -727,6 +732,11 @@ impl ArmedLive {
         let nonce = self.inner().nonces[&sender];
         let cap = spike.map_or(self.policy.max_priority_wei_per_gas, |t| t.cap_wei_per_gas);
         let priority = read.bid.min(cap);
+        // P0-3: the engines lift their bids to the floor; this is the last
+        // word, for an arm made before it rose or under a lower cap here.
+        if priority < self.policy.validity_floor_wei_per_gas {
+            return self.skip(arm.arm_id, sender, "floor", now_ms);
+        }
         let max_fee = base_fee_wei.saturating_mul(2).saturating_add(priority);
         // R43: the gas a pending arm holds of the day's budget. A fixed-size
         // arm can spend its whole limit on a trade that does not pay. A spike

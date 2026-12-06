@@ -184,6 +184,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 1,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -1094,4 +1095,140 @@ fn a_hooked_trigger_is_priced_cached_and_its_plan_and_limit_are_not() {
     assert_eq!(by_trigger.len(), 2, "arms on both triggers");
     let limits: BTreeSet<u64> = by_trigger.values().flatten().copied().collect();
     assert_eq!(limits.len(), 1, "one limit for the pair, whichever pool triggers: {limits:?}");
+}
+
+// ------------------------------------------------------------- P0-3: the validity floor
+
+/// P0-3: the validity floor lifts the ordinary arms' bids to it and leaves
+/// the spike arms where they were. The spike tiers are anchored on the
+/// ordinary points at the rules' own bids, so even an ordinary cap under the
+/// floor, which leaves no ordinary arm, moves no spike arm.
+#[test]
+fn the_validity_floor_lifts_ordinary_bids_and_moves_no_spike_arm() {
+    let floor = 1_000_000u128;
+    let spikes = |v: &[&apex_runtime::armed::lines::Arm]| {
+        v.iter().filter(|a| a.rung >= SPIKE_TIER_BASE).map(|a| (a.route_hash.clone(), a.trigger_leg, a.step, a.bid_wei_per_gas.clone())).collect::<BTreeSet<_>>()
+    };
+    let (bare, snap) = engine_with(6, vec![tier(2)], Reserve::WorstCase);
+    let bare_lines = bare.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let before = arms(&bare_lines);
+    assert!(before.iter().any(|a| a.rung < SPIKE_TIER_BASE && a.bid_wei_per_gas == "0"), "no winners: ordinary arms bid nothing");
+    assert_eq!(spikes(&before).len(), 2);
+
+    let (floored, _) = engine_with(6, vec![tier(2)], Reserve::WorstCase);
+    let floored_lines = floored.with_validity_floor(floor).tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let after = arms(&floored_lines);
+    assert_eq!(spikes(&after), spikes(&before), "the spike arms are unmoved");
+    let ordinary: Vec<_> = after.iter().filter(|a| a.rung < SPIKE_TIER_BASE).collect();
+    assert!(!ordinary.is_empty(), "the fixture pays the floor's tip");
+    for a in &ordinary {
+        assert_eq!(a.bid_wei_per_gas, floor.to_string());
+        assert_eq!(a.bid_model.as_deref(), Some("validity_floor"));
+    }
+
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut s = sized_settings(6, vec![tier(2)], Reserve::WorstCase);
+    s.max_priority_wei_per_gas = floor - 1;
+    let capped = SizedEngine::new(cycles, s, BTreeSet::new()).with_validity_floor(floor);
+    let capped_lines = capped.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let capped_arms = arms(&capped_lines);
+    assert!(capped_arms.iter().all(|a| a.rung >= SPIKE_TIER_BASE), "an ordinary cap under the floor: no ordinary arm");
+    assert_eq!(spikes(&capped_arms), spikes(&before), "and the same spike arms");
+}
+
+// ------------------------------------------------------------- P0-1c: Aerodrome's fee in plan 4
+
+mod aerodrome_fee {
+    use super::*;
+    use apex_runtime::armed::lines::Word;
+    use apex_runtime::armed::predicate::{aerodrome_custom_fee_slot, Op, Predicate};
+    use apex_runtime::live::cp::{self, Loaded, Reserves};
+
+    const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
+    const FUNDS: u128 = 10_000_000_000_000_000;
+
+    /// WETH/USDC on Uniswap v3 and Aerodrome v2 at one price, Aerodrome at
+    /// 0.3%: its `customFee` word as given, `None` for not read.
+    fn aero_book(custom_fee: Option<u64>, seq: u64) -> BTreeMap<Address, Arc<PoolSnapshot>> {
+        let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
+        // Uniswap's price at tick −197,350.
+        let reserves = Reserves { reserve0: U256::from(1_823_383_892_520_317_644_689u128), reserve1: U256::from(4_903_486_964_987u128) };
+        let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: custom_fee.unwrap_or(0) };
+        let mut aero = cp::snapshot(&spec, loaded, Default::default(), 100);
+        (aero.custom_fee, aero.seq) = (custom_fee, seq);
+        [pool(UNI, Venue::UniswapV3, -197_350, 500), aero].into_iter().map(|p| (p.spec.pool, Arc::new(p))).collect()
+    }
+
+    fn engine(snap: &BTreeMap<Address, Arc<PoolSnapshot>>, executor4: bool) -> SizedEngine {
+        let (_, cycles) = frontier::build(ChainId(8453), WETH, snap);
+        let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+        settings.executor4 = executor4.then_some(EXECUTOR4);
+        SizedEngine::new(cycles, settings, BTreeSet::new())
+    }
+
+    fn on_factory(a: &apex_runtime::armed::lines::Arm) -> Vec<Predicate> {
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        a.predicates.iter().filter(|p| matches!(p, Predicate::Storage { address, .. } if *address == factory)).cloned().collect()
+    }
+
+    /// P0-1c: a plan 4 arm through an Aerodrome v2 pool carries the pool's
+    /// fee and is held to it, by the factory's words as they stood, which it
+    /// records as start words for the evaluator. Plan 3, which reads the fee
+    /// at execution, carries no such predicate; and under plan 4 a pool whose
+    /// word was not read is not armed.
+    #[test]
+    fn a_plan4_arm_through_aerodrome_is_held_to_the_fee_it_carries() {
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        let slot = format!("{:#x}", aerodrome_custom_fee_slot(AERO));
+        let zero = format!("{:#x}", U256::zero());
+        let snap = aero_book(Some(0), 1);
+        let armed = engine(&snap, true).tick(&snap, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let armed = arms(&armed);
+        assert!(!armed.is_empty(), "the pair arms");
+        for a in &armed {
+            assert_eq!(a.executor, Some(EXECUTOR4));
+            assert_eq!(
+                on_factory(a),
+                vec![
+                    Predicate::Storage { address: factory.clone(), slot: slot.clone(), mask: None, op: Op::AtMost, value: zero.clone() },
+                    Predicate::Storage { address: factory.clone(), slot: "0x2".into(), mask: None, op: Op::AtMost, value: "0x1e".into() },
+                ],
+                "the word 0, and the volatile fee at most the plan's 30 bps"
+            );
+            assert!(a.start_words.contains(&Word { address: factory.clone(), slot: slot.clone(), value: zero.clone() }));
+            assert!(a.start_words.contains(&Word { address: factory.clone(), slot: "0x2".into(), value: "0x1e".into() }));
+            assert!(matches!(a.predicates.last(), Some(Predicate::BlockNumber { op: Op::AtMost, .. })), "the bound stays last");
+        }
+        let three = engine(&snap, false).tick(&snap, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let three = arms(&three);
+        assert!(!three.is_empty() && three.iter().all(|a| a.executor == Some(EXECUTOR3) && on_factory(a).is_empty()));
+        let unread = aero_book(None, 1);
+        assert!(arms(&engine(&unread, true).tick(&unread, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000)).is_empty());
+    }
+
+    /// P0-1c: a renewal keeps an arm's predicates, so a change to the fee's
+    /// words is a new arm, even one that leaves the threshold, band and bid
+    /// where they were: the fee manager setting the pool its own fee, equal
+    /// to the volatile fee it paid.
+    #[test]
+    fn a_changed_fee_word_makes_a_new_arm_where_a_renewal_would_keep_a_false_guard() {
+        let (before, after) = (aero_book(Some(0), 1), aero_book(Some(30), 2));
+        let e = engine(&before, true);
+        let first = e.tick(&before, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let n = arms(&first).len();
+        assert!(n > 0);
+        let again = e.tick(&before, 1_051, 300_000, &px(), 11_000_000_000, FUNDS, 1_500_000_000);
+        assert!(arms(&again).is_empty(), "nothing changed: renewals");
+        assert_eq!(again.iter().filter(|l| matches!(l, ArmedLine::Renew { .. })).count(), n);
+        let changed = e.tick(&after, 1_102, 300_000, &px(), 21_000_000_000, FUNDS, 1_500_000_000);
+        let rearmed = arms(&changed);
+        assert_eq!(rearmed.len(), n, "every arm made again, none renewed");
+        assert!(!changed.iter().any(|l| matches!(l, ArmedLine::Renew { .. })));
+        let slot = format!("{:#x}", aerodrome_custom_fee_slot(AERO));
+        for a in &rearmed {
+            let guard = on_factory(a);
+            assert_eq!(guard.len(), 2);
+            assert!(guard.iter().all(|p| matches!(p, Predicate::Storage { slot: s, .. } if *s == slot)), "its own fee: the word alone");
+        }
+    }
 }

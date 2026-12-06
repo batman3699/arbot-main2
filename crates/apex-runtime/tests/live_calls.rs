@@ -61,6 +61,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32, spacing: i32) -> P
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -129,7 +130,7 @@ fn aero(r1: u128) -> PoolSnapshot {
         reserve1: ethers_core::types::U256::from(r1),
     };
     let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     cp::snapshot(&spec, loaded, B256::ZERO, 100)
 }
 

@@ -59,6 +59,7 @@ fn book() -> PoolBook {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     };
     PoolBook::from_snapshots([snap], ReconstructionStatus::Verified)
 }

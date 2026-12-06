@@ -216,6 +216,7 @@ fn policy(budget_wei: u128, cap: u128) -> LivePolicy {
         senders: Senders::default(),
         reserve: Reserve::WorstCase,
         calibration: None,
+        validity_floor_wei_per_gas: 0,
     }
 }
 
@@ -552,6 +553,28 @@ async fn an_arm_over_the_size_cap_is_skipped() {
     f.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 0, 1_000_000, 600_000)))], 0, NOW).await;
     assert!(f.script.sent.lock().unwrap().is_empty());
     assert_eq!(skipped(&f.ledger), vec!["size".to_string()]);
+}
+
+/// P0-3: an arm whose priority is under the validity pool's floor is skipped
+/// as `floor`: the pool would evict it unseen. One at the floor is sent, and
+/// so is one whose bid is over it but capped under it by the lane: the
+/// priority sent is what is held to the floor.
+#[tokio::test]
+async fn an_arm_under_the_validity_floor_is_skipped() {
+    let floor = 200_000_000u128;
+    let f = fixture(LivePolicy { validity_floor_wei_per_gas: floor, ..policy(ETH, u128::MAX) }, vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 0, floor - 1, 600_000)))], 0, NOW).await;
+    assert!(f.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&f.ledger), vec!["floor".to_string()]);
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(arm(2, 1, floor, 600_000)))], 0, NOW).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "at the floor, sent");
+
+    let capped = fixture(LivePolicy { validity_floor_wei_per_gas: floor, ..policy(ETH, floor - 1) }, vec![], vec![]);
+    start(&capped).await;
+    capped.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 0, 10 * floor, 600_000)))], 0, NOW).await;
+    assert!(capped.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&capped.ledger), vec!["floor".to_string()], "capped under the floor");
 }
 
 /// 700k gas at 1 gwei: 0.0007 ETH at worst, which the sender pays and still

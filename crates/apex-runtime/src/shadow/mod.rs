@@ -859,7 +859,9 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         .with_rank(Arc::new(move |c| ranked.as_ref().map_or(0.0, |t| t.usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
                         // R49: and wait on the pool its trades began on.
                         .with_trigger_usd(Arc::new(move |c| split.as_ref().and_then(|t| t.trigger_usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
-                        .with_contest(contest.clone(), config.armed.bid_model);
+                        .with_contest(contest.clone(), config.armed.bid_model)
+                        // P0-3: no bid under the validity pool's floor.
+                        .with_validity_floor(config.armed.validity_floor_wei_per_gas);
                     if let Some(path) = &config.armed.moves {
                         if let Ok(snap) = crate::armed::moves::MovesSnapshot::load(path) {
                             let _ = engine.restore_moves(&snap);
@@ -891,7 +893,9 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
         let t = targets.clone();
         Arc::new(move |start, start_in, other| t.as_ref().map_or_else(Default::default, |t| t.winners_for(start, start_in, other)))
     })
-    .with_contest(contest, config.armed.bid_model));
+    .with_contest(contest, config.armed.bid_model)
+    // P0-3: no bid under the validity pool's floor.
+    .with_validity_floor(config.armed.validity_floor_wei_per_gas));
     // R36: the move statistics an earlier run saved (or a seed wrote), so the
     // ranking does not begin again at every restart.
     if let Some(path) = &config.armed.moves {
@@ -1356,6 +1360,8 @@ async fn boot_armed_live(
         reserve,
         // P0-5: and its gate.
         calibration,
+        // P0-3: nothing is sent under the validity pool's floor.
+        validity_floor_wei_per_gas: a.validity_floor_wei_per_gas,
     };
     let chain = Arc::new(crate::armed::live_chain::RpcChain::new(Arc::clone(rpc)));
     let worker = ArmedLive::new(keys, chain, Arc::new(submit), ledger, records, policy, executor, recipient, config.chain_id);

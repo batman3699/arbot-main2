@@ -374,6 +374,44 @@ async fn armed_eval() -> ExitCode {
             }
         };
     }
+    // P0-3: the validity pool's floor, as each live ledger's answers say it
+    // was, a UTC day at a time.
+    if args.first().map(String::as_str) == Some("--floor") {
+        let ledgers: Vec<String> = match args.as_slice() {
+            [_] => vec!["var/armed/armed-live.jsonl".into(), "var/armed/armed-live-sized.jsonl".into()],
+            [_, rest @ ..] if rest.len() % 2 == 0 && rest.chunks(2).all(|p| p[0] == "--ledger") => rest.chunks(2).map(|p| p[1].clone()).collect(),
+            _ => {
+                error!("usage: apex armed-eval --floor [--ledger PATH]...");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut out = serde_json::Map::new();
+        for path in &ledgers {
+            match apex_runtime::armed::live_ledger::read_only(std::path::Path::new(path)) {
+                Ok(Some(records)) => {
+                    let days = apex_runtime::armed::live_ledger::floor_days(&records);
+                    out.insert(path.clone(), serde_json::to_value(days).unwrap_or_default());
+                }
+                Ok(None) => {
+                    out.insert(path.clone(), serde_json::Value::Null);
+                }
+                Err(e) => {
+                    error!(error = %e, path, "a live ledger did not read");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return match serde_json::to_string_pretty(&out) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "the floor report did not serialize");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("--calibration") {
         let file = match args.as_slice() {
             [_] => DEFAULT_CALIBRATION_FILE.to_string(),
@@ -408,7 +446,7 @@ async fn armed_eval() -> ExitCode {
         [] => DEFAULT_SHADOW_CONFIG.to_string(),
         [flag, path] if flag == "--config" => path.clone(),
         _ => {
-            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --calibration [--file PATH] | apex armed-eval --summary [--dir DIR]");
+            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --calibration [--file PATH] | apex armed-eval --floor [--ledger PATH]... | apex armed-eval --summary [--dir DIR]");
             return ExitCode::FAILURE;
         }
     };
@@ -603,7 +641,7 @@ async fn validity_probe() -> ExitCode {
     };
     let chain = apex_runtime::armed::live_chain::RpcChain::new(rpc.clone());
     info!(sender = %key.address(), endpoint = submit.label(), "the validity probe starts");
-    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit };
+    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit, floor_wei_per_gas: c.armed.validity_floor_wei_per_gas };
     let all = probe
         .run(|a| match serde_json::to_string(a) {
             Ok(line) => println!("{line}"),

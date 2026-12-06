@@ -105,6 +105,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -340,4 +341,59 @@ fn the_engine_asks_each_cycle_s_winners_in_its_start_token() {
     let asked = asked.lock().unwrap().clone();
     let routes: BTreeSet<_> = cycles.values().map(|c| (c.start, c.legs[0].pool, c.legs[1].pool)).collect();
     assert_eq!(asked, routes, "every cycle asked once each, in its own start token");
+}
+
+// ------------------------------------------------------------- P0-3: the validity floor
+
+use apex_runtime::armed::bid::{lift_to_floor, ArmBid, BidChoice};
+
+/// P0-3: a bid under the validity pool's floor is lifted to it, its chance
+/// read off the winners as a tier share's is; a bid at or over it, or a floor
+/// of 0, is unchanged; a cap under the floor leaves no bid at all.
+#[test]
+fn a_bid_under_the_validity_floor_is_lifted_to_it() {
+    let winners = [1_000_000u128, 100_000_000, 300_000_000, 900_000_000];
+    let low = ArmBid { sent: Bid { per_gas: 1_000_001, p_win: 0.25 }, alt: Some(Bid { per_gas: 5, p_win: 0.0 }), choice: BidChoice::BestBid };
+    let lifted = lift_to_floor(low, &winners, 200_000_000, 20_000_000_000).unwrap();
+    assert_eq!(lifted.sent.per_gas, 200_000_000);
+    assert_eq!(lifted.sent.p_win, 0.5, "it outbids the two winners under the floor");
+    assert_eq!(lifted.choice, BidChoice::Floor);
+    assert_eq!(lifted.choice.label(), "validity_floor");
+    assert_eq!(lifted.alt, low.alt, "the other rule's bid still rides along");
+    let at = ArmBid { sent: Bid { per_gas: 200_000_000, p_win: 0.5 }, ..low };
+    assert_eq!(lift_to_floor(at, &winners, 200_000_000, 20_000_000_000), Some(at), "at the floor: unchanged");
+    assert_eq!(lift_to_floor(low, &winners, 0, 20_000_000_000), Some(low), "no floor: unchanged");
+    assert_eq!(lift_to_floor(low, &winners, 200_000_000, 199_999_999), None, "a cap under the floor: nothing is held");
+    let unmeasured = ArmBid { sent: Bid { per_gas: 0, p_win: 1.0 }, alt: None, choice: BidChoice::BestBid };
+    assert_eq!(lift_to_floor(unmeasured, &[], 200_000_000, u128::MAX).unwrap().sent.p_win, 1.0, "nobody measured, as R36 ranks it");
+}
+
+/// P0-3: R39's engine under the validity floor: every arm bids at least the
+/// floor, some lifted to it with their bands narrowed to pay its tip, and a
+/// cap under the floor arms nothing.
+#[test]
+fn r39_never_arms_under_the_validity_floor() {
+    let snap = snap();
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    // Between the 10,000,001 the fixture's arms bid (just over the third
+    // winner) and their 20,000,000 cap.
+    let floor = 15_000_000u128;
+    let arms = |cap: u128, floor: u128| -> Vec<_> {
+        Engine::new(cycles.clone(), settings(cap), BTreeSet::new())
+            .with_bids(Arc::new(|_, _, _| RouteWinners::unbanded(BIDS.to_vec())))
+            .with_validity_floor(floor)
+            .tick(&snap, 1_000, 5_000_000, &px(), 1)
+            .into_iter()
+            .filter_map(|l| if let ArmedLine::Arm(a) = l { Some(a) } else { None })
+            .collect()
+    };
+    let bare = arms(20_000_000, 0);
+    assert!(bare.iter().any(|a| a.bid_wei_per_gas.parse::<u128>().unwrap() < floor), "the fixture bids under the floor without one");
+    let floored = arms(20_000_000, floor);
+    assert!(!floored.is_empty(), "the fixture's surplus pays the floor's tip");
+    for a in &floored {
+        assert!(a.bid_wei_per_gas.parse::<u128>().unwrap() >= floor, "under the floor: {}", a.bid_wei_per_gas);
+    }
+    assert!(floored.iter().any(|a| a.bid_model.as_deref() == Some("validity_floor")), "some bid was lifted");
+    assert!(arms(floor - 1, floor).is_empty(), "a cap under the floor arms nothing");
 }

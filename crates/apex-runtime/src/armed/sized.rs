@@ -19,8 +19,9 @@
 //!   floored at [`P_WIN_FLOOR`], and of the move at [`P_MOVE_FLOOR`], so an
 //!   unmeasured route ranks last instead of being left out. An arm costs
 //!   nothing unless it pays, and routes never armed were 54% of the gap.
-//! - **The fingerprint** is the threshold, the band and the bid. Size is the
-//!   executor's, so a pool's liquidity moving doesn't re-arm.
+//! - **The fingerprint** is the threshold, the band and the bid, and an
+//!   Aerodrome v2 pool's fee words (P0-1c). Size is the executor's, so a
+//!   pool's liquidity moving doesn't re-arm.
 
 use super::bid::{BidModel, ShareSample};
 use super::engine::{position, words_of, BidInputs, EngineStats, RouteBids};
@@ -404,6 +405,8 @@ pub struct SizedEngine {
     trigger_usd: TriggerSplit,
     contest: Option<Arc<ShareSample>>,
     bid_model: BidModel,
+    /// P0-3: the validity pool's floor; no bid is sent under it.
+    validity_floor: u128,
     settings: SizedSettings,
     unarmable: BTreeSet<Address>,
     state: Mutex<State>,
@@ -434,6 +437,7 @@ impl SizedEngine {
             trigger_usd: Arc::new(|_| None),
             contest: None,
             bid_model: BidModel::BestBid,
+            validity_floor: 0,
             settings,
             unarmable,
             state: Mutex::new(state),
@@ -473,6 +477,26 @@ impl SizedEngine {
     pub fn with_contest(mut self, contest: Option<Arc<ShareSample>>, model: BidModel) -> Self {
         self.contest = contest;
         self.bid_model = model;
+        self
+    }
+
+    /// P0-3: the validity pool's floor (`armed.validity_floor_wei_per_gas`):
+    /// a point's bid under it is lifted to it, and its threshold moves out to
+    /// where that bid still pays at the band's adverse edge, or the point is
+    /// not armed. A tier whose cap is under the floor arms nothing, which is
+    /// said once here.
+    #[must_use]
+    pub fn with_validity_floor(mut self, floor_wei_per_gas: u128) -> Self {
+        let s = &self.settings;
+        if floor_wei_per_gas > s.max_priority_wei_per_gas {
+            tracing::warn!(floor = floor_wei_per_gas, cap = s.max_priority_wei_per_gas, "armed sized: the ordinary tiers' cap is under the validity floor: they arm nothing");
+        }
+        for (k, t) in s.tiers.iter().enumerate() {
+            if floor_wei_per_gas > t.cap_wei_per_gas {
+                tracing::warn!(tier = k, floor = floor_wei_per_gas, cap = t.cap_wei_per_gas, "armed sized: a spike tier's cap is under the validity floor: it arms nothing");
+            }
+        }
+        self.validity_floor = floor_wei_per_gas;
         self
     }
 
@@ -600,13 +624,30 @@ impl SizedEngine {
         let pxc = px.for_cycle(c)?;
         let (terms, lender) = self.terms_for(c, usize::from(leg), [&pair[0], &pair[1]], &pxc, l1_upper_wei, self.settings.max_size(c.start));
         let winners = (self.bids)(c.start, c.legs[0].pool, c.legs[1].pool);
-        let inputs = BidInputs { winners: &winners.all, banded: Some(&winners), sample: self.contest.as_deref(), model: self.bid_model };
+        let inputs = BidInputs {
+            winners: &winners.all,
+            banded: Some(&winners),
+            sample: self.contest.as_deref(),
+            model: self.bid_model,
+            floor_wei_per_gas: self.validity_floor,
+        };
         let cap = self.settings.max_priority_wei_per_gas;
         let l = usize::from(leg);
-        let at5 = sized_points(c, &pair, l, &pxc, &terms, BAND_WIDTHS[0], self.settings.tier2_multiple, &inputs, cap);
+        // P0-3: the band is chosen, and the spike tiers anchored, on the
+        // ordinary points at the rules' own bids, as before the floor: a floor
+        // that moves or removes an ordinary point moves no spike tier. The
+        // ordinary points armed are then priced at the floor.
+        let bare = BidInputs { floor_wei_per_gas: 0, ..inputs };
+        let at5 = sized_points(c, &pair, l, &pxc, &terms, BAND_WIDTHS[0], self.settings.tier2_multiple, &bare, cap);
         let band = at5.first().map_or(BAND_WIDTHS[0], |p| self.band_for(moves, c, l, p.step));
-        let mut points =
-            if band == BAND_WIDTHS[0] { at5 } else { sized_points(c, &pair, l, &pxc, &terms, band, self.settings.tier2_multiple, &inputs, cap) };
+        let anchors =
+            if band == BAND_WIDTHS[0] { at5 } else { sized_points(c, &pair, l, &pxc, &terms, band, self.settings.tier2_multiple, &bare, cap) };
+        let mut from = anchors.last().map(|p| p.step);
+        let mut points = if inputs.floor_wei_per_gas == 0 {
+            anchors
+        } else {
+            sized_points(c, &pair, l, &pxc, &terms, band, self.settings.tier2_multiple, &inputs, cap)
+        };
         // R43: each spike tier past the points before it, on its own terms. A
         // slot no ordinary move pays has no spike arm either.
         let mut spike = Vec::with_capacity(self.settings.tiers.len());
@@ -620,9 +661,12 @@ impl SizedEngine {
             let mut plan = self.terms_for(c, l, [&pair[0], &pair[1]], &pxc, l1_upper_wei, max);
             // R57.3: and its own steps.
             plan.0.max_steps = tier.max_steps;
-            if let Some(from) = points.last().map(|p| p.step) {
+            if let Some(after) = from {
                 let number = SPIKE_TIER_BASE.saturating_add(u8::try_from(k).unwrap_or(u8::MAX));
-                points.extend(spike_point(c, &pair, l, &pxc, &plan.0, band, number, tier, from, &inputs, &chance));
+                if let Some(p) = spike_point(c, &pair, l, &pxc, &plan.0, band, number, tier, after, &inputs, &chance) {
+                    from = Some(p.step);
+                    points.push(p);
+                }
             }
             spike.push(plan);
         }
@@ -776,8 +820,18 @@ impl SizedEngine {
             let c = &self.cycles[&id];
             let Some(p) = st.priced.get(&(id, leg)) else { continue };
             let Some(point) = p.points.iter().find(|x| x.tier == tier) else { continue };
+            // P0-1c: and the Aerodrome v2 fees the plan carries, which plan
+            // 4's predicates hold it to: a renewal keeps an arm's predicates,
+            // so a changed fee makes a new arm.
+            let fees: String = c
+                .legs
+                .iter()
+                .filter(|l| l.venue == crate::live::inventory::Venue::AerodromeV2)
+                .filter_map(|l| snapshot.get(&l.pool))
+                .map(|q| format!(":{}/{:?}", q.state.fee_ppm, q.custom_fee))
+                .collect();
             let fingerprint = format!(
-                "{}:{}:{:#x}:{:#x}:{}",
+                "{}:{}:{:#x}:{:#x}:{}{fees}",
                 point.tier,
                 point.step,
                 point.edges[0].state.sqrt_price_x96,
@@ -978,10 +1032,23 @@ impl SizedEngine {
         // R58: the other pool bounded on the side that closes the gap alone,
         // as `adverse_edge` prices it: the executor sizes at execution.
         predicates.extend(predicate::adverse_band(other_pool, &point.edges, !trigger_up(c, o), s.liquidity_floor_bps)?);
-        predicates.push(predicate::expiry(to_block));
         let deadline = now_ns / 1_000_000_000 + s.window_s + 1;
         let pxc = px.for_cycle(c)?;
         let call = sized_call(c, snapshot, terms, s.executor(), s.chain_id, deadline, plan_lender, &px.gas).ok()?;
+        let mut start_words = [words_of(trigger_pool), words_of(other_pool)].concat();
+        // P0-1c: plan 4 carries each Aerodrome v2 pool's fee, and the arm
+        // holds only while the factory charges no more: a raised fee would
+        // revert at the pool's k check. A pool whose word was not read is not
+        // armed.
+        if matches!(call.plan(), apex_exec::call::CallPlan::Lean4(_)) {
+            for leg in c.legs.iter().filter(|l| l.venue == crate::live::inventory::Venue::AerodromeV2) {
+                let pool = snapshot.get(&leg.pool)?;
+                let (guard, words) = predicate::aerodrome_fee(leg.pool, pool.custom_fee?, pool.state.fee_ppm);
+                predicates.extend(guard);
+                start_words.extend(words);
+            }
+        }
+        predicates.push(predicate::expiry(to_block));
         let lender = match call.plan() {
             // P0-1: hop 0's pool pays first; nothing is borrowed.
             apex_exec::call::CallPlan::Lean4(_) => "none",
@@ -1010,7 +1077,7 @@ impl SizedEngine {
             pools: [format!("{:#x}", c.legs[0].pool), format!("{:#x}", c.legs[1].pool)],
             venues: [format!("{:?}", c.legs[0].venue), format!("{:?}", c.legs[1].venue)],
             predicates,
-            start_words: [words_of(trigger_pool), words_of(other_pool)].concat(),
+            start_words,
             start_ticks,
             size_wei: size.to_string(),
             mid: "0".into(),
@@ -1097,6 +1164,7 @@ mod tests {
             dynamic_fee: None,
             seq: 1,
             reserves: None,
+            custom_fee: None,
         }
     }
 

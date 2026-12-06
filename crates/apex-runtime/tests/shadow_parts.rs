@@ -671,8 +671,9 @@ fn the_shipped_config_parses() {
     assert_eq!(c.policy.max_cost_confidence_bps, 10_000);
     // R31: the shadow bids as the canary does.
     assert_eq!(c.policy.rival_bids, std::path::PathBuf::from("ops/rival-bids.base.json"));
-    // R54: the evaluator holds bids to the validity pool's floor of 11-20..21.
-    assert_eq!(c.armed.eval_validity_floor_wei_per_gas, 200_000_000);
+    // R54: the evaluator holds bids to the validity pool's floor of 11-20..21;
+    // P0-3: and the engines and the live worker with it, under its new name.
+    assert_eq!(c.armed.validity_floor_wei_per_gas, 200_000_000);
     // R20: the shadow prices the deep pools the census's 500 ppm left out.
     // R30 (operator, 2026-10-20): a $50k floor on the refreshed inventories.
     assert_eq!(
@@ -1186,6 +1187,8 @@ fn the_sized_section_loads_and_its_checks_hold() {
     for bad in ["0", "10001"] {
         refused(with(&format!("{sized}    trigger_liquidity_floor_bps: {bad}\n")), "armed.sized.trigger_liquidity_floor_bps: 1-10000");
     }
+    // P1-4: no limiter reads it yet, so no value but 0 is taken.
+    refused(with(&format!("{sized}    send_rate_per_s: 10\n")), "armed.sized.send_rate_per_s: 0");
     let both = with(&sized.replace("mode: shadow", "mode: live")).replace("  mode: shadow\n  ledger: var/a.jsonl", "  mode: live\n  ledger: var/a.jsonl");
     refused(both, "both live");
     refused(with(&sized.replace("mode: shadow", "mode: live")), "never `apex shadow`");
@@ -1449,4 +1452,18 @@ fn each_lane_is_judged_past_its_own_cursor() {
     assert_eq!(both.len(), 2);
     assert_eq!((both[1].ledger.to_str(), both[1].verdicts.to_str(), both[1].cursor), (Some("var/s.jsonl"), Some("var/sv.jsonl"), "armed-eval-sized.cursor"));
     assert_ne!(both[0].cursor, both[1].cursor);
+}
+
+/// P0-3: the validity floor's key is `armed.validity_floor_wei_per_gas`; a
+/// file written before the rename, with `eval_validity_floor_wei_per_gas`, is
+/// read the same, and one naming both is refused rather than guessed at.
+#[test]
+fn the_validity_floor_is_read_under_either_name() {
+    let var = "APEX_SECRET_SHADOW_TEST_FLOOR";
+    let with = |line: &str| yaml(var, "var/apex/shadow.journal").replace("  block_time_ms: 2000\n", &format!("  block_time_ms: 2000\n{line}"));
+    let floor = |text: String| ShadowConfig::from_yaml_str(&text, &env(var, SECRET)).map(|c| c.armed.validity_floor_wei_per_gas);
+    assert_eq!(floor(with("")).unwrap(), 0, "none set: no floor");
+    assert_eq!(floor(with("  validity_floor_wei_per_gas: 200000000\n")).unwrap(), 200_000_000);
+    assert_eq!(floor(with("  eval_validity_floor_wei_per_gas: 200000000\n")).unwrap(), 200_000_000, "the old name");
+    assert!(floor(with("  validity_floor_wei_per_gas: 1\n  eval_validity_floor_wei_per_gas: 2\n")).is_err(), "both names");
 }

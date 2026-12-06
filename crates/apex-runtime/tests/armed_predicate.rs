@@ -39,6 +39,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -134,7 +135,7 @@ fn an_adverse_band_on_reserves_holds_each_reserve_on_the_adverse_edge_s_side() {
     const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
     let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
     let reserves = Reserves { reserve0: U256::from(1_823_383_892_520_317_644_689u128), reserve1: U256::from(4_541_987_609_188u128) };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     let p = cp::snapshot(&spec, loaded, Default::default(), 100);
     let edges = [p.moved(Move::Bps { up: false, bps: 5 }).unwrap(), p.moved(Move::Bps { up: true, bps: 5 }).unwrap()];
     let r = |e: &PoolSnapshot| e.reserves.unwrap();
@@ -198,7 +199,7 @@ fn a_trigger_floor_holds_the_trigger_pool_s_liquidity_word() {
     const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
     let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
     let reserves = Reserves { reserve0: U256::from(10u128.pow(21)), reserve1: U256::from(3_000_000_000_000u128) };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     let p = cp::snapshot(&spec, loaded, Default::default(), 100);
     assert_eq!(trigger_liquidity(&p, &p), None);
 }
@@ -217,7 +218,7 @@ fn an_armed_aerodrome_closing_hop_is_asked_for_the_armed_output() {
         reserve0: U256::from(1_823_383_892_520_317_644_689u128),
         reserve1: U256::from(4_541_987_609_188u128),
     };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     let a = pool(UNI, Venue::UniswapV3, -197_350, 500);
     let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
         [(UNI, Arc::new(a)), (AERO, Arc::new(cp::snapshot(&spec, loaded, Default::default(), 100)))].into_iter().collect();
@@ -306,7 +307,7 @@ fn a_fire_closing_on_aerodrome_grosses_exactly_the_armed_output() {
     let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
     // Reserves pricing WETH ~1% above the Uniswap pool: buying it back pays.
     let reserves = Reserves { reserve0: U256::from(1_823_383_892_520_317_644_689u128), reserve1: U256::from(4_600_000_000_000u128) };
-    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory() };
+    let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: 0 };
     let snap: BTreeMap<Address, Arc<PoolSnapshot>> = [
         (UNI, Arc::new(pool(UNI, Venue::UniswapV3, -197_350, 500))),
         (AERO, Arc::new(cp::snapshot(&spec, loaded, Default::default(), 100))),
@@ -525,4 +526,112 @@ fn armed_gross_quotes_a_v4_hop_as_the_executor_runs_it() {
     let at_mid = live.quote_fixed(size, mid).unwrap().outputs[1];
     assert_eq!(armed_gross(c, &snap, size, mid, at_mid).unwrap(), chained.outputs[1] - size);
     assert!(armed_gross(c, &snap, size, chained.outputs[0] + 1, at_mid).unwrap_err().contains("minimum"));
+}
+
+// ------------------------------------------------------------- P0-1c: Aerodrome's fee
+
+mod aerodrome_fee {
+    use super::*;
+    use apex_runtime::armed::eval::{Words, Write};
+    use apex_runtime::armed::lines::Word;
+    use apex_runtime::armed::predicate::{aerodrome_custom_fee_slot, aerodrome_fee, Op, AERODROME_NO_FEE, AERODROME_VOLATILE_FEE_SLOT};
+
+    const POOL: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
+
+    fn word(hex: &str) -> U256 {
+        U256::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// The words `start` holds, then each of `writes` to the factory.
+    fn holds(guard: &[Predicate], start: &[Word], writes: &[(U256, u64)]) -> bool {
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        let mut w = Words::default();
+        for s in start {
+            w.apply(&Write::Set { address: s.address.clone(), slot: word(&s.slot), value: word(&s.value) });
+        }
+        for (slot, value) in writes {
+            w.apply(&Write::Set { address: factory.clone(), slot: *slot, value: U256::from(*value) });
+        }
+        w.holds(guard, 1)
+    }
+
+    /// The `customFee` entries of two pools, as `cast index address <pool> 8`
+    /// gives them; on 2026-12-06 the factory held 30 at the first (a fee of
+    /// its own, `customFee` and `getFee` 30) and 0 at the second (`getFee` the
+    /// volatile fee, 30, held at slot 2).
+    #[test]
+    fn a_pools_custom_fee_word_is_its_entry_in_the_mapping_at_slot_8() {
+        let own = address!("0B25c51637c43decd6CC1C1e3da4518D54ddb528");
+        assert_eq!(aerodrome_custom_fee_slot(own), word("64a265d774a0916ae2ef6b14c19c7fe36f37a77d096e2f5961fb5bc60bc24049"));
+        assert_eq!(aerodrome_custom_fee_slot(POOL), word("44e4e00a0c8e1068f5c024505c804214d214f03b508e5d6ba5a8f2acbaa497d8"));
+        assert_eq!(AERODROME_VOLATILE_FEE_SLOT, 2);
+    }
+
+    /// P0-1c: on the volatile fee (the word 0), the guard holds the word at 0
+    /// and `volatileFee` at most the plan's. A lower volatile fee holds; a
+    /// higher one, or a fee of the pool's own, even a lower one, does not.
+    #[test]
+    fn on_the_volatile_fee_the_word_stays_0_and_the_fee_at_most_the_plans() {
+        let slot = aerodrome_custom_fee_slot(POOL);
+        let volatile = U256::from(AERODROME_VOLATILE_FEE_SLOT);
+        let (guard, start) = aerodrome_fee(POOL, 0, 3_000);
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        assert_eq!(
+            guard,
+            vec![
+                Predicate::Storage { address: factory.clone(), slot: format!("{slot:#x}"), mask: None, op: Op::AtMost, value: format!("{:#x}", U256::zero()) },
+                Predicate::Storage { address: factory.clone(), slot: "0x2".into(), mask: None, op: Op::AtMost, value: "0x1e".into() },
+            ]
+        );
+        assert_eq!(
+            start,
+            vec![
+                Word { address: factory.clone(), slot: format!("{slot:#x}"), value: format!("{:#x}", U256::zero()) },
+                Word { address: factory, slot: "0x2".into(), value: "0x1e".into() },
+            ],
+            "the volatile fee is what getFee answered"
+        );
+        assert!(holds(&guard, &start, &[]), "as made");
+        assert!(holds(&guard, &start, &[(volatile, 25)]), "the volatile fee lowered");
+        assert!(!holds(&guard, &start, &[(volatile, 31)]), "the volatile fee raised");
+        assert!(!holds(&guard, &start, &[(slot, 20)]), "a fee of its own: made again");
+        assert!(!holds(&guard, &start, &[(slot, AERODROME_NO_FEE)]), "none: made again");
+    }
+
+    /// P0-1c: on a fee of its own, the word stays between 1 and the plan's,
+    /// whatever the volatile fee does.
+    #[test]
+    fn on_its_own_fee_the_word_stays_between_1_and_the_plans() {
+        let slot = aerodrome_custom_fee_slot(POOL);
+        let volatile = U256::from(AERODROME_VOLATILE_FEE_SLOT);
+        let (guard, start) = aerodrome_fee(POOL, 25, 2_500);
+        assert_eq!(guard.len(), 2);
+        assert_eq!(start.len(), 1, "volatileFee does not set it");
+        assert!(holds(&guard, &start, &[]), "as made");
+        assert!(holds(&guard, &start, &[(slot, 10)]), "lowered");
+        assert!(holds(&guard, &start, &[(volatile, 300)]), "the volatile fee is not its");
+        assert!(!holds(&guard, &start, &[(slot, 26)]), "raised");
+        assert!(!holds(&guard, &start, &[(slot, 0)]), "back on the volatile fee, which may be higher");
+        assert!(!holds(&guard, &start, &[(slot, AERODROME_NO_FEE)]), "none: made again");
+    }
+
+    /// P0-1c: on no fee (420), the word stays 420.
+    #[test]
+    fn on_no_fee_the_word_stays_420() {
+        let slot = aerodrome_custom_fee_slot(POOL);
+        let (guard, start) = aerodrome_fee(POOL, AERODROME_NO_FEE, 0);
+        assert!(holds(&guard, &start, &[]), "as made");
+        assert!(!holds(&guard, &start, &[(slot, 0)]));
+        assert!(!holds(&guard, &start, &[(slot, 1)]));
+        assert!(!holds(&guard, &start, &[(slot, 421)]));
+    }
+
+    /// A word the guard reads that the arm never recorded fails, as the
+    /// evaluator fails every unseen word: why the guard's words are the
+    /// arm's start words too.
+    #[test]
+    fn without_its_start_words_the_guard_never_holds() {
+        let (guard, _) = aerodrome_fee(POOL, 0, 3_000);
+        assert!(!holds(&guard, &[], &[]));
+    }
 }

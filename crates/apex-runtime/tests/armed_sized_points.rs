@@ -46,6 +46,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32, liquidity: u128) -
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -370,4 +371,46 @@ fn a_move_record_that_says_nothing_bids_from_the_threshold_net() {
         let p = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &spike(least, 2_500, 1_000 * GWEI), 1, &BidInputs::winners(NONE), &chance).unwrap();
         assert_eq!(p.bid.sent.per_gas, threshold);
     }
+}
+
+// ------------------------------------------------------------- P0-3: the validity floor
+
+/// P0-3: a point whose rules would bid under the validity pool's floor bids
+/// the floor, and its threshold moves out to where that bid still pays at the
+/// band's adverse edge, and not a step before; a cap under the floor leaves
+/// no point.
+#[test]
+fn a_point_under_the_validity_floor_bids_it_and_moves_out() {
+    let (pair, c) = slot(L);
+    let bare = sized_points(&c, &pair, 0, &px(), &terms(), 5, 10, &BidInputs::winners(NONE), 20_000_000_000);
+    assert_eq!(bare[0].bid.sent.per_gas, 0, "no winners measured: the rules bid nothing");
+    let edge = adverse_edge(&c, &pair, 0, 5).unwrap();
+    let there = net_at(&c, &pair, 0, &edge, bare[0].step, &px(), &terms(), 0).unwrap();
+    // Just over the whole of the bare threshold's net a gas: it no longer pays there.
+    let floor = there.net_wei.as_u128() / u128::from(there.gas) + 1;
+    let floored = BidInputs { floor_wei_per_gas: floor, ..BidInputs::winners(NONE) };
+    let one = &sized_points(&c, &pair, 0, &px(), &terms(), 5, 10, &floored, 20_000_000_000)[0];
+    assert_eq!(one.bid.sent.per_gas, floor);
+    assert_eq!(one.bid.choice.label(), "validity_floor");
+    assert!(one.step > bare[0].step, "the floor's tip moves the threshold out");
+    assert!(net_at(&c, &pair, 0, &edge, one.step, &px(), &terms(), floor).is_some(), "it pays the floor at its threshold");
+    assert!(net_at(&c, &pair, 0, &edge, one.step - 1, &px(), &terms(), floor).is_none(), "and not a step before");
+    assert!(sized_points(&c, &pair, 0, &px(), &terms(), 5, 10, &floored, floor - 1).is_empty(), "a cap under the floor");
+}
+
+/// P0-3: a spike tier's bid under the floor is lifted to it too; one over it
+/// is its own.
+#[test]
+fn a_spike_point_never_bids_under_the_validity_floor() {
+    let (pair, c) = slot(L);
+    let tier = spike(10u128.pow(16), 2_500, 200 * GWEI);
+    let own = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &BidInputs::winners(NONE), &NO_RECORD).unwrap();
+    let under = BidInputs { floor_wei_per_gas: own.bid.sent.per_gas / 2, ..BidInputs::winners(NONE) };
+    let same = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &under, &NO_RECORD).unwrap();
+    assert_eq!((same.step, same.bid.sent.per_gas), (own.step, own.bid.sent.per_gas), "a floor under its bid changes nothing");
+    let over = BidInputs { floor_wei_per_gas: own.bid.sent.per_gas + 1, ..BidInputs::winners(NONE) };
+    let lifted = spike_point(&c, &pair, 0, &px(), &terms(), 5, SPIKE_TIER_BASE, &tier, 1, &over, &NO_RECORD).unwrap();
+    assert_eq!(lifted.bid.sent.per_gas, own.bid.sent.per_gas + 1);
+    assert_eq!(lifted.bid.choice.label(), "validity_floor");
+    assert!(lifted.step >= own.step);
 }

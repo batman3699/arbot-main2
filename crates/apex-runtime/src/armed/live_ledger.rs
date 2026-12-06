@@ -608,3 +608,61 @@ mod tests {
         assert_eq!(utc_day(0), "1970-01-01");
     }
 }
+
+/// P0-3: what one UTC day's sends say of the validity pool's floor, read off
+/// a live ledger: the endpoint answers "txpool is full" to a send whose tip
+/// the full pool will not hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FloorDay {
+    /// The UTC day, `YYYY-MM-DD`.
+    pub day: String,
+    /// Sends answered, and of those, the ones refused as "txpool is full".
+    pub answered: u64,
+    pub full: u64,
+    /// The highest tip, in wei a gas, refused as full; and the lowest
+    /// accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highest_full_wei_per_gas: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lowest_accepted_wei_per_gas: Option<String>,
+    /// The least tip no send at or over met "txpool is full": one over the
+    /// highest refused. None: no send was refused as full that day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_wei_per_gas: Option<String>,
+}
+
+/// P0-3: [`FloorDay`] for each UTC day `records` answered a send on. An
+/// answer is joined to its send's tip by hash; an answer whose send is not in
+/// `records` (compacted away) is not counted.
+pub fn floor_days(records: &[LiveRecord]) -> Vec<FloorDay> {
+    let tips: BTreeMap<B256, u128> = records
+        .iter()
+        .filter_map(|r| match r {
+            LiveRecord::Submitting { tx, max_priority_fee_per_gas, .. } => Some((*tx, *max_priority_fee_per_gas)),
+            _ => None,
+        })
+        .collect();
+    // Keyed by days since the epoch, so the days come out in order.
+    let mut days: BTreeMap<u64, (FloorDay, Option<u128>, Option<u128>)> = BTreeMap::new();
+    for r in records {
+        let LiveRecord::Answered { tx, answer, accepted, at_ms } = r else { continue };
+        let Some(tip) = tips.get(tx).copied() else { continue };
+        let day = at_ms / 86_400_000;
+        let (d, full_max, ok_min) = days.entry(day).or_insert_with(|| (FloorDay { day: utc_day(*at_ms), ..FloorDay::default() }, None, None));
+        d.answered += 1;
+        if answer.contains("txpool is full") {
+            d.full += 1;
+            *full_max = Some(full_max.map_or(tip, |m: u128| m.max(tip)));
+        } else if *accepted == Some(true) {
+            *ok_min = Some(ok_min.map_or(tip, |m: u128| m.min(tip)));
+        }
+    }
+    days.into_values()
+        .map(|(mut d, full_max, ok_min)| {
+            d.highest_full_wei_per_gas = full_max.map(|t| t.to_string());
+            d.lowest_accepted_wei_per_gas = ok_min.map(|t| t.to_string());
+            d.floor_wei_per_gas = full_max.map(|t| t.saturating_add(1).to_string());
+            d
+        })
+        .collect()
+}
