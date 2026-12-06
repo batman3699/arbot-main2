@@ -281,6 +281,9 @@ fn live_mode_without_its_section_does_not_boot() {
     let live = c.armed.live.expect("its section");
     assert_eq!(live.keys_file, std::path::PathBuf::from("/etc/apex/armed.keys"));
     assert_eq!(live.sequencer, "https://mainnet-sequencer.base.org");
+    assert_eq!(live.send_rate_per_s, 0, "P1-4: unset, no limit, as before");
+    let rated = ShadowConfig::canary_from_yaml_str(&armed_live(var, &format!("{ARMED_LIVE}\n    send_rate_per_s: 10")), &e).unwrap();
+    assert_eq!(rated.armed.live.map(|l| l.send_rate_per_s), Some(10), "P1-4: one limit, for both lanes");
 
     let err = ShadowConfig::canary_from_yaml_str(&armed_live(var, "  liquidity_floor_bps: 9800"), &e).unwrap_err();
     assert!(err.to_string().contains("armed.live"), "{err}");
@@ -1187,8 +1190,9 @@ fn the_sized_section_loads_and_its_checks_hold() {
     for bad in ["0", "10001"] {
         refused(with(&format!("{sized}    trigger_liquidity_floor_bps: {bad}\n")), "armed.sized.trigger_liquidity_floor_bps: 1-10000");
     }
-    // P1-4: no limiter reads it yet, so no value but 0 is taken.
-    refused(with(&format!("{sized}    send_rate_per_s: 10\n")), "armed.sized.send_rate_per_s: 0");
+    // P1-4: the limit is armed.live's, one for both lanes, so this key takes
+    // no value but 0, and its refusal names the one that counts.
+    refused(with(&format!("{sized}    send_rate_per_s: 10\n")), "armed.sized.send_rate_per_s: 0; the limit is armed.live.send_rate_per_s");
     let both = with(&sized.replace("mode: shadow", "mode: live")).replace("  mode: shadow\n  ledger: var/a.jsonl", "  mode: live\n  ledger: var/a.jsonl");
     refused(both, "both live");
     refused(with(&sized.replace("mode: shadow", "mode: live")), "never `apex shadow`");

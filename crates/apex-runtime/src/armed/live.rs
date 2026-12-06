@@ -27,6 +27,15 @@
 //! **Together.** A batch's sends go out as each is written down, none waiting
 //! on another's answer, and one head read bounds them all (R53).
 //!
+//! **The rate (P1-4).** Every send is held to `armed.live.send_rate_per_s`
+//! in any second, one limit for both lanes ([`super::rate`]). A send the rate
+//! holds is kept, not dropped: its slot waits, a spike tier's ahead of the
+//! rest and otherwise in the order held, and goes on a later head or batch,
+//! checked again as its arm then stands. An arm whose window runs out while
+//! it waits, or that another replaces on its slot, never went, and is
+//! skipped as `rate`. A 429 holds every send for a second and puts the
+//! refused one back in line.
+//!
 //! **Replacement.** A refused replacement is re-signed at an eighth more, at
 //! most twice and never over the cap, and the transaction it would have
 //! replaced stays tracked. A refusal for a used nonce is a landing to look
@@ -50,6 +59,7 @@ use super::calibration::{Calibration, TierGroup};
 use super::lines::{Arm, ArmedLine};
 use super::live_ledger::{nonce_views, Halt, LiveLedger, LiveRecord, LiveState, PendingTx};
 use super::predicate::{self, Op, Predicate};
+use super::rate::SendLimiter;
 use crate::canary::chain::read_receipt;
 use crate::denim::{HeadWindow, ReadClock};
 use crate::live::frontier::WETH;
@@ -148,6 +158,9 @@ pub struct LivePolicy {
     /// evicts it without a word (R54), so it would hold its sender for
     /// nothing. 0: none.
     pub validity_floor_wei_per_gas: u128,
+    /// P1-4: the send rate (`armed.live.send_rate_per_s`): one limiter,
+    /// shared by every worker that sends to the sequencer.
+    pub send_rate: Arc<SendLimiter>,
 }
 
 /// P0-5: the calibration file the worker gates the sized lane's senders on,
@@ -211,6 +224,22 @@ struct Inner {
     counts: Counts,
     /// Each landing's cost, by sender, over the last day.
     spends: VecDeque<(u64, Address, u128)>,
+    /// P1-4: the slots whose arm the send rate holds, in the order they go.
+    held: Vec<Held>,
+    held_seq: u64,
+    /// P1-4: the newest base fee, for a held send a head lets go.
+    base_fee_wei: u128,
+}
+
+/// P1-4: a slot whose arm waits for the send rate.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    slot: u16,
+    arm_id: u64,
+    /// A spike tier's arm (R43) goes ahead of the rest: it stands for the
+    /// moves that carry the value.
+    spike: bool,
+    seq: u64,
 }
 
 struct Balance {
@@ -231,6 +260,9 @@ struct Counts {
     won: u64,
     gross_wei: u128,
     cost_wei: u128,
+    /// P1-4: sends the rate held for later, and the endpoint's 429s.
+    held: u64,
+    rate_refused: u64,
 }
 
 impl Inner {
@@ -291,6 +323,14 @@ pub struct LiveReport {
     /// send; `null`, all it is given. Empty for R39's lane.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub calibration: BTreeMap<String, Option<usize>>,
+    /// P1-4: the sends a second both lanes are held to; 0 is no limit.
+    pub send_rate_per_s: u32,
+    /// P1-4: sends the rate held for a later head or batch (`skipped.rate`
+    /// counts those that never went), and the slots held now.
+    pub held: u64,
+    pub held_now: usize,
+    /// P1-4: this worker's sends the endpoint refused as too many (429).
+    pub rate_refused: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -322,6 +362,8 @@ impl std::fmt::Debug for ArmedLive {
 struct Attempt {
     arm_id: u64,
     slot: usize,
+    /// The arm's own slot, as P1-4 holds it.
+    sender_slot: u16,
     sender: Address,
     read: Readable,
     /// The batch's head, and the block bound taken from it.
@@ -397,6 +439,9 @@ impl ArmedLive {
             stops_reads: 0,
             counts: Counts::default(),
             spends: VecDeque::new(),
+            held: Vec::new(),
+            held_seq: 0,
+            base_fee_wei: 0,
         };
         Self {
             keys,
@@ -530,6 +575,10 @@ impl ArmedLive {
             expiry_horizon_blocks: horizon,
             senders,
             calibration: self.gate().allowed.iter().map(|(g, n)| (g.key(), *n)).collect(),
+            send_rate_per_s: self.policy.send_rate.per_s(),
+            held: c.held,
+            held_now: inner.held.len(),
+            rate_refused: c.rate_refused,
         }
     }
 
@@ -540,6 +589,9 @@ impl ArmedLive {
     /// then taken in the batch's order, and a refused replacement re-signed.
     /// Sent one by one, a batch of 16 renewals went out over about 0.4 s
     /// (2026-11-21). One head read bounds the whole batch.
+    ///
+    /// P1-4: what the send rate already holds goes first; a line goes behind
+    /// it, or is held itself when the rate has no room.
     pub async fn on_lines(&self, lines: &[ArmedLine], base_fee_wei: u128, now_ms: u64) {
         let _turn = self.turn.lock().await;
         // R41: each send is judged at its own time: the head lag and the
@@ -547,11 +599,12 @@ impl ArmedLive {
         // then are, not as they were when the batch began.
         let started = std::time::Instant::now();
         let at = || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        self.inner().base_fee_wei = base_fee_wei;
         let mut head = None;
-        let mut flying = Vec::new();
+        let mut flying = self.drain(base_fee_wei, &mut head, &at).await;
         for line in lines {
             let now = at();
-            let held = {
+            let current = {
                 let mut inner = self.inner();
                 match line {
                     ArmedLine::Arm(arm) => {
@@ -575,7 +628,7 @@ impl ArmedLive {
                     }
                 }
             };
-            let arm = match held {
+            let arm = match current {
                 Ok(arm) => arm,
                 // R42: an arm whose sender went to another arm: nothing to
                 // re-sign. Written down, as 11,044 such renewals on
@@ -585,10 +638,28 @@ impl ArmedLive {
                     continue;
                 }
             };
-            if let Some(attempt) = self.check(&arm, base_fee_wei, &mut head, now).await {
+            // P1-4: behind what the rate holds, or held itself.
+            if !self.inner().held.is_empty() || !self.policy.send_rate.room(now) {
+                self.hold(arm.sender_slot, arm.arm_id, now);
+                continue;
+            }
+            if let Some(attempt) = self.check(&arm, base_fee_wei, &mut head, now, false).await {
                 flying.extend(self.dispatch(attempt, now).await);
             }
         }
+        flying.extend(self.drain(base_fee_wei, &mut head, &at).await);
+        self.answer(flying, &at).await;
+    }
+
+    /// P1-4: the newest head's base fee, for the sends the rate holds until a
+    /// later head.
+    pub fn note_base_fee(&self, base_fee_wei: u128) {
+        self.inner().base_fee_wei = base_fee_wei;
+    }
+
+    /// R53: each send's answer, in the order sent, and the re-signing a
+    /// refused replacement calls for, until nothing is in flight.
+    async fn answer(&self, mut flying: Vec<InFlight>, at: &impl Fn() -> u64) {
         while !flying.is_empty() {
             let mut again = Vec::new();
             for sent in flying {
@@ -601,6 +672,84 @@ impl ArmedLive {
             }
             flying = again;
         }
+    }
+
+    /// P1-4: the held slots, first first, while the rate has room, each
+    /// checked again as its arm now stands. An arm its slot no longer
+    /// carries never went, and is skipped as `rate`.
+    async fn drain(&self, base_fee_wei: u128, head: &mut Option<u64>, at: &impl Fn() -> u64) -> Vec<InFlight> {
+        let mut flying = Vec::new();
+        loop {
+            let now = at();
+            if !self.policy.send_rate.room(now) {
+                break;
+            }
+            let (held, arm) = {
+                let mut inner = self.inner();
+                if inner.held.is_empty() {
+                    break;
+                }
+                let held = inner.held.remove(0);
+                let arm = inner.arms.get(&held.slot).filter(|a| a.arm_id == held.arm_id).cloned();
+                (held, arm)
+            };
+            let Some(arm) = arm else {
+                self.record(LiveRecord::Skipped { arm_id: held.arm_id, sender: self.sender_of(held.slot), reason: "rate".into(), at_ms: now }, now);
+                continue;
+            };
+            if let Some(attempt) = self.check(&arm, base_fee_wei, head, now, true).await {
+                flying.extend(self.dispatch(attempt, now).await);
+            }
+        }
+        flying
+    }
+
+    /// P1-4: `arm_id` on `slot` waits for the rate: at the back of its class,
+    /// or where the slot already waits. An arm it replaces there never went,
+    /// and is skipped as `rate`.
+    fn hold(&self, slot: u16, arm_id: u64, now_ms: u64) {
+        let replaced = {
+            let mut guard = self.inner();
+            let inner = &mut *guard;
+            let spike = inner.arms.get(&slot).and_then(|a| a.sized.as_ref()).is_some_and(|s| self.policy.senders.spike(s.tier).is_some());
+            let replaced = match inner.held.iter_mut().find(|h| h.slot == slot) {
+                Some(h) if h.arm_id == arm_id => None,
+                Some(h) => {
+                    let old = h.arm_id;
+                    (h.arm_id, h.spike) = (arm_id, spike);
+                    inner.counts.held += 1;
+                    Some(old)
+                }
+                None => {
+                    inner.held.push(Held { slot, arm_id, spike, seq: inner.held_seq });
+                    inner.held_seq += 1;
+                    inner.counts.held += 1;
+                    None
+                }
+            };
+            inner.held.sort_by_key(|h| (!h.spike, h.seq));
+            replaced
+        };
+        if let Some(old) = replaced {
+            self.record(LiveRecord::Skipped { arm_id: old, sender: self.sender_of(slot), reason: "rate".into(), at_ms: now_ms }, now_ms);
+        }
+    }
+
+    /// P1-4: `slot`'s arm `arm_id` went: the slot waits no more. An earlier
+    /// arm held there never went, and is skipped as `rate`.
+    fn sent_held(&self, slot: u16, arm_id: u64, now_ms: u64) {
+        let replaced = {
+            let mut inner = self.inner();
+            inner.held.iter().position(|h| h.slot == slot).map(|i| inner.held.remove(i)).filter(|h| h.arm_id != arm_id)
+        };
+        if let Some(old) = replaced {
+            self.record(LiveRecord::Skipped { arm_id: old.arm_id, sender: self.sender_of(slot), reason: "rate".into(), at_ms: now_ms }, now_ms);
+        }
+    }
+
+    /// `slot`'s sender, or none for a slot with no key.
+    fn sender_of(&self, slot: u16) -> Address {
+        self.keys.get(usize::from(slot)).map_or(Address::ZERO, LaneKey::address)
     }
 
     /// A new head: the cadence it shows, then every sender with a pending
@@ -645,12 +794,21 @@ impl ArmedLive {
             self.settle(sender, read, head, now_ms);
         }
         self.check_ready();
+        // P1-4: and the sends the rate held, as far as it now lets them go.
+        if !self.inner().held.is_empty() {
+            let started = std::time::Instant::now();
+            let at = || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let base_fee_wei = self.inner().base_fee_wei;
+            let flying = self.drain(base_fee_wei, &mut Some(head), &at).await;
+            self.answer(flying, &at).await;
+        }
     }
 
     /// One arm or renewal, checked and priced; `None` when it is not to be
     /// sent, with the reason written down. `head` is the batch's, read at
-    /// its first send (R53).
-    async fn check(&self, arm: &Arm, base_fee_wei: u128, head: &mut Option<u64>, now_ms: u64) -> Option<Attempt> {
+    /// its first send (R53). `waited`: the rate held it (P1-4), so a window
+    /// that ran out is the rate's doing.
+    async fn check(&self, arm: &Arm, base_fee_wei: u128, head: &mut Option<u64>, now_ms: u64, waited: bool) -> Option<Attempt> {
         if !self.ready() || !self.cadence_ok(now_ms) || self.policy.kill_file.exists() || self.state(now_ms).halted.is_some() {
             return None;
         }
@@ -724,7 +882,7 @@ impl ArmedLive {
         };
         let to_block = head.saturating_add(self.policy.window_blocks).min(arm.to_block);
         if to_block <= head {
-            return self.skip(arm.arm_id, sender, "expired", now_ms);
+            return self.skip(arm.arm_id, sender, if waited { "rate" } else { "expired" }, now_ms);
         }
         let Ok(validity) = serde_json::to_value(bounded(&arm.predicates, to_block)) else {
             return self.skip(arm.arm_id, sender, "unreadable", now_ms);
@@ -748,6 +906,7 @@ impl ArmedLive {
         Some(Attempt {
             arm_id: arm.arm_id,
             slot,
+            sender_slot: arm.sender_slot,
             sender,
             read,
             head,
@@ -785,6 +944,12 @@ impl ArmedLive {
         if !self.admits(sender, attempt.nonce, reserved, now_ms) {
             return self.skip(attempt.arm_id, sender, "budget", now_ms);
         }
+        // P1-4: last, so only a send that goes counts: one the rate holds
+        // waits for a later head, as its arm then stands.
+        if !self.policy.send_rate.take(now_ms) {
+            self.hold(attempt.sender_slot, attempt.arm_id, now_ms);
+            return None;
+        }
         let tx = Eip1559Tx {
             chain_id: self.chain_id,
             nonce: attempt.nonce,
@@ -817,6 +982,7 @@ impl ArmedLive {
             return None;
         }
         self.apply(&submitting, now_ms);
+        self.sent_held(attempt.sender_slot, attempt.arm_id, now_ms);
         let submit = Arc::clone(&self.submit);
         let validity = attempt.validity.clone();
         let raw = signed.raw;
@@ -845,6 +1011,14 @@ impl ArmedLive {
         let why = said.to_ascii_lowercase();
         if why.contains("nonce too low") {
             self.landing_check(attempt.sender, attempt.head, now_ms).await;
+            return None;
+        }
+        // P1-4: too many sends, so nothing went: every send waits a second,
+        // and this one waits its turn again. With no limit set, as before.
+        if self.policy.send_rate.per_s() > 0 && (why.starts_with("http 429") || why.contains("too many requests")) {
+            self.policy.send_rate.refused(now_ms);
+            self.inner().counts.rate_refused += 1;
+            self.hold(attempt.sender_slot, attempt.arm_id, now_ms);
             return None;
         }
         if !why.contains("underpriced") {

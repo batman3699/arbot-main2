@@ -16,6 +16,7 @@ use apex_runtime::armed::live::{ArmedLive, LiveChain, LivePolicy, Stops, Validit
 use apex_runtime::armed::live_chain::{check_executors, executors_call};
 use apex_runtime::armed::live_ledger::{Halt, LiveLedger, LiveRecord};
 use apex_runtime::armed::predicate::{expiry, Op, Predicate};
+use apex_runtime::armed::rate::SendLimiter;
 use apex_runtime::armed::sized::{Reserve, Senders};
 use apex_runtime::armed::threshold::{SpikeTier, SPIKE_TIER_BASE};
 use apex_runtime::live::gas::SIZED;
@@ -217,6 +218,7 @@ fn policy(budget_wei: u128, cap: u128) -> LivePolicy {
         reserve: Reserve::WorstCase,
         calibration: None,
         validity_floor_wei_per_gas: 0,
+        send_rate: Arc::new(SendLimiter::unlimited()),
     }
 }
 
@@ -1505,4 +1507,174 @@ async fn the_calibration_is_read_again_after_a_minute() {
     f.live.on_lines(&send(sized_arm(4, 0, 1, GWEI, ETH)), 0, NOW + 60_000).await;
     assert_eq!(sent_slots(&f).len(), 2, "read again: stopped, even its first sender");
     assert_eq!(skipped(&f.ledger), vec!["calibration".to_string(); 2]);
+}
+
+// ---- P1-4: the send rate ----
+
+/// P1-4: R39's policy, held to `per_s` sends a second.
+fn rated(per_s: u32) -> LivePolicy {
+    LivePolicy { send_rate: Arc::new(SendLimiter::new(per_s)), ..policy(ETH, u128::MAX) }
+}
+
+/// One arm a slot, each its own, windows to block 120.
+fn arms_on(slots: std::ops::Range<u16>) -> Vec<ArmedLine> {
+    slots.map(|s| ArmedLine::Arm(Box::new(Arm { to_block: 120, ..arm(u64::from(s) + 1, s, 1_000_000, 600_000) }))).collect()
+}
+
+/// P1-4: sixteen at once, as an engine renews the arms of one pass, at ten
+/// a second: ten go now, and six on the first head once the ten have left
+/// the second. None is dropped, and none goes over the rate.
+#[tokio::test]
+async fn a_batch_past_the_rate_waits_for_a_later_head() {
+    let f = fixture(rated(10), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..16), 0, NOW).await;
+    assert_eq!(sent_slots(&f), (1..=10).map(|n| key(n).address()).collect::<Vec<_>>());
+    let r = f.live.report(NOW);
+    assert_eq!((r.send_rate_per_s, r.held, r.held_now), (10, 6, 6));
+    assert!(skipped(&f.ledger).is_empty());
+
+    f.live.on_head(101, NOW + 500, None, NOW + 500).await;
+    assert_eq!(sent_slots(&f).len(), 10, "the ten are still inside the second");
+    f.live.on_head(102, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&f), (1..=16).map(|n| key(n).address()).collect::<Vec<_>>(), "in the order held");
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent[15].1[1], serde_json::to_value(expiry(107)).unwrap(), "bounded from the head it went on: 102 + 5");
+    assert_eq!(f.live.report(NOW + 2_000).held_now, 0);
+    assert!(skipped(&f.ledger).is_empty());
+}
+
+/// P1-4: a held arm goes as its slot then carries it: a renewal while it
+/// waits keeps its place in line, and the renewal's calldata and window are
+/// what go.
+#[tokio::test]
+async fn a_held_arm_goes_as_it_then_stands() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 0, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address()]);
+    let renew = ArmedLine::Renew { arm_id: 2, to_block: 130, at_ns: 0, deadline: Some(2), calldata: Some("0xbeef".into()) };
+    f.live.on_lines(&[renew], 0, NOW + 100).await;
+    let r = f.live.report(NOW + 100);
+    assert_eq!((r.held, r.held_now), (1, 1), "one slot, held once");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    let (tx, from) = decoded(&sent[1].0);
+    assert_eq!(from, key(2).address());
+    assert_eq!(tx.data().map(|d| d.to_vec()), Some(vec![0xbe, 0xef]));
+    assert_eq!(sent[1].1[1], serde_json::to_value(expiry(106)).unwrap(), "101 + 5, inside the renewal's 130");
+}
+
+/// P1-4: an arm whose window runs out while it waits never went: skipped as
+/// `rate`, so the ledger says why.
+#[tokio::test]
+async fn a_held_arm_whose_window_runs_out_is_skipped_as_rate() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    let lines = [Arm { to_block: 120, ..arm(1, 0, 1_000_000, 600_000) }, Arm { to_block: 102, ..arm(2, 1, 1_000_000, 600_000) }]
+        .map(|a| ArmedLine::Arm(Box::new(a)));
+    f.live.on_lines(&lines, 0, NOW).await;
+    f.live.on_head(102, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&f), [key(1).address()]);
+    assert_eq!(skipped(&f.ledger), vec!["rate".to_string()]);
+    assert_eq!(f.live.report(NOW + 2_000).held_now, 0);
+}
+
+/// P1-4: an arm another replaces on its slot while it waits never went:
+/// skipped as `rate`, and the new one takes its place in line.
+#[tokio::test]
+async fn an_arm_replaced_while_held_is_skipped_as_rate() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 0, NOW).await;
+    let replacement = Arm { to_block: 120, ..arm(3, 1, 2_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(replacement))], 0, NOW + 100).await;
+    assert_eq!(skipped(&f.ledger), vec!["rate".to_string()], "arm 2 never went");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((decoded(&sent[1].0).1, fees(&sent[1].0).0), (key(2).address(), 2_000_000), "arm 3, on slot 1");
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.held, r.held_now, r.skipped.get("rate").copied()), (2, 0, Some(1)));
+}
+
+/// P1-4: a 429 sent nothing. Every send then waits a second, and the
+/// refused one goes again once it has passed, at the same nonce, ahead of
+/// what queued behind it.
+#[tokio::test]
+async fn a_429_waits_a_second_and_sends_again() {
+    let f = fixture(rated(10), vec![SendAnswer::Refused("http 429 Too Many Requests".into())], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..1), 0, NOW).await;
+    let r = f.live.report(NOW);
+    assert_eq!((r.submitted, r.refused, r.rate_refused, r.held_now), (1, 1, 1, 1));
+    f.live.on_lines(&arms_on(1..2), 0, NOW + 300).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "nothing inside the second after a 429");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent_slots(&f), [key(1).address(), key(1).address(), key(2).address()], "the refused one again, then the one behind it");
+    assert_eq!(fees(&sent[1].0).2, 7, "the same nonce: nothing went");
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.accepted, r.held_now), (2, 0));
+    assert_eq!(f.live.state(NOW + 2_000).pending.len(), 2);
+}
+
+/// P1-4: with no rate set, a 429 is a refusal as it was: nothing is held,
+/// and nothing goes again.
+#[tokio::test]
+async fn without_a_rate_a_429_is_a_refusal_as_before() {
+    let f = fixture(policy(ETH, u128::MAX), vec![SendAnswer::Refused("http 429 Too Many Requests".into())], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..1), 0, NOW).await;
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1);
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.refused, r.rate_refused, r.held, r.held_now, r.send_rate_per_s), (1, 0, 0, 0, 0));
+}
+
+/// P1-4: both lanes send to one sequencer from one host, so they share one
+/// rate: eight from one worker leave two for the other in that second.
+#[tokio::test]
+async fn both_lanes_share_one_rate() {
+    let rate = Arc::new(SendLimiter::new(10));
+    let shared = || LivePolicy { send_rate: Arc::clone(&rate), ..policy(ETH, u128::MAX) };
+    let (r39, sized) = (fixture(shared(), vec![], vec![]), fixture(shared(), vec![], vec![]));
+    start(&r39).await;
+    start(&sized).await;
+    r39.live.on_lines(&arms_on(0..8), 0, NOW).await;
+    sized.live.on_lines(&arms_on(0..5), 0, NOW).await;
+    assert_eq!((sent_slots(&r39).len(), sent_slots(&sized).len()), (8, 2));
+    assert_eq!(sized.live.report(NOW).held_now, 3);
+    sized.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&sized).len(), 5);
+}
+
+/// P1-4: a held spike arm goes ahead of ordinary arms held before it: it
+/// stands for the moves that carry the value (R43).
+#[tokio::test]
+async fn a_held_spike_arm_goes_ahead_of_ordinary_ones() {
+    let f = fixture(LivePolicy { send_rate: Arc::new(SendLimiter::new(1)), ..spike_policy(100 * ETH, Reserve::WorstCase) }, vec![], vec![]);
+    start(&f).await;
+    let ordinary = [sized_arm(1, 0, 1, GWEI, ETH), sized_arm(2, 1, 1, GWEI, ETH)].map(|a| ArmedLine::Arm(Box::new(a)));
+    f.live.on_lines(&ordinary, 0, NOW).await;
+    f.live.on_lines(&send(sized_arm(3, 8, SPIKE_TIER_BASE, GWEI, ETH)), 0, NOW + 100).await;
+    f.live.on_head(101, NOW + 1_500, None, NOW + 1_500).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address()], "the spike arm, ahead of the ordinary one held before it");
+    f.live.on_head(102, NOW + 3_000, None, NOW + 3_000).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(2).address()]);
+}
+
+/// P1-4: a held send goes at the newest head's base fee, not its batch's:
+/// a send that waited would otherwise carry a fee the chain has left.
+#[tokio::test]
+async fn a_held_send_goes_at_the_newest_base_fee() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 5_000_000, NOW).await;
+    f.live.note_base_fee(9_000_000);
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(fees(&sent[0].0).1, 2 * 5_000_000 + 1_000_000);
+    assert_eq!(fees(&sent[1].0).1, 2 * 9_000_000 + 1_000_000);
 }

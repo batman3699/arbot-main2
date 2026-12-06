@@ -200,7 +200,8 @@ That prints the report's `armed` section. `armed.live` carries:
   `days_left` at the last day's spend.
 
 `skipped.balance` means a sender cannot pay its worst case and keep its
-reserve: run Fund again. `skipped.size` counts arms over `max_size_wei`
+reserve: run Fund again. `skipped.rate`, `held`, `held_now` and
+`rate_refused` are the send rate's (§5j). `skipped.size` counts arms over `max_size_wei`
 (`max_size_usdc` for a USDC arm). Since R39 the engine ranks no rung over its
 cap, so this stays at 0: a count means the engine and the worker disagree.
 `armed.live_dropped` counts engine passes that found the send queue full.
@@ -1096,6 +1097,51 @@ compacted out of the ledger is not counted.
 
 **Not yet built.** Freeing a sender whose arm was evicted waits on the
 probe's cases 7 and 8 (§1d), which have not been run.
+
+### j. P1-4: one send rate for both lanes
+
+The audit of 2026-12-01 (P1-4) asks for a send-rate limit before any
+sender count past 16. On 2026-11-02..03 the sequencer answered 1,038 of
+R39's 179,921 sends with `http 429 Too Many Requests`. In the second before
+a 429 there were a median 13 sends, against 3 in an ordinary second (R40.1's
+spec, "Facts"). Before P1-4 a 429 was a refusal, and its arm went unsent
+for its whole window.
+
+One key, `armed.live.send_rate_per_s`, holds both lanes together to at
+most that many sends in any second: both send from one host to one
+sequencer. 0, the default, is no limit, as before.
+`armed.sized.send_rate_per_s`, R40.1's place for it, takes only 0, and its
+refusal names this key. Set, the limit works like this:
+
+- **A send over the rate waits; it is not dropped.** Its slot is held, a
+  spike tier's ahead of the rest and otherwise in the order held. It goes
+  on the next head or batch the rate has room for (heads come every
+  200 ms), checked again as its arm then stands: its window, its calldata,
+  the newest base fee.
+- **Some held arms never go.** An arm whose window runs out while held, or
+  that another arm replaces on its slot, is skipped as `rate`.
+- **A 429 holds every send, both lanes, for a second**, and puts the refused
+  send back in line. With the key unset a 429 is a refusal, as before.
+- **The second slides.** No 1,000 ms ever holds more than the rate. A
+  bucket refilling at the rate would let twice the rate through in one
+  second.
+
+The report's `armed.live` adds:
+
+- `send_rate_per_s`;
+- `held`, the sends the rate has held since boot;
+- `held_now`;
+- `rate_refused`, the 429s held and sent again.
+
+`skipped.rate` counts the arms that never went.
+
+**Shipped unset, for now.** Both engines renew every arm of a pass
+together, a window (50 blocks) later, so the senders' windows stay in
+step: R39's 16 renewals land in the same second every 10 s. At 10 a second,
+6 of the 16 would wait about a second of each window. That is about 4% of
+the lane's armed time, against the 0.6-1.0% of sends the 429s cost. The
+limit is for the ramp: 32 or 64 renewals at once are well past the 13 a
+second the sequencer refused.
 
 ## 6. R43: spike tiers on the sized lane
 

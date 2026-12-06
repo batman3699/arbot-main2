@@ -425,9 +425,9 @@ pub struct SizedConfig {
     pub p_no_trade_ppm: u32,
     #[serde(default)]
     pub p_revert_ppm: u32,
-    /// Sends a second at most, from Task 19; 0 is no limit. Not enforced
-    /// yet: the limiter is P1-4's, before the lane scales past its tranche,
-    /// so the config refuses any other value rather than promise one.
+    /// R40.1's plan put the send rate here. P1-4 holds both lanes to one,
+    /// `armed.live.send_rate_per_s`, since both send to one sequencer, so
+    /// any value but 0 is refused, naming that key.
     #[serde(default)]
     pub send_rate_per_s: u32,
     /// R43: the tiers for large moves, smallest first, at most
@@ -655,6 +655,12 @@ pub struct ArmedLiveConfig {
     pub ledger: PathBuf,
     /// `touch` it to stop new sends; remove it to resume. Not a halt.
     pub kill_file: PathBuf,
+    /// P1-4: at most this many sends to `sequencer` in any second, from both
+    /// lanes together; 0 is no limit. The sequencer refused R39's bursts
+    /// with 429 at a median 13 a second (R40.1's spec, "Facts"). A send over
+    /// it waits for a later head, and is not dropped (`armed::rate`).
+    #[serde(default)]
+    pub send_rate_per_s: u32,
 }
 
 const fn twenty_gwei() -> u128 {
@@ -830,7 +836,7 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         return Err(invalid("armed.sized.trigger_liquidity_floor_bps: 1-10000, bps of the trigger's liquidity at the threshold"));
     }
     if sz.send_rate_per_s != 0 {
-        return Err(invalid("armed.sized.send_rate_per_s: 0; no limiter enforces it yet (the audit's P1-4)"));
+        return Err(invalid("armed.sized.send_rate_per_s: 0; the limit is armed.live.send_rate_per_s, one for both lanes (P1-4)"));
     }
     if let Some(budget) = sz.daily_loss_budget_wei {
         let most = SIZED_DAILY_LOSS_CEILING_WEI;

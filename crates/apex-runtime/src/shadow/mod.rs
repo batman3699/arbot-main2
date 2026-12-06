@@ -1115,11 +1115,13 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                 (config::Lane::Sized, Some(sz)) => LaneBoot::sized(&config, sz, keys, live.ledger.clone(), sized_window(sz)),
                 _ => LaneBoot::fixed(&config, keys, live.ledger.clone(), window_blocks),
             };
-            let first = Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, first).await?);
+            // P1-4: one send rate for both workers: one host, one sequencer.
+            let send_rate = Arc::new(crate::armed::rate::SendLimiter::new(live.send_rate_per_s));
+            let first = Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, first, Arc::clone(&send_rate)).await?);
             let second = match config.sized_beside().and_then(|sz| sz.live_ledger.clone().map(|ledger| (sz, ledger))) {
                 Some((sz, ledger)) => {
                     let lane = LaneBoot::sized(&config, sz, beside, ledger, sized_window(sz));
-                    Some(Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, lane).await?))
+                    Some(Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, lane, send_rate).await?))
                 }
                 None => None,
             };
@@ -1312,12 +1314,14 @@ impl LaneBoot {
 
 /// R36: armed-live's worker: one sender a slot, each one the executor lets
 /// trade, its ledger replayed and every nonce read before the first send.
+/// P1-4: held to `send_rate`, which every worker shares.
 async fn boot_armed_live(
     config: &ShadowConfig,
     live: &config::ArmedLiveConfig,
     recipient: Address,
     rpc: &Arc<dyn RpcTransport>,
     lane: LaneBoot,
+    send_rate: Arc<crate::armed::rate::SendLimiter>,
 ) -> Result<crate::armed::live::ArmedLive, ShadowError> {
     use crate::armed::live::{ArmedLive, LivePolicy};
     let LaneBoot { keys, executor, ledger: ledger_path, budget_wei, window_blocks, senders: lane_senders, reserve, calibration } = lane;
@@ -1340,6 +1344,7 @@ async fn boot_armed_live(
         ledger = %ledger_path.display(),
         senders = senders.len(),
         records = records.len(),
+        send_rate_per_s = send_rate.per_s(),
         "armed-live sends validity transactions through this endpoint"
     );
     let policy = LivePolicy {
@@ -1362,6 +1367,8 @@ async fn boot_armed_live(
         calibration,
         // P0-3: nothing is sent under the validity pool's floor.
         validity_floor_wei_per_gas: a.validity_floor_wei_per_gas,
+        // P1-4: nor faster than the sequencer takes.
+        send_rate,
     };
     let chain = Arc::new(crate::armed::live_chain::RpcChain::new(Arc::clone(rpc)));
     let worker = ArmedLive::new(keys, chain, Arc::new(submit), ledger, records, policy, executor, recipient, config.chain_id);
@@ -1905,8 +1912,12 @@ impl Shadow {
 
     async fn head_hook(live: &crate::armed::live::ArmedLive, mut heads: watch::Receiver<Option<Head>>) {
         while heads.changed().await.is_ok() {
-            let head = heads.borrow_and_update().as_ref().map(|h| (h.number, h.timestamp_ms));
-            if let Some((number, stamp)) = head {
+            let head = heads.borrow_and_update().as_ref().map(|h| (h.number, h.timestamp_ms, h.base_fee_per_gas));
+            if let Some((number, stamp, base_fee)) = head {
+                // P1-4: a send the rate held goes on a later head, at its fee.
+                if let Some(wei) = base_fee {
+                    live.note_base_fee(wei);
+                }
                 let now = now_ms();
                 live.on_head(number, now, stamp, now).await;
             }
