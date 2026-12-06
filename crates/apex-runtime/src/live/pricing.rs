@@ -74,8 +74,13 @@ pub struct CycleQuote {
 
 impl LiveCycle {
     /// `None` if either pool is missing from the snapshot, or its price has left
-    /// its ladder: there is nothing honest to price until it is reloaded.
+    /// its ladder: there is nothing honest to price until it is reloaded. P1-2:
+    /// `None` on a cycle of more than two legs, which only `LeanExecutor4`'s
+    /// search sizes (`armed::plan`): two of its hops are not its price.
     pub fn new(cycle: &Cycle, snapshot: &BTreeMap<alloy_primitives::Address, Arc<PoolSnapshot>>) -> Option<Self> {
+        if cycle.legs.len() != 2 {
+            return None;
+        }
         let pool = |i: usize| {
             snapshot
                 .get(&cycle.legs[i].pool)

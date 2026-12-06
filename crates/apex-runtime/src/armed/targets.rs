@@ -17,8 +17,24 @@ pub const CLOCK_SKEW_S: u64 = 300;
 
 /// A route's key: its start token, then its pools, start-in pool first. WETH
 /// into a WETH/USDC pool and USDC into it are opposite trades, with their own
-/// winners.
-pub type RouteKey = (Address, [Address; 2]);
+/// winners. P1-2: two pools, or three for a triangle.
+pub type RouteKey = (Address, Vec<Address>);
+
+/// P1-2: the key a route is looked up by: its start token and pools,
+/// start-in first, a longer route's other pools sorted. The census lists them
+/// in trade order, as the frontier does (`frontier::route_through`), and a
+/// file in another order of the rest names the same route: from one start-in
+/// pool a triangle trades one way only.
+fn key_of(start: Address, pools: &[Address]) -> RouteKey {
+    let mut pools = pools.to_vec();
+    if pools.len() > 2 {
+        pools[1..].sort_unstable();
+    }
+    (start, pools)
+}
+
+/// P1-2: the most pools a route may name: `LeanExecutor4`'s hops.
+pub const MAX_POOLS: usize = apex_exec::lean4::MAX_HOPS;
 
 /// R41.2: the band edges in wei, ascending, and each band's winners: one
 /// more list than edges.
@@ -53,8 +69,11 @@ impl RouteWinners {
 #[serde(try_from = "RawRoute")]
 pub struct TargetRoute {
     /// Start-in pool first: the first leg of the cycle the route arms. A v4
-    /// pool is its key address, as the book holds it.
-    pub pools: [Address; 2],
+    /// pool is its key address, as the book holds it. P1-2: two to
+    /// [`MAX_POOLS`], in trade order from a census that records it; the
+    /// frontier orders the rest by their tokens either way
+    /// (`frontier::route_through`).
+    pub pools: Vec<Address>,
     pub usd: f64,
     pub arbs: u32,
     /// The route's own winners' effective priority fees per gas, when it has
@@ -67,16 +86,16 @@ pub struct TargetRoute {
     /// R37: the route's v4 pools' IDs, as the census named them.
     pub v4_ids: Vec<B256>,
     /// R49: the value of the route's arbitrage of $1 or more whose trigger
-    /// the census saw on its first pool, and on its second; `None` from a
+    /// the census saw on each of its pools, in `pools`' order; `None` from a
     /// census that did not record it.
-    pub trigger_usd: Option<[f64; 2]>,
+    pub trigger_usd: Option<Vec<f64>>,
 }
 
 /// A route as the file holds it: pools as 20-byte addresses or 32-byte v4
 /// pool IDs.
 #[derive(Deserialize)]
 struct RawRoute {
-    pools: [String; 2],
+    pools: Vec<String>,
     usd: f64,
     arbs: u32,
     #[serde(default)]
@@ -86,7 +105,7 @@ struct RawRoute {
     #[serde(default)]
     start: Option<Address>,
     #[serde(default)]
-    trigger_usd: Option<[f64; 2]>,
+    trigger_usd: Option<Vec<f64>>,
 }
 
 impl TryFrom<RawRoute> for TargetRoute {
@@ -106,7 +125,13 @@ impl TryFrom<RawRoute> for TargetRoute {
                 _ => Err(format!("pool {s:?} is neither an address nor a v4 pool ID")),
             }
         };
-        let pools = [pool(&r.pools[0])?, pool(&r.pools[1])?];
+        if !(2..=MAX_POOLS).contains(&r.pools.len()) {
+            return Err(format!("a route of {} pools: two to {MAX_POOLS}", r.pools.len()));
+        }
+        let pools = r.pools.iter().map(|p| pool(p)).collect::<Result<Vec<_>, _>>()?;
+        if r.trigger_usd.as_ref().is_some_and(|t| t.len() != pools.len()) {
+            return Err(format!("a trigger split of {} values for {} pools", r.trigger_usd.as_ref().map_or(0, Vec::len), pools.len()));
+        }
         Ok(Self {
             pools,
             usd: r.usd,
@@ -190,8 +215,8 @@ impl Targets {
         }
         let mut keys = BTreeSet::new();
         for r in &t.routes {
-            let named = format!("the route {:#x}, {:#x} from {:#x}", r.pools[0], r.pools[1], r.start);
-            if !keys.insert((r.start, r.pools)) {
+            let named = format!("the route {} from {:#x}", r.pools.iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>().join(", "), r.start);
+            if !keys.insert(key_of(r.start, &r.pools)) {
                 return Err(format!("targets file {shown}: {named} is named twice"));
             }
             if !r.bids_wei_per_gas.as_deref().is_none_or(ascends) {
@@ -200,13 +225,13 @@ impl Targets {
             if !r.bands_wei_per_gas.iter().flatten().all(|b| ascends(b)) {
                 return Err(format!("targets file {shown}: {named}'s winners in a band do not ascend"));
             }
-            if r.pools[0] == r.pools[1] {
-                return Err(format!("targets file {shown}: a route whose two pools are both {:#x}", r.pools[0]));
+            if r.pools.iter().collect::<BTreeSet<_>>().len() != r.pools.len() {
+                return Err(format!("targets file {shown}: {named} names a pool twice"));
             }
             if r.usd < 0.0 {
-                return Err(format!("targets file {shown}: the route {:#x}, {:#x} is worth {}", r.pools[0], r.pools[1], r.usd));
+                return Err(format!("targets file {shown}: {named} is worth {}", r.usd));
             }
-            if r.trigger_usd.is_some_and(|v| v.iter().any(|x| *x < 0.0)) {
+            if r.trigger_usd.as_ref().is_some_and(|v| v.iter().any(|x| *x < 0.0)) {
                 return Err(format!("targets file {shown}: {named}'s trigger split {:?} is negative", r.trigger_usd));
             }
         }
@@ -231,21 +256,33 @@ impl Targets {
                 (Arc::clone(edges), lists)
             });
             // `load` refuses a route named twice: one entry a route.
-            by_route.entry((r.start, r.pools)).or_insert(RouteWinners { all: own_all, bands });
+            by_route.entry(key_of(r.start, &r.pools)).or_insert(RouteWinners { all: own_all, bands });
         }
         self.everyone = RouteWinners { all, bands: None };
         self.winners = by_route;
-        self.by_key = self.routes.iter().enumerate().map(|(i, r)| ((r.start, r.pools), i)).collect();
+        self.by_key = self.routes.iter().enumerate().map(|(i, r)| (key_of(r.start, &r.pools), i)).collect();
+    }
+
+    /// P1-2: the route `start` through `pools`, start-in first, if targeted
+    /// ([`key_of`]: a longer route in either order of its other pools).
+    pub fn route_through(&self, start: Address, pools: &[Address]) -> Option<&TargetRoute> {
+        self.by_key.get(&key_of(start, pools)).and_then(|i| self.routes.get(*i))
     }
 
     /// The route `start` into `start_in`, then `other`, if targeted.
     fn route(&self, start: Address, start_in: Address, other: Address) -> Option<&TargetRoute> {
-        self.by_key.get(&(start, [start_in, other])).and_then(|i| self.routes.get(*i))
+        self.route_through(start, &[start_in, other])
     }
 
     /// Every pool a targeted route uses.
     pub fn pools(&self) -> BTreeSet<Address> {
-        self.routes.iter().flat_map(|r| r.pools).collect()
+        self.routes.iter().flat_map(|r| r.pools.iter().copied()).collect()
+    }
+
+    /// P1-2: the targeted routes of more than two pools, each with its start
+    /// token: what the frontier builds cycles through (`build_routes`).
+    pub fn longer_routes(&self) -> Vec<(Address, Vec<Address>)> {
+        self.routes.iter().filter(|r| r.pools.len() > 2).map(|r| (r.start, r.pools.clone())).collect()
     }
 
     /// Whether the route `start_in`, then `other`, is targeted, in any start
@@ -270,7 +307,21 @@ impl Targets {
     /// R49: the route's value by the pool its trades began on, `start_in`'s
     /// first; `None` for a route it does not target or has no split for.
     pub fn trigger_usd_for(&self, start: Address, start_in: Address, other: Address) -> Option<[f64; 2]> {
-        self.route(start, start_in, other).and_then(|r| r.trigger_usd)
+        self.trigger_split(start, &[start_in, other]).and_then(|t| <[f64; 2]>::try_from(t).ok())
+    }
+
+    /// P1-2: [`Self::trigger_usd_for`] for a route through `pools`, each
+    /// pool's share in `pools`' order, whatever order the census listed
+    /// them in.
+    pub fn trigger_split(&self, start: Address, pools: &[Address]) -> Option<Vec<f64>> {
+        let r = self.route_through(start, pools)?;
+        let split = r.trigger_usd.as_deref()?;
+        pools.iter().map(|p| r.pools.iter().position(|q| q == p).and_then(|i| split.get(i).copied())).collect()
+    }
+
+    /// P1-2: [`Self::usd_for`] for a route through `pools`.
+    pub fn usd_through(&self, start: Address, pools: &[Address]) -> f64 {
+        self.route_through(start, pools).map_or(0.0, |r| r.usd)
     }
 
     /// The winners' bids an arm on the route `start` into `start_in`, then
@@ -283,7 +334,12 @@ impl Targets {
     /// R41.2: the winners an arm on that route bids against, by the gap it
     /// would take: `bids_for`'s, banded when the census banded them.
     pub fn winners_for(&self, start: Address, start_in: Address, other: Address) -> RouteWinners {
-        self.winners.get(&(start, [start_in, other])).unwrap_or(&self.everyone).clone()
+        self.winners_through(start, &[start_in, other])
+    }
+
+    /// P1-2: [`Self::winners_for`] for a route through `pools`.
+    pub fn winners_through(&self, start: Address, pools: &[Address]) -> RouteWinners {
+        self.winners.get(&key_of(start, pools)).unwrap_or(&self.everyone).clone()
     }
 
     /// R38: the contest sample the arms' `best_share` bids against, or why

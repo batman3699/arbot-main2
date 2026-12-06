@@ -18,8 +18,8 @@ const HOUR_MS: u64 = 3_600_000;
 const POOL_A: &str = "0x00000000000000000000000000000000000000a1";
 const POOL_B: &str = "0x00000000000000000000000000000000000000b2";
 
-fn pools() -> [Address; 2] {
-    [POOL_A.parse().unwrap(), POOL_B.parse().unwrap()]
+fn pools() -> Vec<Address> {
+    vec![POOL_A.parse().unwrap(), POOL_B.parse().unwrap()]
 }
 
 fn tx(byte: u8) -> B256 {

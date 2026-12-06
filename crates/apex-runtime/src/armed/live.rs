@@ -390,7 +390,7 @@ struct InFlight {
 }
 
 struct Readable {
-    pools: [Address; 2],
+    pools: Vec<Address>,
     size: U256,
     /// R37: the start token when not WETH.
     start: Option<Address>,
@@ -964,7 +964,7 @@ impl ArmedLive {
         };
         let submitting = LiveRecord::Submitting {
             arm_id: attempt.arm_id,
-            pools: attempt.read.pools,
+            pools: attempt.read.pools.clone(),
             sender,
             nonce: attempt.nonce,
             tx: signed.hash,
@@ -1159,7 +1159,7 @@ impl ArmedLive {
         info!(%sender, nonce, tx = %sent.tx, success = r.success, net_wei = net, "armed live: landed");
         let landed = LiveRecord::Landed {
             arm_id: sent.arm_id,
-            pools: sent.pools,
+            pools: sent.pools.clone(),
             sender,
             nonce,
             tx: sent.tx,
@@ -1322,7 +1322,7 @@ fn in_wei(units: u128, [num, den]: &[String; 2]) -> Option<u128> {
 
 fn readable(arm: &Arm) -> Option<Readable> {
     Some(Readable {
-        pools: [arm.pools[0].parse().ok()?, arm.pools[1].parse().ok()?],
+        pools: arm.pools.iter().map(|p| p.parse().ok()).collect::<Option<Vec<Address>>>()?,
         size: U256::from_dec_str(&arm.size_wei).ok()?,
         start: arm.start,
         start_per_eth: arm.start_per_eth.clone(),

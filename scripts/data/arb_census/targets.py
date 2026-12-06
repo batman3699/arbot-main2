@@ -25,6 +25,14 @@ the next. The file says how many ranked within the cut and why (``skipped``),
 and what the census found eligible (``eligible``), so the selected routes'
 share of the value can be read before ``--top`` is raised (ops/host/ARMED.md
 §8).
+
+P1-2: ``--triangles N`` adds the N most valuable three-hop routes beside the
+``--top`` pairs, ranked by the same value, their pools in trade order (the race
+census's ``route``). A triangle never takes a pair's place: the pairs are what
+the lane trades and has measured, and only LeanExecutor4 arms a triangle. The
+default is none. A day cached before the race census recorded trade order
+ranks no triangle of its own; the file names those days
+(``triangles.unordered_days``).
 """
 from __future__ import annotations
 
@@ -56,6 +64,11 @@ SMALL_SAMPLE = 40
 # R37: the tokens a route may start in, and gain.
 STARTS = frozenset({WETH, USDC})
 VENUES = race.OURS | {race.V4}
+# P1-2: the most hops a route may have. LeanExecutor4's search arms three
+# (four would walk too few steps to be worth a place: apex-runtime's
+# N_HOP_LIMIT), and by default the pairs every lane arms.
+MAX_HOPS = 3
+DEFAULT_MAX_HOPS = 2
 # R44: Slipstream's third factory, as the census names it and as a day cached
 # before it had a name does. Its routes are targets only while its inventory
 # is on the host: without that file the runtime loads none of its pools
@@ -170,16 +183,24 @@ def route_start(arb: Mapping[str, Any]) -> str | None:
     return _normalise(gains[0])
 
 
-def route_key(arb: Mapping[str, Any]) -> tuple[str, str] | None:
-    """Return (start-in pool, other pool), preserving route direction.
+def route_key(arb: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """Return the route's pools in trade order: (start-in pool, other pool)
+    for a pair, preserving route direction.
 
     The start-in pool took the start token (R37's ``start_in``). A cache
     written before R37 has none: a WETH route falls back to ``weth_in``,
-    and any other route is skipped, never guessed."""
+    and any other route is skipped, never guessed.
+
+    P1-2: a route of three pools is the race census's ``route``, its pools
+    in the order they traded, start-in first. A day cached before the census
+    recorded one has none, and its route is skipped, never guessed from the
+    log order."""
     pools = arb.get("pools")
     start_in = _normalise(arb.get("start_in"))
     if start_in is None and "start_in" not in arb and route_start(arb) == _normalise(WETH):
         start_in = _normalise(arb.get("weth_in"))
+    if isinstance(pools, (list, tuple)) and len(pools) == 3 and start_in is not None:
+        return _trade_order(pools, arb.get("route"), start_in)
     if not isinstance(pools, (list, tuple)) or len(pools) != 2 or start_in is None:
         return None
     normalised = [_normalise(pool) for pool in pools]
@@ -191,34 +212,48 @@ def route_key(arb: Mapping[str, Any]) -> tuple[str, str] | None:
     return (start_in, other)
 
 
-def _build_key(arb: Mapping[str, Any]) -> tuple[str, str, str] | None:
-    """(start-in pool, other pool, start token): one pool order in two start
-    tokens is two opposite trades."""
+def _trade_order(pools: Sequence[Any], route: Any, start_in: str) -> tuple[str, ...] | None:
+    """P1-2: ``route`` as a key, when it names each of ``pools`` once and
+    starts in the pool that took the start token."""
+    if not isinstance(route, (list, tuple)) or len(route) != len(pools):
+        return None
+    ordered = tuple(_normalise(pool) for pool in route)
+    if any(pool is None for pool in ordered) or len(set(ordered)) != len(ordered):
+        return None
+    if set(ordered) != {_normalise(pool) for pool in pools} or ordered[0] != start_in:
+        return None
+    return ordered
+
+
+def _build_key(arb: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """(the route's pools in trade order, then its start token): one pool
+    order in two start tokens is two opposite trades."""
     key, start = route_key(arb), route_start(arb)
-    return None if key is None or start is None else (key[0], key[1], start)
+    return None if key is None or start is None else (*key, start)
 
 
-def _route_key(arb: Mapping[str, Any]) -> tuple[str, str] | None:
+def _route_key(arb: Mapping[str, Any]) -> tuple[str, ...] | None:
     """Backward-compatible private alias for route_key."""
     return route_key(arb)
 
 
-def select(arb: Mapping[str, Any]) -> bool:
+def select(arb: Mapping[str, Any], max_hops: int = DEFAULT_MAX_HOPS) -> bool:
     """Whether an observed arbitrage belongs in the phase-1 target universe.
 
     Eligibility matches the R36 implementation-plan contract, as R37
     widened it: exactly two hops, both venues in ``race.OURS`` or Uniswap
     v4, WETH or USDC as the sole positive gain token, a known start-in pool,
-    and offset zero (the trigger block itself).
+    and offset zero (the trigger block itself). P1-2: up to ``max_hops``
+    hops (at most ``MAX_HOPS``), a longer route's in a known trade order.
     """
     if not isinstance(arb, Mapping):
         return False
 
     pools = arb.get("pools")
-    if not isinstance(pools, (list, tuple)) or len(pools) != 2:
+    if not isinstance(pools, (list, tuple)) or not 2 <= len(pools) <= min(max_hops, MAX_HOPS):
         return False
     hops = _integer(arb.get("hops", len(pools)))
-    if hops != 2:
+    if hops != len(pools):
         return False
 
     venues = arb.get("venues")
@@ -257,7 +292,7 @@ def band(usd: float) -> int:
     return sum(usd >= edge for edge in BAND_EDGES_USD)
 
 
-def sample_small(day: Mapping[str, Any], selected: set[tuple[str, str, str]], rpc: Any,
+def sample_small(day: Mapping[str, Any], selected: set[tuple[str, ...]], rpc: Any,
                  per_route: int = SMALL_SAMPLE) -> int:
     """R41.2: read the receipts of up to ``per_route`` of each selected
     route's eligible winners worth under ``race.VALUED_USD`` on ``day``,
@@ -265,9 +300,10 @@ def sample_small(day: Mapping[str, Any], selected: set[tuple[str, str, str]], rp
     contests. The sample is the lowest transaction hashes, so a rerun reads
     only what an earlier one did not, and one whose receipt did not read is
     marked and passed over. Returns how many were read."""
-    by_route: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    by_route: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
     for arb in day.get("arbs", []):
-        if not select(arb):
+        # Any route of the cut's: `selected` holds only those.
+        if not select(arb, MAX_HOPS):
             continue
         key = _build_key(arb)
         usd = _finite_number(arb.get("usd"))
@@ -288,7 +324,7 @@ def sample_small(day: Mapping[str, Any], selected: set[tuple[str, str, str]], rp
     return len(read)
 
 
-def fill_trigger_pools(day: Mapping[str, Any], selected: set[tuple[str, str, str]], rpc: Any) -> int:
+def fill_trigger_pools(day: Mapping[str, Any], selected: set[tuple[str, ...]], rpc: Any) -> int:
     """R49: give the selected routes' eligible arbitrage of
     ``race.VALUED_USD`` or more on ``day`` the pool its trigger was on, where
     a day cached before the race census recorded it has none. A rerun reads
@@ -296,7 +332,7 @@ def fill_trigger_pools(day: Mapping[str, Any], selected: set[tuple[str, str, str
     again. Returns how many were given a pool."""
     want: list[dict[str, Any]] = []
     for arb in day.get("arbs", []):
-        if not select(arb) or arb.get("trigger_pool") or arb.get("trigger_unread") or not arb.get("trigger"):
+        if not select(arb, MAX_HOPS) or arb.get("trigger_pool") or arb.get("trigger_unread") or not arb.get("trigger"):
             continue
         usd = _finite_number(arb.get("usd"))
         if _build_key(arb) in selected and usd is not None and usd >= race.VALUED_USD:
@@ -343,16 +379,16 @@ def calibration(fit_bids: Sequence[int], held_out_bids: Sequence[int]) -> list[d
 
 
 def _selected_route_observations(
-    days: Sequence[Mapping[str, Any]], selected_routes: set[tuple[str, str, str]],
-) -> tuple[list[int], dict[tuple[str, str, str], list[int]], list[list[int]]]:
+    days: Sequence[Mapping[str, Any]], selected_routes: set[tuple[str, ...]],
+) -> tuple[list[int], dict[tuple[str, ...], list[int]], list[list[int]]]:
     """Return bids for the selected route universe, with one list per day."""
     all_bids: list[int] = []
-    by_route: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    by_route: dict[tuple[str, ...], list[int]] = defaultdict(list)
     by_day: list[list[int]] = []
     for day in days:
         daily: list[int] = []
         for arb in day.get("arbs", []):
-            if not select(arb):
+            if not select(arb, MAX_HOPS):
                 continue
             key = _build_key(arb)
             if key not in selected_routes:
@@ -386,7 +422,8 @@ def _all_finite(value: Any) -> bool:
 
 
 def build(days: Sequence[Mapping[str, Any]], top: int = 50,
-          refuse: Callable[[str], str | None] | None = None) -> dict[str, Any]:
+          refuse: Callable[[str], str | None] | None = None,
+          triangles: int = 0) -> dict[str, Any]:
     """Build Task 2's ``targets.json`` from daily R34 race results.
 
     Route ranking uses accumulated trigger-block arbitrage value. Bid samples
@@ -395,13 +432,21 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
 
     P1-1: with `refuse`, a route through a pool it names a reason for gives
     its place to the next, and the file counts what was passed over.
+
+    P1-2: and the `triangles` most valuable three-hop routes, beside the
+    `top` pairs: a triangle never takes a pair's place.
     """
     if isinstance(top, bool) or not isinstance(top, int) or top < 0:
         raise ValueError("top must be a non-negative integer")
+    if isinstance(triangles, bool) or not isinstance(triangles, int) or triangles < 0:
+        raise ValueError("triangles must be a non-negative integer")
+    max_hops = MAX_HOPS if triangles else DEFAULT_MAX_HOPS
 
-    by_route: dict[tuple[str, str, str], dict[str, Any]] = {}
+    by_route: dict[tuple[str, ...], dict[str, Any]] = {}
     day_labels: list[str] = []
     finite_source_data = True
+    # P1-2: the days cached before the race census recorded trade order.
+    unordered_days: list[str] = []
 
     for day in days:
         label = _day_label(day)
@@ -410,9 +455,12 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
         arbs = day.get("arbs", [])
         if not isinstance(arbs, list):
             raise ValueError(f"day {label or '<unknown>'} has a non-list arbs field")
+        if max_hops > 2 and any(isinstance(arb, Mapping) and _integer(arb.get("hops")) == 3 and "route" not in arb
+                                for arb in arbs):
+            unordered_days.append(label or "<unknown>")
 
         for arb in arbs:
-            if not select(arb):
+            if not select(arb, max_hops):
                 continue
             key = _build_key(arb)
             if key is None:
@@ -439,9 +487,9 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
                 if parsed_gas is None or parsed_gas <= 0:
                     finite_source_data = False
 
-            item = by_route.setdefault(key, {"pools": [key[0], key[1]], "start": key[2], "usd": 0.0,
+            item = by_route.setdefault(key, {"pools": list(key[:-1]), "start": key[-1], "usd": 0.0,
                                              "arbs": 0, "_bids": [], "_bands": [[] for _ in range(len(BAND_EDGES_USD) + 1)],
-                                             "_trigger": [0.0, 0.0]})
+                                             "_trigger": [0.0] * (len(key) - 1)})
             item["usd"] += usd
             item["arbs"] += 1
             # R49: what each of its pools triggered, of its arbitrage of
@@ -463,19 +511,22 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
     ordered = sorted(by_route.items(), key=lambda pair: (-pair[1]["usd"], pair[0]))
     skipped: dict[str, int] = {}
     skipped_usd = 0.0
-    if refuse is None:
-        selected_pairs = ordered[:top]
-    else:
-        selected_pairs = []
-        for key, item in ordered:
-            if len(selected_pairs) == top:
-                break
-            why = next((w for w in (refuse(pool) for pool in item["pools"]) if w), None)
-            if why is None:
-                selected_pairs.append((key, item))
-            else:
-                skipped[why] = skipped.get(why, 0) + 1
-                skipped_usd += item["usd"]
+    # P1-2: each length fills its own cut, in the one ranking.
+    cuts, taken = {2: top, 3: triangles}, {2: 0, 3: 0}
+    selected_pairs = []
+    for key, item in ordered:
+        if taken == cuts:
+            break
+        hops = len(item["pools"])
+        if taken[hops] == cuts[hops]:
+            continue
+        why = None if refuse is None else next((w for w in (refuse(pool) for pool in item["pools"]) if w), None)
+        if why is None:
+            selected_pairs.append((key, item))
+            taken[hops] += 1
+        else:
+            skipped[why] = skipped.get(why, 0) + 1
+            skipped_usd += item["usd"]
     selected_keys = {key for key, _ in selected_pairs}
 
     # R41.2: the edges in wei at the last day's ETH price, which the runtime
@@ -491,7 +542,7 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
             # A band with too few of the route's own is left empty: the
             # runtime bids it against the route's R36 list, as before bands.
             row["bands_wei_per_gas"] = [sorted(b) if len(b) >= MIN_ROUTE_BIDS else [] for b in item["_bands"]]
-        if item["_trigger"][0] + item["_trigger"][1] > 0:
+        if sum(item["_trigger"]) > 0:
             # R49: the engine's spike tiers wait on the pool that moves first.
             row["trigger_usd"] = list(item["_trigger"])
         routes.append(row)
@@ -539,22 +590,34 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50,
         # P1-1: the routes that ranked within the cut and would not load.
         payload["skipped"] = {"routes": sum(skipped.values()), "usd": skipped_usd,
                               "by_reason": dict(sorted(skipped.items()))}
+    if triangles:
+        # P1-2: the triangles' own cut, what the census found of them, and
+        # the days whose own triangles could not rank.
+        found = [item for item in by_route.values() if len(item["pools"]) == 3]
+        chosen = [r for r in routes if len(r["pools"]) == 3]
+        payload["triangles"] = {"top": triangles, "routes": len(chosen), "usd": sum(r["usd"] for r in chosen),
+                                "eligible": {"routes": len(found), "usd": sum(item["usd"] for item in found)},
+                                "unordered_days": unordered_days}
     payload["ok"] = bool(enough_days and routes and finite_source_data and _all_finite(payload))
     return payload
 
 
-def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping[str, Any]],
+                   max_hops: int = DEFAULT_MAX_HOPS) -> list[dict[str, Any]]:
     """Compare trigger-block market value with realised Landed records by day/route.
 
     Task 8 records route pools WETH-in first. Matching preserves that order,
     so reverse-direction opportunities remain distinct. If test/legacy input
     has no day labels at all, the function falls back to a route-level aggregate
     without a ``day`` field; production census data is date-labelled.
+
+    P1-2: routes of up to ``max_hops`` pools, a longer one's in trade order
+    on both sides (the arm records its legs' pools so).
     """
     labelled_days = {label for day in days if (label := _day_label(day))}
     use_days = bool(labelled_days)
-    market: dict[tuple[str | None, tuple[str, str]], float] = defaultdict(float)
-    ours: dict[tuple[str | None, tuple[str, str]], dict[str, int]] = defaultdict(
+    market: dict[tuple[str | None, tuple[str, ...]], float] = defaultdict(float)
+    ours: dict[tuple[str | None, tuple[str, ...]], dict[str, int]] = defaultdict(
         lambda: {"ours_landed": 0, "ours_net_wei": 0}
     )
 
@@ -564,7 +627,7 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
         if not isinstance(arbs, list):
             continue
         for arb in arbs:
-            if not select(arb):
+            if not select(arb, max_hops):
                 continue
             key = route_key(arb)
             usd = _finite_number(arb.get("usd"))
@@ -575,11 +638,12 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
         if not isinstance(record, Mapping) or record.get("kind") != "landed":
             continue
         pools = record.get("pools")
-        if not isinstance(pools, (list, tuple)) or len(pools) != 2:
+        if not isinstance(pools, (list, tuple)) or not 2 <= len(pools) <= min(max_hops, MAX_HOPS):
             continue
-        route = (_normalise(pools[0]), _normalise(pools[1]))
-        if route[0] is None or route[1] is None or route[0] == route[1]:
+        normalised = tuple(_normalise(pool) for pool in pools)
+        if any(pool is None for pool in normalised) or len(set(normalised)) != len(normalised):
             continue
+        route: tuple[str, ...] = tuple(str(pool) for pool in normalised)
         at_ms = _integer(record.get("at_ms"))
         if use_days:
             if at_ms is None:
@@ -601,7 +665,7 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
     rows: list[dict[str, Any]] = []
     for day_label, pools in keys:
         row: dict[str, Any] = {
-            "pools": [pools[0], pools[1]],
+            "pools": list(pools),
             "market_usd": market.get((day_label, pools), 0.0),
             "ours_landed": ours[(day_label, pools)]["ours_landed"],
             "ours_net_wei": ours[(day_label, pools)]["ours_net_wei"],
@@ -610,9 +674,9 @@ def ours_vs_market(days: Sequence[Mapping[str, Any]], landings: Iterable[Mapping
             row["day"] = day_label
         rows.append(row)
     if use_days:
-        rows.sort(key=lambda row: (row.get("day", ""), -row["market_usd"], row["pools"][0], row["pools"][1]))
+        rows.sort(key=lambda row: (row.get("day", ""), -row["market_usd"], row["pools"]))
     else:
-        rows.sort(key=lambda row: (-row["market_usd"], row["pools"][0], row["pools"][1]))
+        rows.sort(key=lambda row: (-row["market_usd"], row["pools"]))
     return rows
 
 def fork_block(rpc: Any, resolver: Any) -> int | None:
@@ -917,6 +981,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data", default="/opt/apex/data/base", help="the inventory root: which venues are switched on")
     parser.add_argument("--v4-hooks", default=DEFAULT_V4_HOOKS,
                         help="the runtime's v4 hook allowlist (universe.v4_hooks): a hooked v4 pool off it is not loaded")
+    parser.add_argument("--triangles", type=int, default=0,
+                        help="P1-2: the most valuable three-hop routes to add beside the --top pairs (default: 0). "
+                             "Only with armed.sized.executor4 configured: the runtime builds no triangle without it")
     args = parser.parse_args(argv)
     global VENUES
     VENUES = venues_for(Path(args.data))
@@ -936,6 +1003,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--days must be >= 1")
     if args.top < 1:
         parser.error("--top must be >= 1")
+    if args.triangles < 0:
+        parser.error("--triangles must be >= 0")
     if not math.isfinite(args.rate) or args.rate <= 0:
         parser.error("--rate must be finite and > 0")
 
@@ -958,7 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # R41.2: the selected routes' cheap winners, read once into each day's
     # cache; the ranking is by value alone, so the second build selects the
     # same routes.
-    selected = {(r["pools"][0], r["pools"][1], r["start"]) for r in build(days, args.top, refuse)["routes"]}
+    selected = {(*r["pools"], r["start"]) for r in build(days, args.top, refuse, args.triangles)["routes"]}
     for day, data in zip(days_to_process, days):
         read = sample_small(data, selected, rpc)
         # R49: and the pools their triggers were on, where the cache has none.
@@ -966,7 +1035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if read or pools:
             _atomic_gzip_json(race_dir / f"race-{day}.json.gz", data)
             print(f"{day}: read {read} cheap winners' receipts, {pools} trigger pools", flush=True)
-    targets = build(days, args.top, refuse)
+    targets = build(days, args.top, refuse, args.triangles)
     passed, eligible = targets["skipped"], targets["eligible"]
     if passed["routes"]:
         print(f"P1-1: {passed['routes']} routes the runtime would not load passed over (${passed['usd']:,.0f}): "
@@ -975,6 +1044,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     share = chosen / eligible["usd"] if eligible["usd"] > 0 else 0.0
     print(f"P1-1: {len(targets['routes'])} routes hold ${chosen:,.0f} of the ${eligible['usd']:,.0f} the census "
           f"found on {eligible['routes']} eligible routes ({share:.0%})", flush=True)
+    if "triangles" in targets:
+        t = targets["triangles"]
+        print(f"P1-2: {t['routes']} of them three-hop, holding ${t['usd']:,.0f} of the ${t['eligible']['usd']:,.0f} "
+              f"the census found on {t['eligible']['routes']} eligible triangles", flush=True)
+        if t["unordered_days"]:
+            print(f"P1-2: {len(t['unordered_days'])} days cached before the census recorded trade order rank no "
+                  f"triangle of their own: {', '.join(t['unordered_days'])}", flush=True)
     # R38: the armed bid's contest sample, from our own judged fires. It
     # never changes whether the targets publish.
     contest.attach_contest(targets, var_dir, Path(args.live_ledger), days_to_process)
@@ -990,7 +1066,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.share_out:
         landings = _load_landings(Path(args.live_ledger))
-        comparison = ours_vs_market(days, landings)
+        comparison = ours_vs_market(days, landings, MAX_HOPS if args.triangles else DEFAULT_MAX_HOPS)
         _atomic_json(Path(args.share_out), comparison)
         print(f"wrote {len(comparison)} per-day/per-route market comparisons to {args.share_out}", flush=True)
     return 0 if published else 1

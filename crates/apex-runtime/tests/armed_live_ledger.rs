@@ -20,7 +20,7 @@ fn tx(byte: u8) -> B256 {
 fn submitting(sender: Address, nonce: u64, hash: B256, worst_case_wei: u128, at_ms: u64) -> LiveRecord {
     LiveRecord::Submitting {
         arm_id: u64::from(hash.as_slice()[0]),
-        pools: [addr(0xa1), addr(0xb2)],
+        pools: vec![addr(0xa1), addr(0xb2)],
         sender,
         nonce,
         tx: hash,
@@ -42,7 +42,7 @@ fn answered(hash: B256, accepted: Option<bool>, answer: &str, at_ms: u64) -> Liv
 fn landed(sender: Address, nonce: u64, hash: B256, net_wei: i128, at_ms: u64) -> LiveRecord {
     LiveRecord::Landed {
         arm_id: u64::from(hash.as_slice()[0]),
-        pools: [addr(0xa1), addr(0xb2)],
+        pools: vec![addr(0xa1), addr(0xb2)],
         sender,
         nonce,
         tx: hash,
@@ -281,7 +281,7 @@ fn all_record_variants_round_trip_and_wei_are_decimal_strings() {
     let records = vec![
         LiveRecord::Submitting {
             arm_id: 9,
-            pools: [addr(0xa1), addr(0xb2)],
+            pools: vec![addr(0xa1), addr(0xb2)],
             sender: addr(1),
             nonce: 7,
             tx: tx(1),

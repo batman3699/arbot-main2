@@ -152,6 +152,17 @@ contract LeanSizerNTest is Test {
         );
     }
 
+    /// P1-2: the runtime's model of the search's gas (`SEARCH4` in
+    /// `crates/apex-runtime/src/live/gas.rs`) by the work the Rust mirror
+    /// counted on the case: its compute terms, with the mocks' reads (a
+    /// boundary 4,500, a net 3,100; the runtime prices the pools' dearer).
+    function modelled(string memory e) internal view returns (uint256) {
+        string memory w = string.concat(e, ".work");
+        return 1_000 * num(string.concat(w, ".evals")) + 3_600 * num(string.concat(w, ".legs"))
+            + 1_800 * num(string.concat(w, ".swap_steps")) + 4_500 * num(string.concat(w, ".bounds"))
+            + 3_100 * num(string.concat(w, ".nets"));
+    }
+
     function check(string memory name, string memory e, Sized memory s) internal view {
         assertEq(s.size, vm.parseUint(str(string.concat(e, ".size"))), string.concat(name, " size"));
         assertEq(s.mid, vm.parseUint(str(string.concat(e, ".mid"))), string.concat(name, " mid"));
@@ -198,6 +209,8 @@ contract LeanSizerNTest is Test {
                 num(string.concat(c, ".max_steps"))
             );
             emit log_named_uint(string.concat(names[n], " search gas"), g);
+            // The model holds the search under it, case by case.
+            assertLe(g, modelled(e), string.concat(names[n], ": the search's gas is over the model of its work"));
             if (g > most) most = g;
             if (s.size != 0) {
                 swapAll(names[n], e, hops, start, s);

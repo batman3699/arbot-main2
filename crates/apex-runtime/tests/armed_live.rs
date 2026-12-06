@@ -162,8 +162,8 @@ fn arm(arm_id: u64, slot: u16, bid: u128, gas_limit: u64) -> Arm {
         trigger_leg: 0,
         rung: 1,
         step: 3,
-        pools: [format!("{:#x}", Address::repeat_byte(0xa1)), format!("{:#x}", Address::repeat_byte(0xb2))],
-        venues: ["UniswapV3".into(), "Slipstream".into()],
+        pools: vec![format!("{:#x}", Address::repeat_byte(0xa1)), format!("{:#x}", Address::repeat_byte(0xb2))],
+        venues: vec!["UniswapV3".into(), "Slipstream".into()],
         predicates: vec![
             Predicate::Storage { address: "0xa1".into(), slot: "0x0".into(), mask: None, op: Op::AtLeast, value: "0x1".into() },
             expiry(104),
@@ -332,7 +332,7 @@ fn receipt_in(weth: Address, tx: B256, success: bool, gas_used: u64, price: u128
 fn open_submission(sender: Address, nonce: u64, tx: B256, to_block: u64) -> LiveRecord {
     LiveRecord::Submitting {
         arm_id: 9,
-        pools: [Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)],
+        pools: vec![Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)],
         sender,
         nonce,
         tx,
@@ -1340,7 +1340,7 @@ async fn a_worst_case_reserve_holds_the_arm_s_own_gas_limit() {
 /// holds the dearest pair's.
 #[tokio::test]
 async fn a_no_trade_reserve_is_the_routes_own_venues() {
-    let through = |a: &str, b: &str| Arm { venues: [a.into(), b.into()], ..sized_arm(1, 8, SPIKE_TIER_BASE, GWEI, ETH) };
+    let through = |a: &str, b: &str| Arm { venues: vec![a.into(), b.into()], ..sized_arm(1, 8, SPIKE_TIER_BASE, GWEI, ETH) };
     for (arm, gas) in [
         (through("UniswapV3", "SlipstreamHook"), 190_700u128),
         (through("UniswapV3", "PancakeV3"), 81_700),

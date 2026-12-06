@@ -452,7 +452,7 @@ pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerm
         l1_bound: s.l1_bound,
         min_net: s.min_net,
         max_steps: s.max_steps,
-        read_gas: model.read.of(cycle.legs[0].venue) + model.read.of(cycle.legs[1].venue),
+        read_gas: cycle.legs.iter().map(|l| model.read.of(l.venue)).sum(),
         plan4: s.plan4,
     })
 }
@@ -1073,8 +1073,8 @@ async fn quote_at_fire(
 ) -> Result<(U256, Option<SizedVerdict>), String> {
     let pools: Vec<Address> = arm.pools.iter().filter_map(|p| p.parse().ok()).collect();
     let snap = book_after(reads, specs, hooks, &pools, fire.block, fire.tx_index, logs).await?;
-    let (_, cycles) = frontier::build_starts(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &snap);
-    let cycle = cycle_through(&cycles, &arm.pools).ok_or("the route is not in the reloaded pools")?;
+    let cycles = arm_cycles(arm, &snap)?;
+    let cycle = cycle_through(&cycles, arm.start.unwrap_or(WETH), &arm.pools).ok_or("the route is not in the reloaded pools")?;
     let wei = |s: &str| U256::from_dec_str(s).map_err(|e| e.to_string());
     // R40.1: a sized arm is judged at the size the executor would compute
     // there, at its own gas price: base fee and bid.
@@ -1090,12 +1090,24 @@ async fn quote_at_fire(
     Ok((super::plan::armed_gross(cycle, &snap, wei(&arm.size_wei)?, wei(&arm.mid)?, wei(&arm.output_wei)?)?, None))
 }
 
-/// The cycle through `pools` in leg order. Not by route hash: that carries
-/// each pool's fee, and a Slipstream fee moves with the tick, while the armed
-/// plan names only the pools.
-pub fn cycle_through<'a>(cycles: &'a BTreeMap<RouteId, Cycle>, pools: &[String; 2]) -> Option<&'a Cycle> {
+/// The cycle from `start` through `pools` in leg order. Not by route hash:
+/// that carries each pool's fee, and a Slipstream fee moves with the tick,
+/// while the armed plan names only the pools. By its start too (R37): WETH
+/// into a WETH/USDC pool, then out of another, and USDC into the first, then
+/// out of the second, pass the same pools in the same order, and are opposite
+/// trades.
+pub fn cycle_through<'a>(cycles: &'a BTreeMap<RouteId, Cycle>, start: Address, pools: &[String]) -> Option<&'a Cycle> {
     let pools: Vec<Address> = pools.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    cycles.values().find(|c| c.legs[0].pool == pools[0] && c.legs[1].pool == pools[1])
+    cycles.values().find(|c| c.start == start && c.legs.iter().map(|l| l.pool).eq(pools.iter().copied()))
+}
+
+/// The cycles an arm's route can be on `snap`, its pools reloaded: every
+/// two-pool cycle from WETH or USDC, and P1-2's route through the arm's
+/// pools when it names more than two.
+pub fn arm_cycles(arm: &Arm, snap: &BTreeMap<Address, Arc<crate::live::book::PoolSnapshot>>) -> Result<BTreeMap<RouteId, Cycle>, String> {
+    let pools: Vec<Address> = arm.pools.iter().map(|p| p.parse().map_err(|_| format!("the arm's pool {p} does not read"))).collect::<Result<_, _>>()?;
+    let longer: Vec<(Address, Vec<Address>)> = if pools.len() > 2 { vec![(arm.start.unwrap_or(WETH), pools)] } else { Vec::new() };
+    Ok(frontier::build_routes(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &longer, snap).1)
 }
 
 /// The armed call simulated where it would have run: the fire block's earlier

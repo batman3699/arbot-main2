@@ -344,17 +344,18 @@ impl GasFit {
     }
 }
 
-/// The gas samples' key: the executor's plan, the route's venues, and whether
-/// the fire traded.
+/// The gas samples' key: the executor's plan, the route's venues in leg
+/// order (P1-2: three or four on a longer route), and whether the fire
+/// traded.
 pub fn gas_key(arm: &Arm, traded: bool) -> String {
     let plan = if arm.plan4().is_some() { 4 } else { 3 };
-    format!("plan{plan} {}/{} {}", arm.venues[0], arm.venues[1], if traded { "trade" } else { "no_trade" })
+    format!("plan{plan} {} {}", arm.venues.join("/"), if traded { "trade" } else { "no_trade" })
 }
 
 /// One send armed-live recorded for an arm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Send {
-    pools: [Address; 2],
+    pools: Vec<Address>,
     at_ms: u64,
     to_block: u64,
     tx: B256,
@@ -390,7 +391,7 @@ impl LiveView {
         for r in records {
             match r {
                 LiveRecord::Submitting { arm_id, pools, at_ms, to_block, tx, .. } => {
-                    view.sends.entry(*arm_id).or_default().push(Send { pools: *pools, at_ms: *at_ms, to_block: *to_block, tx: *tx });
+                    view.sends.entry(*arm_id).or_default().push(Send { pools: pools.clone(), at_ms: *at_ms, to_block: *to_block, tx: *tx });
                 }
                 LiveRecord::Answered { tx, accepted: Some(false), .. } => {
                     view.refused.insert(*tx);
@@ -410,7 +411,7 @@ impl LiveView {
     /// send is the arm's only on its pools, sent no earlier than the arm was
     /// made and bound within its window; a landing only by a hash it sent.
     pub fn of_arm(&self, arm: &Arm) -> Option<LiveArm> {
-        let pools: [Address; 2] = [arm.pools[0].parse().ok()?, arm.pools[1].parse().ok()?];
+        let pools: Vec<Address> = arm.pools.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
         let from_ms = (arm.at_ns / 1_000_000).saturating_sub(CLOCK_SLACK_MS);
         let mine: Vec<&Send> = self
             .sends

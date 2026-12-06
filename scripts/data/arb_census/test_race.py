@@ -127,6 +127,70 @@ class Route(unittest.TestCase):
         self.assertIsNone(race.route_of([a, d, e])[3])
 
 
+class TradeOrder(unittest.TestCase):
+    """P1-2: a longer route's pools in the order they traded."""
+
+    S, X, Y = WETH, T, U
+
+    def legs(self):
+        a = Leg("0xh", 1, "uniswap_v3", "pa", {self.S: 100, self.X: -50})
+        b = Leg("0xh", 1, "aerodrome_v2", "pb", {self.X: 50, self.Y: -20})
+        c = Leg("0xh", 1, "slipstream_5e7b", "pc", {self.Y: 20, self.S: -103})
+        return a, b, c
+
+    def test_a_triangle_logged_out_of_order_is_put_in_trade_order(self):
+        a, b, c = self.legs()
+        self.assertEqual(race.trade_order([c, a, b], self.S), ["pa", "pb", "pc"])
+        self.assertEqual(race.trade_order([b, c, a], self.S), ["pa", "pb", "pc"])
+        # A pair, too, for the record: its start-in pool and the other.
+        x = Leg("0xh", 1, "v", "px", {self.X: 50, self.S: -103})
+        self.assertEqual(race.trade_order([x, a], self.S), ["pa", "px"])
+
+    def test_legs_that_do_not_chain_back_to_the_start_have_no_order(self):
+        a, b, c = self.legs()
+        # Two legs take the same token: a split, not a route.
+        split = Leg("0xh", 1, "v", "pd", {self.X: 1, self.Y: -1})
+        self.assertIsNone(race.trade_order([a, b, split, c], self.S))
+        # A pool traded twice.
+        again = Leg("0xh", 1, "v", "pa", {self.Y: 20, self.S: -103})
+        self.assertIsNone(race.trade_order([a, b, again], self.S))
+        # A leg paying out two tokens.
+        two = Leg("0xh", 1, "v", "pc", {self.Y: 20, self.S: -103, U: -1})
+        self.assertIsNone(race.trade_order([a, b, two], self.S))
+        # Ends in a token other than the start's.
+        self.assertIsNone(race.trade_order([a, b], self.S))
+        # Starts in a token no leg takes.
+        self.assertIsNone(race.trade_order([a, b, c], "0x" + "99" * 20))
+
+    def test_a_days_record_of_three_legs_or_more_carries_its_trade_order(self):
+        a, b, c = self.legs()
+        pair = (Leg("0xp", 1, "uniswap_v3", "pa", {self.S: 100, self.X: -50}),
+                Leg("0xp", 1, "aerodrome_v2", "pb", {self.X: 50, self.S: -103}))
+        by_index = {0: c, 1: a, 2: b, 3: pair[1], 4: pair[0]}
+
+        def log(index, tx):
+            return {"topics": ["0xswap"], "blockNumber": "0x5", "transactionIndex": hex(1 if tx == "0xh" else 2),
+                    "logIndex": hex(index), "transactionHash": tx, "address": "0x" + "ab" * 20}
+
+        logs = [log(0, "0xh"), log(1, "0xh"), log(2, "0xh"), log(3, "0xp"), log(4, "0xp")]
+        rpc = mock.Mock()
+        rpc.call.return_value = logs
+        resolver = mock.Mock(meta={}, failed=())
+        ledger = mock.Mock(by_block={})
+        ledger.locate.return_value = None
+        with mock.patch.object(race.V, "decode", lambda l, meta: by_index[int(l["logIndex"], 16)]), \
+                mock.patch.object(race.V, "pool_key", lambda l: None), \
+                mock.patch.object(race, "_prices", lambda rpc, legs: ({}, {})), \
+                mock.patch.object(race, "_usd", lambda change, usd, dec: (5.0, None)), \
+                mock.patch.object(race, "read_prio", lambda rpc, want: ({}, [])):
+            day = race._race_day(rpc, resolver, ledger, 5, 5, lambda *a, **k: None)
+        by_tx = {x["tx"]: x for x in day["arbs"]}
+        self.assertEqual(by_tx["0xh"]["pools"], ["pc", "pa", "pb"], "log order, as before")
+        self.assertEqual(by_tx["0xh"]["route"], ["pa", "pb", "pc"])
+        self.assertEqual(by_tx["0xh"]["start_in"], "pa")
+        self.assertNotIn("route", by_tx["0xp"], "a pair's is its start-in pool and the other")
+
+
 class Denim(unittest.TestCase):
     def test_without_a_flashblock_ledger_the_offset_is_counted_in_blocks(self):
         self.assertEqual(race.block_offset(500, 500), 0)

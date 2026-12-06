@@ -98,7 +98,10 @@ pub struct Leg {
 pub struct Cycle {
     pub id: RouteId,
     pub start: Address,
-    pub legs: [Leg; 2],
+    /// In trade order, each leg taking the one before's output. Two for every
+    /// cycle [`cycles`] enumerates; P1-2: three for a census-targeted route
+    /// ([`route_through`]), which only the sized lane on `LeanExecutor4` arms.
+    pub legs: Vec<Leg>,
     pub commitment: RouteCommitment,
 }
 
@@ -133,6 +136,62 @@ fn leg(p: &PoolSnapshot, token_in: Address) -> Leg {
     }
 }
 
+/// The cycle over `legs`, in trade order: its id and commitment.
+fn cycle_of(chain: ChainId, start: Address, legs: Vec<Leg>) -> Cycle {
+    let hash = route_hash(chain, &legs);
+    let id = RouteId(u64::from_be_bytes(hash.0[..8].try_into().unwrap_or([0; 8])));
+    let hops = legs.len();
+    let commitment = RouteCommitment {
+        hops: legs
+            .iter()
+            .map(|l| RouteHop {
+                venue: l.venue.id(),
+                pool: PoolId { chain, address: l.pool },
+                token_in: TokenId { chain, address: l.token_in },
+                token_out: TokenId { chain, address: l.token_out },
+                fee_ppm: l.fee_ppm,
+            })
+            .collect(),
+        complexity_cost: ComplexityCost {
+            hops: u8::try_from(hops).unwrap_or(u8::MAX),
+            external_calls: u16::try_from(hops).unwrap_or(u16::MAX),
+            calldata_bytes: u32::try_from(132 + hops * 196).unwrap_or(u32::MAX),
+            state_deps: u16::try_from(hops).unwrap_or(u16::MAX),
+            tick_crossings: 0,
+            hooks: 0,
+            gas_estimate: 455_000,
+            failure_surface: 0.0,
+        },
+        route_hash: hash,
+    };
+    Cycle { id, start, legs, commitment }
+}
+
+/// P1-2: the cycle from `start` through `pools` in that order, each pool
+/// taking the one before's output and the last returning `start`: a route the
+/// census targets. `None` when a pool is not in `snapshot`, the tokens do not
+/// chain, or a pool is named twice. The census names a route's pools in
+/// trade order, start-in first, but the order is taken from the tokens, so a
+/// file naming the rest in another order builds the same cycle: each next
+/// pool is the one of the rest that takes what the last paid. On a triangle
+/// that order is the only one.
+pub fn route_through(chain: ChainId, start: Address, pools: &[Address], snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>) -> Option<Cycle> {
+    let (first, rest) = pools.split_first()?;
+    let head = snapshot.get(first)?;
+    if head.spec.token0 != start && head.spec.token1 != start {
+        return None;
+    }
+    let mut legs = vec![leg(head, start)];
+    let mut left: Vec<&Arc<PoolSnapshot>> = rest.iter().map(|p| snapshot.get(p)).collect::<Option<_>>()?;
+    while !left.is_empty() {
+        let paid = legs.last()?.token_out;
+        let at = left.iter().position(|p| p.spec.token0 == paid || p.spec.token1 == paid)?;
+        legs.push(leg(left.remove(at), paid));
+    }
+    let distinct: std::collections::BTreeSet<Address> = legs.iter().map(|l| l.pool).collect();
+    (legs.last()?.token_out == start && distinct.len() == legs.len() && legs.len() >= 2).then(|| cycle_of(chain, start, legs))
+}
+
 /// Every 2-hop cycle from `start` over the pools in `snapshot`.
 pub fn cycles(
     chain: ChainId,
@@ -154,33 +213,7 @@ pub fn cycles(
                 }
                 let first = leg(a, start);
                 let second = leg(b, first.token_out);
-                let legs = [first, second];
-                let hash = route_hash(chain, &legs);
-                let id = RouteId(u64::from_be_bytes(hash.0[..8].try_into().unwrap_or([0; 8])));
-                let commitment = RouteCommitment {
-                    hops: legs
-                        .iter()
-                        .map(|l| RouteHop {
-                            venue: l.venue.id(),
-                            pool: PoolId { chain, address: l.pool },
-                            token_in: TokenId { chain, address: l.token_in },
-                            token_out: TokenId { chain, address: l.token_out },
-                            fee_ppm: l.fee_ppm,
-                        })
-                        .collect(),
-                    complexity_cost: ComplexityCost {
-                        hops: 2,
-                        external_calls: 2,
-                        calldata_bytes: 132 + 2 * 196,
-                        state_deps: 2,
-                        tick_crossings: 0,
-                        hooks: 0,
-                        gas_estimate: 455_000,
-                        failure_surface: 0.0,
-                    },
-                    route_hash: hash,
-                };
-                out.push(Cycle { id, start, legs, commitment });
+                out.push(cycle_of(chain, start, vec![first, second]));
             }
         }
     }
@@ -192,11 +225,7 @@ pub fn template(chain: ChainId, c: &Cycle, snapshot: &BTreeMap<Address, Arc<Pool
     RouteTemplate {
         id: c.id,
         chain,
-        topology: vec![
-            TokenId { chain, address: c.start },
-            TokenId { chain, address: c.legs[0].token_out },
-            TokenId { chain, address: c.start },
-        ],
+        topology: std::iter::once(c.start).chain(c.legs.iter().map(|l| l.token_out)).map(|address| TokenId { chain, address }).collect(),
         venue_sequence: c.legs.iter().map(|l| l.venue.id()).collect(),
         fee_variants: c
             .legs
@@ -224,7 +253,7 @@ pub fn template(chain: ChainId, c: &Cycle, snapshot: &BTreeMap<Address, Arc<Pool
         // R29: Morpho Blue, the cheaper loan; the economics falls back to
         // Balancer's vault for an amount Morpho does not cover.
         flash_source: crate::live::lenders::MORPHO_FLASH,
-        expected_gas_class: GasClass::TwoHopConcentrated,
+        expected_gas_class: if c.legs.len() == 2 { GasClass::TwoHopConcentrated } else { GasClass::Deeper },
         last_profitable: None,
     }
 }
@@ -245,9 +274,24 @@ pub fn build_starts(
     starts: &[Address],
     snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
 ) -> (Frontier, BTreeMap<RouteId, Cycle>) {
+    build_routes(chain, starts, &[], snapshot)
+}
+
+/// P1-2: [`build_starts`], and the cycle through each of `routes` (a start
+/// token and its pools, start-in first: the census's routes of three pools)
+/// that [`route_through`] can chain on `snapshot`. Three-pool cycles are not
+/// enumerated: through the hub tokens they would number in the hundreds of
+/// thousands, and the census's value says which of them trade.
+pub fn build_routes(
+    chain: ChainId,
+    starts: &[Address],
+    routes: &[(Address, Vec<Address>)],
+    snapshot: &BTreeMap<Address, Arc<PoolSnapshot>>,
+) -> (Frontier, BTreeMap<RouteId, Cycle>) {
     let mut frontier = Frontier::new();
     let mut by_id = BTreeMap::new();
-    for c in starts.iter().flat_map(|start| cycles(chain, *start, snapshot)) {
+    let longer = routes.iter().filter_map(|(start, pools)| route_through(chain, *start, pools, snapshot));
+    for c in starts.iter().flat_map(|start| cycles(chain, *start, snapshot)).chain(longer) {
         // A template the frontier refuses as inconsistent is not priced either.
         if frontier.insert(template(chain, &c, snapshot)).is_ok() {
             by_id.insert(c.id, c);

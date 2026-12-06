@@ -661,11 +661,12 @@ fn a_fire_s_route_is_found_by_its_pools_whatever_its_fee() {
     let route = armed.values().find(|c| c.legs[0].pool == POOL).unwrap().commitment.route_hash;
     assert!(fired.values().all(|c| c.commitment.route_hash != route), "the fee moved the hash");
     let pools = [format!("{POOL:#x}"), format!("{SLIP:#x}")];
-    let c = cycle_through(&fired, &pools).expect("found by its pools");
+    let c = cycle_through(&fired, frontier::WETH, &pools).expect("found by its pools");
     assert_eq!((c.legs[0].pool, c.legs[1].pool, c.legs[1].fee_ppm), (POOL, SLIP, 1_234));
-    let back = cycle_through(&fired, &[pools[1].clone(), pools[0].clone()]).unwrap();
+    let back = cycle_through(&fired, frontier::WETH, &[pools[1].clone(), pools[0].clone()]).unwrap();
     assert_eq!((back.legs[0].pool, back.legs[1].pool), (SLIP, POOL), "the other direction is the other cycle");
-    assert!(cycle_through(&fired, &[pools[0].clone(), format!("{AERO:#x}")]).is_none());
+    assert!(cycle_through(&fired, frontier::WETH, &[pools[0].clone(), format!("{AERO:#x}")]).is_none());
+    assert!(cycle_through(&fired, apex_exec::lean2::USDC, &pools).is_none(), "and by its start: no USDC cycle was built");
 }
 
 /// R37: a v4 pool's words are PoolManager's, at 256-bit slots; a write there

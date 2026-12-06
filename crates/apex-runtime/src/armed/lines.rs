@@ -51,9 +51,10 @@ pub struct Arm {
     pub trigger_leg: u8,
     pub rung: u8,
     pub step: u32,
-    /// The cycle's two pools, in leg order, lowercase 0x.
-    pub pools: [String; 2],
-    pub venues: [String; 2],
+    /// The cycle's pools, in leg order, lowercase 0x: two, or P1-2's three
+    /// or four on a `LeanExecutor4` arm.
+    pub pools: Vec<String>,
+    pub venues: Vec<String>,
     pub predicates: Vec<Predicate>,
     /// Every watched word's value when armed: the evaluator's starting state.
     pub start_words: Vec<Word>,
@@ -222,9 +223,9 @@ impl Arm {
     pub fn no_trade_gas(&self) -> u64 {
         use crate::live::{gas::{SIZED, SIZED4}, inventory::Venue};
         let model = if self.plan4().is_some() { SIZED4 } else { SIZED };
-        match (Venue::named(&self.venues[0]), Venue::named(&self.venues[1])) {
-            (Some(a), Some(b)) => model.no_trade(a, b),
-            _ => model.no_trade_ceiling(),
+        match self.venues.iter().map(|v| Venue::named(v)).collect::<Option<Vec<Venue>>>() {
+            Some(venues) => model.no_trade_route(&venues),
+            None => model.no_trade_route_ceiling(self.venues.len()),
         }
     }
 

@@ -114,8 +114,11 @@ async fn replay_one(reads: &ChainReads, rpc: &dyn RpcTransport, config: &ShadowC
     let v4_ids: Vec<alloy_primitives::B256> = specs.iter().filter_map(|s| s.v4.map(|k| k.pool_id)).collect();
     let logs = get_logs(rpc, &set, &v4_ids, fire.block, fire.block).await?;
     let snap = book_after(reads, &specs, &hooks, &pools, fire.block, fire.tx_index, &logs).await?;
+    if arm.pools.len() != 2 {
+        return Err("replay sizes two-pool routes: a longer one is LeanExecutor4's search".into());
+    }
     let (_, cycles) = frontier::build_starts(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &snap);
-    let cycle = cycle_through(&cycles, &arm.pools).ok_or("the route is not in the reloaded pools")?;
+    let cycle = cycle_through(&cycles, arm.start.unwrap_or(WETH), &arm.pools).ok_or("the route is not in the reloaded pools")?;
     let live = LiveCycle::new(cycle, &snap).ok_or("a pool left its ladder")?;
     let armed = U256::from_dec_str(&arm.size_wei).map_err(|e| e.to_string())?;
     let single = single_tick_size(&live, armed * 4);

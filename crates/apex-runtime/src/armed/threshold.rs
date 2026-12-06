@@ -333,7 +333,7 @@ pub struct NetAt {
 /// The trade `LeanExecutor3` would make with the trigger `step` from where it
 /// is and the other pool as `other`, bidding `bid_wei_per_gas` over the base
 /// fee: the mirror's walk, quote and early exit. None when it would not trade,
-/// or would net nothing.
+/// or would net nothing. A two-leg cycle's: [`net_across`] for any.
 #[allow(clippy::too_many_arguments)]
 pub fn net_at(
     cycle: &Cycle,
@@ -345,8 +345,28 @@ pub fn net_at(
     terms: &super::plan::SizedTerms,
     bid_wei_per_gas: u128,
 ) -> Option<NetAt> {
-    let trigger = pair[leg].triggered(move_of(&pair[leg], trigger_up(cycle, leg), step))?;
-    let book = map_of(cycle, with(pair, leg, &trigger, other));
+    let mut at = pair.clone();
+    at[1usize.checked_sub(leg)?] = Arc::new(other.clone());
+    net_across(cycle, pair, leg, &at, step, px, terms, bid_wei_per_gas)
+}
+
+/// P1-2: [`net_at`] on a cycle of any length, every pool but the trigger as
+/// `at` holds it (in leg order; the trigger's place is not read).
+#[allow(clippy::too_many_arguments)]
+pub fn net_across(
+    cycle: &Cycle,
+    pools: &[Arc<PoolSnapshot>],
+    leg: usize,
+    at: &[Arc<PoolSnapshot>],
+    step: u32,
+    px: &Pricing,
+    terms: &super::plan::SizedTerms,
+    bid_wei_per_gas: u128,
+) -> Option<NetAt> {
+    let here = pools.get(leg)?;
+    let trigger = here.triggered(move_of(here, trigger_up(cycle, leg), step))?;
+    let mut book: BTreeMap<Address, Arc<PoolSnapshot>> = cycle.legs.iter().map(|l| l.pool).zip(at.iter().cloned()).collect();
+    book.insert(cycle.legs.get(leg)?.pool, Arc::new(trigger));
     let price = U256::from(px.costs.wei_per_gas.saturating_add(bid_wei_per_gas));
     let super::plan::SizedOutcome::Trade { gross, walked, size, .. } = super::plan::sized_trade(cycle, &book, terms, price, &px.gas)
     else {
@@ -359,10 +379,32 @@ pub fn net_at(
 }
 
 /// The other pool at its adverse edge: `band` steps the way that closes the
-/// gap, against the cycle's swap there.
+/// gap, against the cycle's swap there. A two-leg cycle's: [`adverse_pools`]
+/// for any.
 pub fn adverse_edge(cycle: &Cycle, pair: &[Arc<PoolSnapshot>; 2], leg: usize, band: u32) -> Option<PoolSnapshot> {
-    let other = 1 - leg;
+    let other = 1usize.checked_sub(leg)?;
     pair[other].moved(move_of(&pair[other], !trigger_up(cycle, other), band))
+}
+
+/// P1-2: every pool but the trigger at its adverse edge, together, in leg
+/// order (the trigger where it is): the worst the predicates let them be.
+pub fn adverse_pools(cycle: &Cycle, pools: &[Arc<PoolSnapshot>], leg: usize, band: u32) -> Option<Vec<Arc<PoolSnapshot>>> {
+    pools
+        .iter()
+        .enumerate()
+        .map(|(i, p)| if i == leg { Some(Arc::clone(p)) } else { p.moved(move_of(p, !trigger_up(cycle, i), band)).map(Arc::new) })
+        .collect()
+}
+
+/// P1-2: each pool but the trigger at its band's lower and upper edge, in
+/// price, in leg order.
+pub fn band_edges(pools: &[Arc<PoolSnapshot>], leg: usize, band: u32) -> Option<Vec<[PoolSnapshot; 2]>> {
+    pools
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != leg)
+        .map(|(_, p)| Some([p.moved(move_of(p, false, band))?, p.moved(move_of(p, true, band))?]))
+        .collect()
 }
 
 /// The smallest step from `from` at which `pays` holds, `pays` growing with
@@ -399,8 +441,9 @@ pub struct SizedArmPoint {
     pub step: u32,
     /// The trigger pool at the threshold.
     pub trigger: PoolSnapshot,
-    /// The other pool at its band's lower and upper edge, in price.
-    pub edges: [PoolSnapshot; 2],
+    /// Each other pool at its band's lower and upper edge, in price, in leg
+    /// order: one for a two-leg cycle.
+    pub edges: Vec<[PoolSnapshot; 2]>,
     pub bid: crate::armed::bid::ArmBid,
     pub gas: u64,
     pub grid: [(u32, f64); 6],
@@ -419,7 +462,7 @@ pub struct SizedArmPoint {
 #[allow(clippy::too_many_arguments)]
 pub fn sized_points(
     cycle: &Cycle,
-    pair: &[Arc<PoolSnapshot>; 2],
+    pools: &[Arc<PoolSnapshot>],
     leg: usize,
     px: &Pricing,
     terms: &super::plan::SizedTerms,
@@ -428,17 +471,13 @@ pub fn sized_points(
     inputs: &crate::armed::engine::BidInputs,
     cap_wei_per_gas: u128,
 ) -> Vec<SizedArmPoint> {
-    let other = 1 - leg;
-    let (Some(adverse), Some(lo), Some(hi)) = (
-        adverse_edge(cycle, pair, leg, band),
-        pair[other].moved(move_of(&pair[other], false, band)),
-        pair[other].moved(move_of(&pair[other], true, band)),
-    ) else {
+    // P1-2: every other pool at its adverse edge at once, and each one's band.
+    let (Some(adverse), Some(edges)) = (adverse_pools(cycle, pools, leg, band), band_edges(pools, leg, band)) else {
         return Vec::new();
     };
-    let at = |o: &PoolSnapshot, step: u32, bid: u128| net_at(cycle, pair, leg, o, step, px, terms, bid);
+    let at = |o: &[Arc<PoolSnapshot>], step: u32, bid: u128| net_across(cycle, pools, leg, o, step, px, terms, bid);
     let Some(bare) = smallest(1, |s| at(&adverse, s, 0).is_some()) else { return Vec::new() };
-    let Some(reference) = at(&pair[other], bare + TIER1_BID_STEPS, 0) else { return Vec::new() };
+    let Some(reference) = at(pools, bare + TIER1_BID_STEPS, 0) else { return Vec::new() };
     let bid_for = |n: &NetAt| {
         // R41.2: against the winners of gaps the point's size.
         let winners = inputs.winners_at(n.net_wei);
@@ -447,16 +486,15 @@ pub fn sized_points(
         // then moves out to where the lifted bid still pays.
         crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, cap_wei_per_gas)
     };
-    let edges = [lo, hi];
-    let point = |tier: u8, step: u32, bid: crate::armed::bid::ArmBid| arm_point(cycle, pair, leg, px, terms, &edges, tier, step, bid, reference.gas);
+    let point = |tier: u8, step: u32, bid: crate::armed::bid::ArmBid| arm_point(cycle, pools, leg, px, terms, &edges, tier, step, bid, reference.gas);
     let Some(one_bid) = bid_for(&reference) else { return Vec::new() };
     let Some(one) = smallest(bare, |s| at(&adverse, s, one_bid.sent.per_gas).is_some()) else { return Vec::new() };
     let Some(first) = point(1, one, one_bid) else { return Vec::new() };
     let mut out = vec![first];
     let target = reference.net_wei.saturating_mul(U256::from(tier2_multiple));
-    let big = smallest(one, |s| at(&pair[other], s, one_bid.sent.per_gas).is_some_and(|n| n.net_wei >= target));
+    let big = smallest(one, |s| at(pools, s, one_bid.sent.per_gas).is_some_and(|n| n.net_wei >= target));
     if let Some(two_step) = big {
-        if let Some(two_bid) = at(&pair[other], two_step, 0).and_then(|surplus| bid_for(&surplus)) {
+        if let Some(two_bid) = at(pools, two_step, 0).and_then(|surplus| bid_for(&surplus)) {
             let doubled = two_bid.sent.per_gas >= one_bid.sent.per_gas.saturating_mul(2) && two_bid.sent.per_gas > one_bid.sent.per_gas;
             let pays = at(&adverse, two_step, two_bid.sent.per_gas).is_some();
             if doubled && pays {
@@ -473,19 +511,19 @@ pub fn sized_points(
 #[allow(clippy::too_many_arguments)]
 fn arm_point(
     cycle: &Cycle,
-    pair: &[Arc<PoolSnapshot>; 2],
+    pools: &[Arc<PoolSnapshot>],
     leg: usize,
     px: &Pricing,
     terms: &super::plan::SizedTerms,
-    edges: &[PoolSnapshot; 2],
+    edges: &[[PoolSnapshot; 2]],
     tier: u8,
     step: u32,
     bid: crate::armed::bid::ArmBid,
     gas: u64,
 ) -> Option<SizedArmPoint> {
-    let other = 1 - leg;
-    let at = |s: u32| net_at(cycle, pair, leg, &pair[other], s, px, terms, bid.sent.per_gas);
-    let trigger = pair[leg].triggered(move_of(&pair[leg], trigger_up(cycle, leg), step))?;
+    let at = |s: u32| net_across(cycle, pools, leg, pools, s, px, terms, bid.sent.per_gas);
+    let here = pools.get(leg)?;
+    let trigger = here.triggered(move_of(here, trigger_up(cycle, leg), step))?;
     let mut grid = [(0u32, 0f64); 6];
     // The grid's first point is the threshold itself: its trade is priced once.
     let mut at_step = None;
@@ -498,7 +536,7 @@ fn arm_point(
         *g = (s, n.map_or(0.0, |n| n.net_wei.as_u128() as f64));
     }
     let gas = at_step.map_or(gas, |n| n.gas);
-    Some(SizedArmPoint { tier, step, trigger, edges: edges.clone(), bid, gas, grid })
+    Some(SizedArmPoint { tier, step, trigger, edges: edges.to_vec(), bid, gas, grid })
 }
 
 /// R43: the first spike tier's number: 1 and 2 are [`sized_points`]'.
@@ -576,7 +614,7 @@ pub fn fire_net(reach: u32, at_reach: U256, chance: &dyn Fn(u32) -> f64, net: im
 #[allow(clippy::too_many_arguments)]
 pub fn spike_point(
     cycle: &Cycle,
-    pair: &[Arc<PoolSnapshot>; 2],
+    pools: &[Arc<PoolSnapshot>],
     leg: usize,
     px: &Pricing,
     terms: &super::plan::SizedTerms,
@@ -588,18 +626,16 @@ pub fn spike_point(
     chance: &dyn Fn(u32) -> f64,
 ) -> Option<SizedArmPoint> {
     use crate::armed::bid::{arm_bid, share_below, ArmBid, Bid, BidChoice};
-    let other = 1 - leg;
-    let adverse = adverse_edge(cycle, pair, leg, band)?;
-    let lo = pair[other].moved(move_of(&pair[other], false, band))?;
-    let hi = pair[other].moved(move_of(&pair[other], true, band))?;
-    let at = |o: &PoolSnapshot, step: u32, bid: u128| net_at(cycle, pair, leg, o, step, px, terms, bid);
+    let adverse = adverse_pools(cycle, pools, leg, band)?;
+    let edges = band_edges(pools, leg, band)?;
+    let at = |o: &[Arc<PoolSnapshot>], step: u32, bid: u128| net_across(cycle, pools, leg, o, step, px, terms, bid);
     let least = U256::from(spec.least_net_wei);
-    let reach = smallest(from, |s| at(&pair[other], s, 0).is_some_and(|n| n.net_wei >= least))?;
-    let surplus = at(&pair[other], reach, 0)?;
+    let reach = smallest(from, |s| at(pools, s, 0).is_some_and(|n| n.net_wei >= least))?;
+    let surplus = at(pools, reach, 0)?;
     let winners = inputs.winners_at(surplus.net_wei);
     let model = arm_bid(winners, inputs.sample, inputs.model, surplus.net_wei, surplus.gas, spec.cap_wei_per_gas);
     // R57.1: the share is of what a fire is expected to net, not of the least.
-    let fire = fire_net(reach, surplus.net_wei, chance, |s| at(&pair[other], s, 0).map(|n| n.net_wei));
+    let fire = fire_net(reach, surplus.net_wei, chance, |s| at(pools, s, 0).map(|n| n.net_wei));
     let share = fire.saturating_mul(U256::from(spec.bid_share_bps)) / U256::from(10_000u32) / U256::from(surplus.gas.max(1));
     let share = if share > U256::from(spec.cap_wei_per_gas) { spec.cap_wei_per_gas } else { share.as_u128() };
     let bid = if share > model.sent.per_gas {
@@ -611,7 +647,7 @@ pub fn spike_point(
     // out to where the lifted bid still pays at the adverse edge.
     let bid = crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, spec.cap_wei_per_gas)?;
     let step = smallest(reach, |s| at(&adverse, s, bid.sent.per_gas).is_some())?;
-    arm_point(cycle, pair, leg, px, terms, &[lo, hi], tier, step, bid, surplus.gas)
+    arm_point(cycle, pools, leg, px, terms, &edges, tier, step, bid, surplus.gas)
 }
 
 /// Σ over the grid of P(the move ends in that bucket) × the net there:

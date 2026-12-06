@@ -28,6 +28,16 @@ def arb(pools=("pa", "pb"), weth_in="pa", venues=("uniswap_v3", "aerodrome_v2"),
 V4_ID = "0x" + "c1" * 32
 
 
+def tri(route=("pa", "pb", "pc"), logged=None, gain=(WETH,), venues=("uniswap_v3", "aerodrome_v2", "slipstream_5e7b"),
+        usd=10.0, offset=0, **kw):
+    """P1-2: a three-hop race record: its pools as logged (in trade order
+    unless `logged` says otherwise) and the census's trade order, `route`."""
+    out = arb(pools=logged or route, weth_in=route[0] if gain == (WETH,) else None, venues=venues, gain=gain,
+              offset=offset, usd=usd, hops=3, start_in=route[0], **kw)
+    out["route"] = list(route)
+    return out
+
+
 
 def v4_record(pool_id, currency0=WETH, currency1="0x" + "a1" * 20, fee=3000, hooks="0x" + "0" * 40):
     return {"pool_id": pool_id, "currency0": currency0, "currency1": currency1, "fee": fee,
@@ -439,6 +449,126 @@ class MarketShare(unittest.TestCase):
             {"kind": "landed", "pools": ["pa", "pb"], "net_wei": "1000"}
         ]), [{"pools": ["pa", "pb"], "market_usd": 0.0,
               "ours_landed": 1, "ours_net_wei": 1000}])
+
+
+class ThreeHops(unittest.TestCase):
+    """P1-2: three-hop routes, in trade order, in a cut of their own and only
+    when asked for."""
+
+    def test_a_triangle_is_eligible_only_when_asked_for_and_in_a_known_trade_order(self):
+        t = tri(logged=("pc", "pa", "pb"))
+        self.assertFalse(T.select(t), "pairs only by default: nothing changes until LeanExecutor4 arms")
+        self.assertTrue(T.select(t, 3))
+        self.assertEqual(T.route_key(t), ("pa", "pb", "pc"), "trade order, whatever the log order")
+        self.assertEqual(T._build_key(t), ("pa", "pb", "pc", WETH))
+        self.assertEqual(T._build_key(tri(gain=(USDC,))), ("pa", "pb", "pc", USDC))
+        self.assertNotEqual(T.route_key(tri(route=("pc", "pb", "pa"))), T.route_key(t), "the other way round")
+        # A day cached before the census recorded trade order: never guessed.
+        unordered = tri()
+        del unordered["route"]
+        self.assertFalse(T.select(unordered, 3))
+        self.assertIsNone(T.route_key(unordered))
+        # The census found no order (a split, a pool traded twice).
+        self.assertFalse(T.select(dict(tri(), route=None), 3))
+        # An order of other pools, from another start, naming one twice, or short.
+        for route in (["pa", "pb", "pd"], ["pb", "pc", "pa"], ["pa", "pb", "pb"], ["pa", "pb"]):
+            self.assertFalse(T.select(dict(tri(), route=route), 3), route)
+        # The rest of the rule is the pairs': our venues, a start token, the
+        # trigger block, a hop count that is the pools'.
+        self.assertFalse(T.select(tri(venues=("uniswap_v3", "aerodrome_v2", "balancer_v2")), 3))
+        self.assertFalse(T.select(tri(gain=("0x" + "33" * 20,)), 3))
+        self.assertFalse(T.select(tri(offset=1), 3))
+        self.assertFalse(T.select(dict(tri(), hops=4), 3))
+        # Four hops are never targets, and a pair is selected as before.
+        quad = dict(arb(pools=("pa", "pb", "pc", "pd"), hops=4, start_in="pa"), route=["pa", "pb", "pc", "pd"])
+        self.assertFalse(T.select(quad, 3) or T.select(quad, 4))
+        self.assertTrue(T.select(arb(), 3))
+        self.assertEqual(T.route_key(arb()), ("pa", "pb"))
+
+    def test_triangles_take_a_cut_of_their_own_by_value_in_trade_order(self):
+        days = [{"eth_usd": 2500.0, "arbs": [
+            tri(logged=("pc", "pa", "pb"), usd=20.0),
+            tri(usd=5.0),                            # the same route, logged in trade order
+            tri(route=("pc", "pb", "pa"), usd=1.0),  # the other way round: another route
+            arb(pools=("pd", "pe"), weth_in="pd", usd=10.0),
+            arb(pools=("pf", "pg"), weth_in="pf", usd=2.0),
+            arb(pools=("ph", "pi"), weth_in="ph", usd=0.5),
+        ]}] * 3
+        pairs = T.build(days, top=2)
+        self.assertEqual([r["pools"] for r in pairs["routes"]], [["pd", "pe"], ["pf", "pg"]])
+        self.assertEqual(pairs["eligible"], {"routes": 3, "usd": 37.5})
+        self.assertNotIn("triangles", pairs, "the default file is as before")
+        out = T.build(days, top=2, triangles=1)
+        self.assertEqual([(r["pools"], r["start"], r["usd"], r["arbs"]) for r in out["routes"]],
+                         [(["pa", "pb", "pc"], WETH, 75.0, 6), (["pd", "pe"], WETH, 30.0, 3),
+                          (["pf", "pg"], WETH, 6.0, 3)], "no pair gives its place to a triangle")
+        self.assertEqual(out["eligible"], {"routes": 5, "usd": 115.5})
+        self.assertEqual(out["triangles"], {"top": 1, "routes": 1, "usd": 75.0,
+                                            "eligible": {"routes": 2, "usd": 78.0}, "unordered_days": []})
+        self.assertTrue(out["ok"])
+        both = T.build(days, top=1, triangles=5)
+        self.assertEqual([r["pools"] for r in both["routes"]], [["pa", "pb", "pc"], ["pd", "pe"], ["pc", "pb", "pa"]])
+        for bad in (-1, True, 1.0):
+            with self.assertRaises(ValueError):
+                T.build(days, triangles=bad)
+
+    def test_a_refused_pool_anywhere_in_a_triangle_passes_it_over(self):
+        days = [{"arbs": [tri(usd=50.0), tri(route=("pc", "pb", "pa"), usd=20.0),
+                          arb(pools=("pd", "pe"), weth_in="pd", usd=10.0)]}] * 3
+        out = T.build(days, top=1, refuse=lambda pool: "dynamic fee" if pool == "px" else None, triangles=1)
+        self.assertEqual([r["pools"] for r in out["routes"]], [["pa", "pb", "pc"], ["pd", "pe"]])
+        out = T.build(days, top=1, refuse=lambda pool: "dynamic fee" if pool == "pc" else None, triangles=1)
+        self.assertEqual([r["pools"] for r in out["routes"]], [["pd", "pe"]])
+        self.assertEqual(out["skipped"], {"routes": 2, "usd": 210.0, "by_reason": {"dynamic fee": 2}})
+        self.assertEqual(out["triangles"]["routes"], 0)
+
+    def test_a_triangles_value_is_split_by_its_trigger_pool_in_trade_order(self):
+        rows = [dict(tri(logged=("pc", "pa", "pb"), usd=30.0), trigger_pool="pc"),
+                dict(tri(usd=6.0), trigger_pool="PA"), tri(usd=2.0)]
+        out = T.build([{"arbs": rows}] * 3, top=50, triangles=50)
+        self.assertEqual(out["routes"][0]["trigger_usd"], [18.0, 0.0, 90.0])
+
+    def test_days_cached_before_trade_order_rank_no_triangle_and_are_named(self):
+        old = tri(usd=40.0)
+        del old["route"]
+        days = [{"date": "2026-12-01", "arbs": [old, arb(usd=1.0)]},
+                {"date": "2026-12-02", "arbs": [tri(usd=3.0)]},
+                {"date": "2026-12-03", "arbs": [arb(usd=1.0)]}]
+        out = T.build(days, top=50, triangles=50)
+        self.assertEqual(out["triangles"]["unordered_days"], ["2026-12-01"])
+        self.assertEqual([(r["pools"], r["usd"]) for r in out["routes"]], [(["pa", "pb", "pc"], 3.0), (["pa", "pb"], 2.0)])
+
+    def test_the_selected_triangles_winners_and_trigger_pools_are_read(self):
+        t = dict(tri(logged=("pc", "pa", "pb"), usd=5.0), trigger=[7, 1, 3])
+        out = T.build([{"arbs": [t]}] * 3, top=50, triangles=50)
+        # main's selected set, from the file's rows, is the arbitrage's own key.
+        selected = {(*r["pools"], r["start"]) for r in out["routes"]}
+        self.assertEqual(selected, {T._build_key(t)})
+        with mock.patch.object(race, "read_trigger_pools", return_value=[]) as m:
+            T.fill_trigger_pools({"arbs": [t]}, selected, object())
+        self.assertEqual(m.call_args[0][1], [t])
+        cheap = dict(tri(usd=0.5), tx="0x01")
+        with mock.patch.object(race, "read_prio", return_value=({}, [])) as m:
+            T.sample_small({"arbs": [cheap]}, selected, object())
+        self.assertEqual(m.call_args[0][1], [cheap])
+
+    def test_our_landed_triangles_are_set_against_their_market(self):
+        day = {"day": "2026-10-25", "arbs": [tri(logged=("pc", "pa", "pb"), usd=10.0), arb(usd=5.0)]}
+        landed = [{"kind": "landed", "pools": ["pa", "pb", "pc"], "net_wei": "1000", "at_ms": 1792900000000},
+                  {"kind": "landed", "pools": ["pa", "pb"], "net_wei": "7", "at_ms": 1792900000000}]
+        pair = {"day": "2026-10-25", "pools": ["pa", "pb"], "market_usd": 5.0, "ours_landed": 1, "ours_net_wei": 7}
+        self.assertEqual(T.ours_vs_market([day], landed), [pair], "pairs only by default")
+        self.assertEqual(T.ours_vs_market([day], landed, 3), [
+            {"day": "2026-10-25", "pools": ["pa", "pb", "pc"], "market_usd": 10.0, "ours_landed": 1,
+             "ours_net_wei": 1000},
+            pair])
+
+    def test_the_command_refuses_a_negative_triangle_cut(self):
+        argv = ["--race", "r", "--out", "o", "--meta", "m", "--live-ledger", "l", "--triangles", "-1"]
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"), mock.patch.object(T, "VENUES", T.VENUES), \
+                self.assertRaises(SystemExit) as refused:
+            T.main(argv)
+        self.assertEqual(refused.exception.code, 2, "the parser's refusal, before any RPC")
 
 
 class UtcBlockRange(unittest.TestCase):

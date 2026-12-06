@@ -344,14 +344,14 @@ fn a_spike_sender_waits_on_the_deeper_pool() {
 fn a_spike_legs_rank_follows_the_census_trigger_split() {
     assert_eq!(spike_rank(1_000.0, None, 0, true), 1_000.0, "without a split, R48's");
     assert_eq!(spike_rank(1_000.0, None, 1, false), 1_000.0 * LAGGARD_RANK);
-    assert_eq!(spike_rank(1_000.0, Some([0.0, 0.0]), 1, false), 1_000.0 * LAGGARD_RANK, "an empty split says nothing");
+    assert_eq!(spike_rank(1_000.0, Some(&[0.0, 0.0]), 1, false), 1_000.0 * LAGGARD_RANK, "an empty split says nothing");
     // Route #2 on 2026-11-20: its $2,169 trade began on the shallower pool.
-    let deep = spike_rank(2_224.0, Some([0.0, 2_169.0]), 0, true);
-    let shallow = spike_rank(2_224.0, Some([0.0, 2_169.0]), 1, false);
+    let deep = spike_rank(2_224.0, Some(&[0.0, 2_169.0]), 0, true);
+    let shallow = spike_rank(2_224.0, Some(&[0.0, 2_169.0]), 1, false);
     assert!(shallow > 10.0 * deep, "{shallow} against {deep}");
     assert!(shallow <= 2_224.0, "never more than the route's value");
-    let leader = spike_rank(1_000.0, Some([20.0, 0.0]), 1, true);
-    let one_trade = spike_rank(1_000.0, Some([20.0, 0.0]), 0, false);
+    let leader = spike_rank(1_000.0, Some(&[20.0, 0.0]), 1, true);
+    let one_trade = spike_rank(1_000.0, Some(&[20.0, 0.0]), 0, false);
     assert!(leader > one_trade, "$20 of trades does not outweigh depth: {leader} against {one_trade}");
 }
 
@@ -366,7 +366,7 @@ fn a_spike_sender_waits_where_the_census_saw_the_trades_start() {
     snap.insert(UNI, Arc::new(p));
     let e = e
         .with_rank(Arc::new(|c| if c.legs[0].pool == CAKE { 7.0 } else { 0.0 }))
-        .with_trigger_usd(Arc::new(|c| (c.legs[0].pool == CAKE).then_some([500.0, 0.0])));
+        .with_trigger_usd(Arc::new(|c| (c.legs[0].pool == CAKE).then(|| vec![500.0, 0.0])));
     let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
     let spikes: Vec<_> = arms(&lines).into_iter().filter(|a| a.rung >= SPIKE_TIER_BASE).collect();
     assert_eq!(spikes.len(), 1);
@@ -1014,8 +1014,8 @@ fn the_sized_engine_asks_each_cycle_s_winners_in_its_start_token() {
     let settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
     let asked: Arc<std::sync::Mutex<BTreeSet<(Address, Address, Address)>>> = Arc::default();
     let seen = Arc::clone(&asked);
-    let e = SizedEngine::new(cycles.clone(), settings, BTreeSet::new()).with_bids(Arc::new(move |start, a, b| {
-        seen.lock().unwrap().insert((start, a, b));
+    let e = SizedEngine::new(cycles.clone(), settings, BTreeSet::new()).with_bids(Arc::new(move |start, pools: &[Address]| {
+        seen.lock().unwrap().insert((start, pools[0], pools[1]));
         apex_runtime::armed::targets::RouteWinners::unbanded(vec![0])
     }));
     let px = Pricing { start_per_eth: apex_runtime::armed::threshold::start_per_eth(&snap), ..px() };

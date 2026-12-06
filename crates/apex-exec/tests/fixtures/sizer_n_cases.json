@@ -14,7 +14,14 @@
           "40822696012180885340"
         ],
         "size": "40653670081769210445",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 1,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 1
+        }
       },
       "max_steps": 8,
       "path": [
@@ -67,7 +74,14 @@
           "503240426929904546925"
         ],
         "size": "500000000000000000000",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -122,7 +136,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -185,7 +206,14 @@
           "923937053185021608327"
         ],
         "size": "919892088537948680901",
-        "steps": 3
+        "steps": 3,
+        "work": {
+          "bounds": 7,
+          "evals": 4,
+          "legs": 12,
+          "nets": 4,
+          "swap_steps": 19
+        }
       },
       "max_steps": 8,
       "path": [
@@ -256,7 +284,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 8,
       "path": [
@@ -315,7 +350,14 @@
           "1047572604413320039303"
         ],
         "size": "1043130324763201067133",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -374,7 +416,14 @@
           "1047765881652738314984"
         ],
         "size": "1043322782401625691569",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -434,7 +483,14 @@
           "3125263357582453555"
         ],
         "size": "3107740436944973694",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 8,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -509,7 +565,14 @@
           "742694598375260784213"
         ],
         "size": "739652148493679934325",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 12,
+          "nets": 1,
+          "swap_steps": 10
+        }
       },
       "max_steps": 8,
       "path": [
@@ -584,7 +647,14 @@
           "321535147562451045630"
         ],
         "size": "319229458518230600011",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 15,
+          "legs": 38,
+          "nets": 1,
+          "swap_steps": 35
+        }
       },
       "max_steps": 8,
       "path": [
@@ -647,7 +717,14 @@
           "3431515492483490678352"
         ],
         "size": "3397882711078222491554",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 5
+        }
       },
       "max_steps": 16,
       "path": [
@@ -706,7 +783,14 @@
           "642041175892768596412"
         ],
         "size": "630673908959281896777",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 16,
+          "legs": 37,
+          "nets": 0,
+          "swap_steps": 34
+        }
       },
       "max_steps": 1,
       "path": [
@@ -765,7 +849,14 @@
           "824026700427446868498"
         ],
         "size": "809859130051297535979",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 16,
+          "legs": 39,
+          "nets": 0,
+          "swap_steps": 50
+        }
       },
       "max_steps": 2,
       "path": [
@@ -824,7 +915,14 @@
           "2465343605014556058"
         ],
         "size": "2457203568512551769",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 8,
       "path": [
@@ -882,7 +980,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 4,
       "path": [
@@ -936,7 +1041,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 4,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 4,
       "path": [
@@ -1016,7 +1128,14 @@
           "152173756837455575663"
         ],
         "size": "150060917567578832079",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 4,
+          "evals": 15,
+          "legs": 45,
+          "nets": 2,
+          "swap_steps": 56
+        }
       },
       "max_steps": 3,
       "path": [
@@ -1082,7 +1201,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 1,
       "path": [
@@ -1140,7 +1266,14 @@
           "114974780494107578637"
         ],
         "size": "113800393708625006949",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 12,
+          "nets": 1,
+          "swap_steps": 10
+        }
       },
       "max_steps": 8,
       "path": [
@@ -1229,7 +1362,14 @@
           "4470458776208530756"
         ],
         "size": "4404022067442022448",
-        "steps": 3
+        "steps": 3,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 9,
+          "nets": 2,
+          "swap_steps": 10
+        }
       },
       "max_steps": 8,
       "path": [
@@ -1289,7 +1429,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 2,
       "path": [
@@ -1362,7 +1509,14 @@
           "4012654943255310428"
         ],
         "size": "4000000000000000000",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 1,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 1
+        }
       },
       "max_steps": 3,
       "path": [
@@ -1421,7 +1575,14 @@
           "9433708496647676274"
         ],
         "size": "9425230351095367434",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -1492,7 +1653,14 @@
           "4023366700003032732753"
         ],
         "size": "3998919016439612955571",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 8,
       "path": [
@@ -1558,7 +1726,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 1,
       "path": [
@@ -1633,7 +1808,14 @@
           "52313375231392498756"
         ],
         "size": "51619214727180116891",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 9,
+          "nets": 2,
+          "swap_steps": 10
+        }
       },
       "max_steps": 4,
       "path": [
@@ -1699,7 +1881,14 @@
           "448977527858780803"
         ],
         "size": "436657865963908312",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 20,
+          "legs": 60,
+          "nets": 1,
+          "swap_steps": 75
+        }
       },
       "max_steps": 2,
       "path": [
@@ -1797,7 +1986,14 @@
           "16584758029678915534"
         ],
         "size": "16496729967887539922",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 8,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 1,
       "path": [
@@ -1868,7 +2064,14 @@
           "90600877081277776944"
         ],
         "size": "89448107799399677968",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 2,
       "path": [
@@ -1945,7 +2148,14 @@
           "35140439702432767424"
         ],
         "size": "35051846395595820652",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -2022,7 +2232,14 @@
           "893777644807010360750"
         ],
         "size": "884024213408005049735",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 2,
       "path": [
@@ -2092,7 +2309,14 @@
           "44845392591366320150"
         ],
         "size": "44258583999487342892",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 2,
+          "legs": 8,
+          "nets": 0,
+          "swap_steps": 5
+        }
       },
       "max_steps": 4,
       "path": [
@@ -2168,7 +2392,14 @@
           "20208846934843697349"
         ],
         "size": "20033235020223457980",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 12,
+          "nets": 1,
+          "swap_steps": 9
+        }
       },
       "max_steps": 8,
       "path": [
@@ -2248,7 +2479,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 8,
       "path": [
@@ -2327,7 +2565,14 @@
           "177637064669097285515"
         ],
         "size": "176897911174578662832",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 3,
       "path": [
@@ -2398,7 +2643,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 8,
       "path": [
@@ -2479,7 +2731,14 @@
           "17316288999886570816803"
         ],
         "size": "17162879920115970267678",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 2,
       "path": [
@@ -2547,7 +2806,14 @@
           "349679008595928722636"
         ],
         "size": "345689773086916995246",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 8,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 2,
       "path": [
@@ -2633,7 +2899,14 @@
           "33353522889809218243"
         ],
         "size": "33082073945895239103",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 8,
       "path": [
@@ -2699,7 +2972,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 2,
       "path": [
@@ -2774,7 +3054,14 @@
           "161095063600374451502"
         ],
         "size": "159585131057825169661",
-        "steps": 3
+        "steps": 3,
+        "work": {
+          "bounds": 6,
+          "evals": 3,
+          "legs": 9,
+          "nets": 3,
+          "swap_steps": 12
+        }
       },
       "max_steps": 16,
       "path": [
@@ -2855,7 +3142,14 @@
           "662307334849414909"
         ],
         "size": "661612861674236285",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 2,
+          "legs": 6,
+          "nets": 1,
+          "swap_steps": 4
+        }
       },
       "max_steps": 16,
       "path": [
@@ -2927,7 +3221,14 @@
           "262917619812236431290"
         ],
         "size": "262098657930235468216",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 8,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 3,
       "path": [
@@ -3008,7 +3309,14 @@
           "11917794961433832428410"
         ],
         "size": "11760611859822918023903",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 12,
+          "nets": 2,
+          "swap_steps": 10
+        }
       },
       "max_steps": 4,
       "path": [
@@ -3088,7 +3396,14 @@
           "248495886544176197726"
         ],
         "size": "244980695664725395386",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 8,
       "path": [
@@ -3158,7 +3473,14 @@
           "1054793876444859658"
         ],
         "size": "1054403777094085127",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 1,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 1
+        }
       },
       "max_steps": 8,
       "path": [
@@ -3217,7 +3539,14 @@
           "4813552079993355611521"
         ],
         "size": "4758516784293256457678",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 2,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 2
+        }
       },
       "max_steps": 1,
       "path": [
@@ -3285,7 +3614,14 @@
           "1028907486155316767520"
         ],
         "size": "1001958110664895739700",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 17,
+          "legs": 31,
+          "nets": 0,
+          "swap_steps": 28
+        }
       },
       "max_steps": 1,
       "path": [
@@ -3356,7 +3692,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 4,
       "path": [
@@ -3433,7 +3776,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 4,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 2,
       "path": [
@@ -3516,7 +3866,14 @@
           "16964793133770078004"
         ],
         "size": "16934038171144376982",
-        "steps": 4
+        "steps": 4,
+        "work": {
+          "bounds": 8,
+          "evals": 3,
+          "legs": 12,
+          "nets": 4,
+          "swap_steps": 16
+        }
       },
       "max_steps": 8,
       "path": [
@@ -3599,7 +3956,14 @@
           "41252994021422195027"
         ],
         "size": "40000000000000000000",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 3,
       "path": [
@@ -3670,7 +4034,14 @@
           "28678412260319398635"
         ],
         "size": "28398196323560296277",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -3751,7 +4122,14 @@
           "358624852646589148314"
         ],
         "size": "353093291849156572216",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 16,
       "path": [
@@ -3820,7 +4198,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 2,
       "path": [
@@ -3891,7 +4276,14 @@
           "111055187601936717733"
         ],
         "size": "110011480039629939132",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 3,
       "path": [
@@ -3962,7 +4354,14 @@
         "out": "0",
         "outs": [],
         "size": "0",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 0,
+          "evals": 1,
+          "legs": 3,
+          "nets": 0,
+          "swap_steps": 0
+        }
       },
       "max_steps": 2,
       "path": [
@@ -4041,7 +4440,14 @@
           "56946585138490146877"
         ],
         "size": "56881968917126344170",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 16,
       "path": [
@@ -4124,7 +4530,14 @@
           "1499053376643710854767"
         ],
         "size": "1466834004449902872162",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 3,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 6
+        }
       },
       "max_steps": 2,
       "path": [
@@ -4186,7 +4599,14 @@
           "25807429856575066493"
         ],
         "size": "25546798750936872406",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 9,
+          "nets": 2,
+          "swap_steps": 10
+        }
       },
       "max_steps": 3,
       "path": [
@@ -4263,7 +4683,14 @@
           "8442881736145345443365"
         ],
         "size": "8338364851583697636197",
-        "steps": 3
+        "steps": 3,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 3,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4321,7 +4748,14 @@
           "46566393438135063930"
         ],
         "size": "45948428324846118675",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 6,
+          "evals": 3,
+          "legs": 12,
+          "nets": 2,
+          "swap_steps": 12
+        }
       },
       "max_steps": 4,
       "path": [
@@ -4412,7 +4846,14 @@
           "1149524373497769252737"
         ],
         "size": "1144828251553746991685",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4475,7 +4916,14 @@
           "3431515492483490678352"
         ],
         "size": "3397882711078222491554",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 5
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4534,7 +4982,14 @@
           "1896022548132708178842"
         ],
         "size": "1887982377602997108468",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4593,7 +5048,14 @@
           "1409923832355833771434"
         ],
         "size": "1403944985713314188618",
-        "steps": 0
+        "steps": 0,
+        "work": {
+          "bounds": 3,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 3
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4652,7 +5114,14 @@
           "1157301280628458098839"
         ],
         "size": "1152393691496846920951",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4715,7 +5184,14 @@
           "2970893777"
         ],
         "size": "2958053142",
-        "steps": 1
+        "steps": 1,
+        "work": {
+          "bounds": 4,
+          "evals": 3,
+          "legs": 9,
+          "nets": 1,
+          "swap_steps": 8
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4778,7 +5254,14 @@
           "1668905847938027981414"
         ],
         "size": "1654863367939770307097",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 3,
+          "legs": 9,
+          "nets": 2,
+          "swap_steps": 10
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4845,7 +5328,14 @@
           "1623827512883811779543"
         ],
         "size": "1615971432936038907317",
-        "steps": 2
+        "steps": 2,
+        "work": {
+          "bounds": 5,
+          "evals": 2,
+          "legs": 6,
+          "nets": 0,
+          "swap_steps": 5
+        }
       },
       "max_steps": 8,
       "path": [
@@ -4904,7 +5394,14 @@
           "1047572604413320039300"
         ],
         "size": "1043130324763201067133",
-        "steps": 3
+        "steps": 3,
+        "work": {
+          "bounds": 6,
+          "evals": 2,
+          "legs": 6,
+          "nets": 3,
+          "swap_steps": 6
+        }
       },
       "max_steps": 8,
       "path": [

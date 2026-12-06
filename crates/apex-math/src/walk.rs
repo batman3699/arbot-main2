@@ -70,6 +70,9 @@ pub struct Walked {
     pub ladder_end: bool,
     /// Crossing gas of the crossings taken.
     pub cross_gas: u64,
+    /// P1-2: what [`search::search`] did to size three or more hops, which its
+    /// gas follows; nothing for this two-hop walk, whose gas its steps give.
+    pub work: search::Work,
 }
 
 /// A wei amount in start units, rounded up: `ceil(wei × rate / 1e18)`, 1:1 with
@@ -291,7 +294,7 @@ pub fn walk(legs: [WalkLeg; 2], cap: U256, price: WalkPrice, max_steps: u32) -> 
         return None;
     }
     let mut out =
-        Walked { size: U256::zero(), steps: 0, capped: false, truncated: false, ladder_end: false, cross_gas: 0 };
+        Walked { size: U256::zero(), steps: 0, capped: false, truncated: false, ladder_end: false, cross_gas: 0, work: search::Work::default() };
     if !a.load()? || !b.load()? {
         out.ladder_end = true;
         return Some(out);

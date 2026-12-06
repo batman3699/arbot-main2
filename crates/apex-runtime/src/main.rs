@@ -721,9 +721,6 @@ async fn armed_moves_seed() -> ExitCode {
         }
     };
     let include = targets.as_ref().map(apex_runtime::armed::targets::Targets::pools).unwrap_or_default();
-    // Each targeted route's spread, either pool its trigger: what a fire moves.
-    let pairs: Vec<(alloy_primitives::Address, alloy_primitives::Address)> =
-        targets.iter().flat_map(|t| t.routes.iter()).flat_map(|r| [(r.pools[0], r.pools[1]), (r.pools[1], r.pools[0])]).collect();
     let venues = apex_runtime::live::inventory::Venue::ALL.to_vec();
     let hooks = match c.universe.hooks() {
         Ok(h) => h,
@@ -732,13 +729,22 @@ async fn armed_moves_seed() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pools: Vec<alloy_primitives::Address> = match apex_runtime::shadow::universe(&c.inventory, &venues, c.universe.filter(), &include, &hooks) {
-        Ok(specs) => specs.iter().map(|s| s.pool).collect(),
+    let specs = match apex_runtime::shadow::universe(&c.inventory, &venues, c.universe.filter(), &include, &hooks) {
+        Ok(specs) => specs,
         Err(e) => {
             error!(error = %e, "the inventory did not load");
             return ExitCode::FAILURE;
         }
     };
+    let pools: Vec<alloy_primitives::Address> = specs.iter().map(|s| s.pool).collect();
+    // Each targeted route's gap, each of its pools the trigger: what a fire
+    // moves. P1-2: a longer route's whole gap, its pools chained by token.
+    let tokens: std::collections::BTreeMap<_, _> = specs.iter().map(|s| (s.pool, (s.token0, s.token1))).collect();
+    let pairs: Vec<apex_runtime::armed::moves::Gap> = targets
+        .iter()
+        .flat_map(|t| t.routes.iter())
+        .flat_map(|r| apex_runtime::armed::moves::route_gaps(r.start, &r.pools, |p| tokens.get(&p).copied()))
+        .collect();
     let rpc = match apex_chain::rpc::failover::FailoverTransport::connect(std::slice::from_ref(&rpc_url), c.chain_id, Default::default()).await {
         Ok(t) => std::sync::Arc::new(t),
         Err(e) => {

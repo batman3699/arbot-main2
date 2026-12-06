@@ -25,8 +25,8 @@ fn arm() -> Arm {
         trigger_leg: 0,
         rung: 1,
         step: 10,
-        pools: [A.into(), B.into()],
-        venues: ["UniswapV3".into(), "UniswapV3".into()],
+        pools: vec![A.into(), B.into()],
+        venues: vec!["UniswapV3".into(), "UniswapV3".into()],
         // A's price at least 50; B between 9 and 11 with liquidity at least 900.
         predicates: vec![
             storage(A, "0x0", Op::AtLeast, 50),

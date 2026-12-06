@@ -379,7 +379,7 @@ fn a_plan4_trade_pays_its_steps_and_its_limit_covers_them() {
     use apex_math::walk::Walked;
     use apex_runtime::live::gas::SIZED4;
     let (three, four) = (terms(U256::MAX), terms4(U256::MAX));
-    let w = |steps| Walked { size: U256::one(), steps, capped: false, truncated: false, ladder_end: false, cross_gas: 50_000 };
+    let w = |steps| Walked { size: U256::one(), steps, capped: false, truncated: false, ladder_end: false, cross_gas: 50_000, work: Default::default() };
     assert_eq!(three.walk_gas(&w(3)), 50_000);
     assert_eq!(four.walk_gas(&w(3)), 50_000 + 2 * SIZED4.step);
     assert_eq!(four.walk_gas(&w(1)), 50_000, "the first boundary is in the swap's own figure");

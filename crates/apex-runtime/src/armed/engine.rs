@@ -173,9 +173,10 @@ pub struct EngineStats {
 }
 
 /// The measured winners' bids per gas on a route, by the gap they took
-/// (R41.2): asked with the cycle's start token, then its pools, start-in
-/// pool first (R36). WETH into a pool and USDC into it are opposite trades.
-pub type RouteBids = Arc<dyn Fn(Address, Address, Address) -> RouteWinners + Send + Sync>;
+/// (R41.2): asked with the cycle's start token, then its pools in leg order,
+/// start-in pool first (R36). WETH into a pool and USDC into it are opposite
+/// trades.
+pub type RouteBids = Arc<dyn Fn(Address, &[Address]) -> RouteWinners + Send + Sync>;
 
 pub struct Engine {
     cycles: BTreeMap<RouteId, Cycle>,
@@ -226,6 +227,9 @@ pub(super) fn words_of(p: &PoolSnapshot) -> Vec<Word> {
 
 impl Engine {
     pub fn new(cycles: BTreeMap<RouteId, Cycle>, settings: EngineSettings, unarmable: BTreeSet<Address>) -> Self {
+        // P1-2: a threshold arm is a pair's; a longer cycle is the sized
+        // lane's alone (LeanExecutor4 sizes it).
+        let cycles: BTreeMap<RouteId, Cycle> = cycles.into_iter().filter(|(_, c)| c.legs.len() == 2).collect();
         let state = State {
             moves: MoveStats::new(settings.window_s * 1_000_000_000),
             computed: BTreeMap::new(),
@@ -236,7 +240,7 @@ impl Engine {
         let slots = 2 * cycles.values().filter(|c| !c.legs.iter().any(|l| unarmable.contains(&l.pool))).count() as u64;
         Self {
             cycles,
-            bids: Arc::new(|_, _, _| RouteWinners::default()),
+            bids: Arc::new(|_, _| RouteWinners::default()),
             contest: None,
             bid_model: BidModel::BestBid,
             validity_floor: 0,
@@ -516,7 +520,7 @@ impl Engine {
                 let (id, leg) = work[i];
                 let c = &self.cycles[&id];
                 let pair = [Arc::clone(&snapshot[&c.legs[0].pool]), Arc::clone(&snapshot[&c.legs[1].pool])];
-                let winners = (self.bids)(c.start, c.legs[0].pool, c.legs[1].pool);
+                let winners = (self.bids)(c.start, &[c.legs[0].pool, c.legs[1].pool]);
                 // R41.2: each rung against the winners of gaps its size.
                 let inputs = BidInputs {
                     winners: &winners.all,
@@ -587,8 +591,8 @@ impl Engine {
             trigger_leg: leg,
             rung: rung.index,
             step: rung.step,
-            pools: [format!("{:#x}", c.legs[0].pool), format!("{:#x}", c.legs[1].pool)],
-            venues: [format!("{:?}", c.legs[0].venue), format!("{:?}", c.legs[1].venue)],
+            pools: vec![format!("{:#x}", c.legs[0].pool), format!("{:#x}", c.legs[1].pool)],
+            venues: vec![format!("{:?}", c.legs[0].venue), format!("{:?}", c.legs[1].venue)],
             predicates,
             start_words: [words_of(trigger_pool), words_of(other_pool)].concat(),
             start_ticks,

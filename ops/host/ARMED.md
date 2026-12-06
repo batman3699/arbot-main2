@@ -849,9 +849,9 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   taken straight to the recipient: its `Transfer` is from PoolManager, which
   the receipt reader counts as paid. In our own transaction only our
   executor's `take` can make it.
-- Not yet: three- and four-hop plans (the executor trades them; the runtime
-  arms two hops). A hooked pool that is not the trigger is priced as its
-  block's first swap: it may be. An arm that lands a block after its trigger
+- Three hops: §9 (P1-2). Not yet: four (the executor trades them; the
+  census targets none). A hooked pool that is not the trigger is priced as
+  its block's first swap: it may be. An arm that lands a block after its trigger
   finds its hooked trigger uncached and pays up to 137,693 gas more than it
   bid for; the executor's floor still charges the gas it used. The model's
   check against our own receipts is P0-5's (§5g).
@@ -1718,7 +1718,7 @@ Once 500 has held for a day, commit `--top 500` in
 - **Dropping the WETH-pair requirement: nothing to drop for two hops.** A
   two-hop cycle starts in WETH or USDC, so its pair holds one of them, and
   USDC pairs load when targeted (R37). A pair with neither needs three
-  hops (P1-2).
+  hops (P1-2, §9).
 - **v4 dynamic-fee pools: 0.2-0.3% of the priced volume. Not built.** The
   basis is two half-hour samples of v4 `Swap` logs, 2026-12-06, priced
   where the pool's key was known.
@@ -1742,3 +1742,120 @@ Once 500 has held for a day, commit `--top 500` in
     predicates, a census venue and a gas model. That is weeks of work for
     a share of those sums.
   - They come after 500 routes and three hops (P1-2).
+
+## 9. P1-2: three-hop routes
+
+The audit (P1-2) asks for triangles through the hubs, pruned by the census's
+value rather than by enumeration. Built so: the census names the triangles
+that traded, through any tokens, and the sized lane arms them on
+`LeanExecutor4`, whose plan 4 searches a route of three or four hops on chain
+(`LeanSizerN`, at most 24 evaluations and the spot). Nothing changes until
+the operator asks for triangles, and the lane is on `LeanExecutor4` (§5f).
+
+### a. What is built (2026-12-06)
+
+- **The race census records each arbitrage's trade order.** For three
+  legs or more, `route` holds the pools in the order they traded, taken
+  from the legs' token flows (a flash swap's callback can log them out of
+  order). A split, a pool traded twice, or a leg of more than one token
+  each way has none (`null`). Only days computed from this revision carry
+  it: a cached day is not recomputed.
+- **`arb_census.targets --triangles N` (default 0)** adds the N most
+  valuable three-hop routes beside the `--top` pairs, ranked by the same
+  trigger-block value under the pairs' rules: our venues and v4, WETH or
+  USDC as the start and only gain, offset 0, and P1-1's loadable pools. A
+  triangle never takes a pair's place. A day cached before trade order was
+  recorded ranks no triangle of its own. The file's `triangles` block
+  (`top`, `routes`, `usd`, `eligible`, `unordered_days`) and two lines say
+  so:
+
+  ```
+  P1-2: <n> of them three-hop, holding $<usd> of the $<usd> the census found on <n> eligible triangles
+  P1-2: <n> days cached before the census recorded trade order rank no triangle of their own: <days>
+  ```
+
+  The cheap winners' receipts (R41.2) and the trigger pools (R49) are read
+  for the selected triangles as for the pairs, and `--share-out` compares
+  our landed triangles with their market.
+- **The runtime builds a triangle only for `LeanExecutor4`.** With
+  `armed.sized.executor4` set, each three-pool target becomes a cycle,
+  ordered by its tokens (`frontier::build_routes`). The boot logs "the sized
+  lane arms the census's longer routes on LeanExecutor4" with `routes` and
+  `cycles`, and warns with `missing` for a route whose pools did not all
+  load or do not chain. Without `executor4` the file's triangles are
+  ignored; R39 arms pairs only, either way.
+- **How a triangle arms.** Any of its three pools can trigger it. Its arm
+  carries predicates on all three pools: the trigger's as a pair's, and each
+  other pool inside its adverse band. The spike tiers split the route's value
+  by the census's trigger pool, in trade order. The engine's gap statistics
+  key a triangle on its whole cycle.
+- **Its gas stays within what a pair's sender is funded for.** A
+  triangle's arm walks the most tick crossings (at most its tier's
+  `max_steps`) whose gas limit is under `N_HOP_LIMIT`, 2,266,250 gas: the
+  dearest plan 4 pair (two hooked Slipstream pools at 16 steps). §6h's
+  senders are funded for a 2,597,500-gas plan 3 arm at 125 gwei, so a
+  triangle never makes a funded sender skip as `balance`. The cost is the
+  steps:
+  - 3 on Slipstream with two hooked Slipstream pools;
+  - 6 on Uniswap v3, PancakeSwap v3 and Slipstream;
+  - 8 on three Aerodrome v2 pools.
+
+  A route with no step under the limit is not armed. A pair keeps its
+  tier's steps. The search's gas is modelled (`SEARCH4`,
+  `crates/apex-runtime/src/live/gas.rs`); Foundry holds its compute terms
+  above the search's measured gas on 71 fixture cases
+  (`test/lean/LeanSizerN.t.sol`). A NoTrade costs the three pools' reads and
+  one evaluation at the spot.
+- **The evaluator judges a triangle's fires** against `LeanExecutor4`'s
+  code, as a pair's. `apex armed-replay` sizes pairs only and says so for a
+  triangle.
+- **The ledgers name three pools.** A triangle's arm line lists three
+  `pools` and `venues`, and its live ledger records three `pools`. A binary
+  from before this revision cannot open a live ledger holding one. To back
+  triangles out, set `--triangles 0` and let the next census run restart the
+  canary, or remove `executor4`. Do not roll back past this revision once one
+  has been sent.
+
+### b. The steps (the host)
+
+1. **Wait for seven days with trade order.** Each daily run computes one new
+   day. Until all seven carry `route`, the triangles rank on fewer days than
+   the pairs, and the second P1-2 line names the rest.
+2. **Ask for triangles during `LeanExecutor4`'s shadow (§5f)**, so that one
+   shadow day judges them with the pairs. There is no shadow beside a live
+   lane: `apex-shadow` and `apex-canary` share the trader key, and starting
+   one stops the other.
+
+   ```
+   # sed -i 's/ --top \([0-9]*\) / --top \1 --triangles 20 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+3. **Read the day's `apex armed-eval`** for the triangles' arms: their
+   verdicts, and their fires against `LeanExecutor4`'s code. Keep them for
+   the lane's live switch only if they net positive after gas; otherwise
+   set `--triangles 0` first.
+4. **If the lane is already live on `LeanExecutor4`**, the census's
+   triangles go live with its next run. Start with `--triangles 5` and read
+   the next day's `apex armed-eval` and P0-5's calibration (§5g) before
+   raising it. The lane's daily budget, P0-5's gate on each tier group, and
+   the executor's profit check on chain bound what they can lose.
+
+### c. What to expect, and what P1-2 did not build
+
+- **The value is small and spiky.** From 10-18 to 10-26, before Denim, the
+  census found $26.5k of trigger-block three-hop WETH value with v4 in 9
+  days, 69% of it one $18.3k trade. On our venues alone, three hops or more,
+  it found $15.1k (`docs/superpowers/specs/2026-10-28-v4-usdc-armed-lane-design.md`).
+  That is every winner's take, before our share. Ours is likely hundreds of
+  dollars a day, not thousands (an estimate). The census's `triangles` block
+  will say what the market is after Denim.
+- **The steps truncate the search.** At 3 to 8 crossings over three pools, a
+  triangle whose best size crosses more is sized short. The executor still
+  checks its profit on chain.
+- **Four hops: not targeted.** A route of four hooked pools has no step
+  under the limit, and the census's six-to-eight-hop BTC routes are out of
+  reach anyway.
+- **Start tokens stay WETH and USDC.** cbBTC, cbETH and EURC take part as a
+  triangle's middle tokens wherever the census found value. Starting in them
+  is P1-3.

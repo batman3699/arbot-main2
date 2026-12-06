@@ -147,6 +147,31 @@ def route_of(legs):
     return took(V.WETH), [l.pool for l in legs], gain, (took(gain[0]) if len(gain) == 1 else None)
 
 
+def trade_order(legs, start):
+    """P1-2: the legs' pools in the order they traded from ``start``, the sole
+    gain token: each leg takes what the one before paid out, and the last pays
+    ``start`` back. None when the legs do not chain so: a leg taking or paying
+    more than one token, two legs taking the same token (a split), or a pool
+    traded twice. A flash swap's callback can log its legs out of order, so
+    the order is the tokens', not the logs'."""
+    flows = []
+    for leg in legs:
+        took = [t for t, x in leg.deltas.items() if x > 0]
+        paid = [t for t, x in leg.deltas.items() if x < 0]
+        if len(took) != 1 or len(paid) != 1:
+            return None
+        flows.append((leg.pool, took[0], paid[0]))
+    route, token = [], start
+    while flows:
+        nxt = [f for f in flows if f[1] == token]
+        if len(nxt) != 1:
+            return None
+        flows.remove(nxt[0])
+        route.append(nxt[0][0])
+        token = nxt[0][2]
+    return route if token == start and len(set(route)) == len(route) else None
+
+
 def block_offset(arb_block, trigger_block):
     """Blocks from the trigger's to the arbitrage's: the offset once Denim's
     200 ms blocks replace flashblocks, and there is no flashblock ledger."""
@@ -323,10 +348,15 @@ def _race_day(rpc, resolver, ledger, lo, hi, say, back=BACK_BLOCKS):
                     past = {g.pool: _decoded(history.get(g.pool, ()), resolver.meta) for g in legs}
                     weth_in, pools, gain, start_in = route_of(legs)
                     t = trigger_of(past, legs)
-                    arbs.append({"tx": tx, "block": blk, "txi": txi, "venues": venues, "category": category(venues),
-                                 "hops": len(legs), "change": {k: x for k, x in detect.trader_change(legs).items() if x > 0},
-                                 "pools": pools, "weth_in": weth_in, "gain": gain, "start_in": start_in,
-                                 "trigger": t[0] if t else None, "trigger_pool": t[1] if t else None})
+                    arb = {"tx": tx, "block": blk, "txi": txi, "venues": venues, "category": category(venues),
+                           "hops": len(legs), "change": {k: x for k, x in detect.trader_change(legs).items() if x > 0},
+                           "pools": pools, "weth_in": weth_in, "gain": gain, "start_in": start_in,
+                           "trigger": t[0] if t else None, "trigger_pool": t[1] if t else None}
+                    if len(legs) >= 3:
+                        # P1-2: a longer route's pools in trade order (a pair's
+                        # is its start-in pool and the other).
+                        arb["route"] = trade_order(legs, gain[0]) if len(gain) == 1 else None
+                    arbs.append(arb)
             for pos, l in items:
                 k = V.pool_key(l)
                 if k is not None:

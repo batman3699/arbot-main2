@@ -20,7 +20,9 @@ pub enum LiveRecord {
     /// returned successfully (including `sync_data`).
     Submitting {
         arm_id: u64,
-        pools: [Address; 2],
+        /// The arm's pools in leg order: two, or P1-2's three or four. Read
+        /// as a list, so a ledger written with two-pool arrays reads back.
+        pools: Vec<Address>,
         sender: Address,
         nonce: u64,
         tx: B256,
@@ -51,7 +53,7 @@ pub enum LiveRecord {
     },
     Landed {
         arm_id: u64,
-        pools: [Address; 2],
+        pools: Vec<Address>,
         sender: Address,
         nonce: u64,
         tx: B256,
@@ -151,7 +153,7 @@ pub enum Halt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingTx {
     pub arm_id: u64,
-    pub pools: [Address; 2],
+    pub pools: Vec<Address>,
     pub tx: B256,
     pub to_block: u64,
     pub worst_case_wei: u128,
@@ -228,7 +230,7 @@ impl LiveState {
                 if !pending.iter().any(|p| p.tx == *tx) {
                     pending.push(PendingTx {
                         arm_id: *arm_id,
-                        pools: *pools,
+                        pools: pools.clone(),
                         tx: *tx,
                         to_block: *to_block,
                         worst_case_wei: *worst_case_wei,

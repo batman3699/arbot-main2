@@ -4,7 +4,7 @@
 use super::lines::Plan4;
 use crate::live::book::PoolSnapshot;
 use crate::live::calls::{lean2_hop, lean3_hop, lean4_hop, lean_hop};
-use crate::live::gas::{SettlementGas, SIZED};
+use crate::live::gas::{SettlementGas, SEARCH4, SIZED};
 use crate::live::frontier::Cycle;
 use crate::live::lenders::LenderChoice;
 use crate::live::pricing::LiveCycle;
@@ -14,6 +14,7 @@ use apex_exec::lean::{lean_commitment, LeanHop, LeanPlan, SignedLeanPlan};
 use apex_exec::lean2::{lean2_commitment, Lean2Hop, Lean2Lender, Lean2Plan, SignedLean2Plan, StartToken};
 use apex_exec::lean3::{lean3_commitment, Lean3Plan, SignedLean3Plan};
 use apex_exec::lean4::{lean4_commitment, Lean4Plan, SignedLean4Plan};
+use apex_math::walk::search::{quote_route, search_work};
 use apex_math::walk::{quote, walk, to_start, WalkLeg, WalkPrice, Walked};
 use apex_types::compat::u256_to_alloy;
 use ethers_core::types::U256 as EthersU256;
@@ -121,6 +122,9 @@ impl SizedTerms {
     /// hooked pool about 1.56M. A plan 4 hooked hop is limited as its block's
     /// first swap: `hookSaving` comes off only the floor, at execution.
     pub fn gas_limit(&self, cycle: &Cycle, gas: &SettlementGas) -> u64 {
+        if cycle.legs.len() != 2 {
+            return self.search_limit(cycle, gas);
+        }
         let walk = self.plan4.map_or(SIZED.step, |p| p.step_gas);
         let step = gas.crossing_up.of(cycle.legs[0].venue).max(gas.crossing_up.of(cycle.legs[1].venue)).saturating_add(walk);
         let most = self
@@ -131,11 +135,31 @@ impl SizedTerms {
         most.saturating_mul(5).div_ceil(4)
     }
 
+    /// P1-2: a route of three or four hops' limit: [`SEARCH4`]'s ceiling at its
+    /// steps in place of the walk's, each crossing but the first's budget at
+    /// the dearest of its pools' upward crossings, and a quarter more.
+    fn search_limit(&self, cycle: &Cycle, gas: &SettlementGas) -> u64 {
+        let crossing = cycle.legs.iter().map(|l| gas.crossing_up.of(l.venue)).max().unwrap_or(0);
+        let legs = u32::try_from(cycle.legs.len()).unwrap_or(u32::MAX);
+        let most = self
+            .read_gas
+            .saturating_add(u64::from(self.swap_gas))
+            .saturating_add(u64::from(self.overhead))
+            .saturating_add(u64::from(self.max_steps.saturating_sub(1)).saturating_mul(crossing))
+            .saturating_add(SEARCH4.ceiling(legs, u32::from(self.max_steps)));
+        most.saturating_mul(5).div_ceil(4)
+    }
+
     /// P0-2: the gas the walk's boundaries add to a trade: the crossings it
     /// takes, and, for a plan 4 arm, its model's step for each boundary past
     /// the first ([`crate::live::gas::SIZED4`]). Plan 3's model has no such
     /// term: its swap gas was fitted with the steps folded in.
     pub fn walk_gas(&self, walked: &Walked) -> u64 {
+        // P1-2: three or four hops are sized by a search, whose evaluations
+        // are the walk.
+        if walked.work.evals > 0 {
+            return walked.cross_gas.saturating_add(SEARCH4.of(&walked.work));
+        }
         let steps = self.plan4.map_or(0, |p| u64::from(walked.steps.saturating_sub(1)).saturating_mul(p.step_gas));
         walked.cross_gas.saturating_add(steps)
     }
@@ -227,6 +251,9 @@ fn outcome(
     gas: &SettlementGas,
     limits: bool,
 ) -> SizedOutcome {
+    if cycle.legs.len() != 2 {
+        return outcome_n(cycle, book, terms, wei_per_gas, gas, limits);
+    }
     // R51: a v4 pool with a protocol fee on is walked at its composed fee, the
     // book's (R50), which the executor composes the same way at execution
     // (`LeanPools3.load`). R43's deployed LeanExecutor3 refused such a pool.
@@ -266,6 +293,78 @@ fn outcome(
     }
 }
 
+/// P1-2: `LeanExecutor4` on three or four hops: `LeanSizerN`'s search as
+/// [`apex_math::walk::search`] mirrors it, its gas the search's
+/// ([`SizedTerms::walk_gas`]), and the floor checked as on two. Only plan 4
+/// trades them: under plan 3, or on more than four hops, `NoTrade(2)`.
+fn outcome_n(
+    cycle: &Cycle,
+    book: &BTreeMap<Address, Arc<PoolSnapshot>>,
+    terms: &SizedTerms,
+    wei_per_gas: EthersU256,
+    gas: &SettlementGas,
+    limits: bool,
+) -> SizedOutcome {
+    if terms.plan4.is_none() || !(3..=apex_exec::lean4::MAX_HOPS).contains(&cycle.legs.len()) {
+        return SizedOutcome::NoTrade(2);
+    }
+    let Some(legs) = cycle.legs.iter().map(|l| book.get(&l.pool).map(|p| walk_leg(l, p, gas))).collect::<Option<Vec<_>>>() else {
+        return SizedOutcome::NoTrade(2);
+    };
+    let price = WalkPrice { wei_per_gas, rate: terms.plan_rate() };
+    let gross_at = |cap: EthersU256, steps: u32| -> Option<(Walked, EthersU256, EthersU256)> {
+        let (s, work) = search_work(&legs, cap, price, steps)?;
+        let walked = Walked {
+            size: s.size,
+            steps: s.steps,
+            capped: s.capped,
+            truncated: s.truncated,
+            ladder_end: s.ladder_end,
+            cross_gas: s.cross_gas,
+            work,
+        };
+        if s.size.is_zero() {
+            return Some((walked, EthersU256::zero(), EthersU256::zero()));
+        }
+        // Each pool's own swap at the size: what the route returns.
+        let outs = quote_route(&legs, s.size)?;
+        let (mid, out) = (*outs.first()?, *outs.last()?);
+        Some((walked, mid, out.saturating_sub(s.size)))
+    };
+    let Some((walked, mid, gross)) = gross_at(terms.cap, u32::from(terms.max_steps)) else { return SizedOutcome::NoTrade(0) };
+    if walked.size.is_zero() {
+        return SizedOutcome::NoTrade(0);
+    }
+    let ahead = terms.trade_gas(&walked);
+    let cost = EthersU256::from(ahead).saturating_mul(wei_per_gas).saturating_add(EthersU256::from(terms.l1_bound));
+    let floor = to_start(cost, price.rate).unwrap_or(EthersU256::MAX).saturating_add(EthersU256::from(terms.min_net));
+    if gross < floor {
+        return SizedOutcome::NoTrade(1);
+    }
+    let more = |cap, steps| {
+        if !limits {
+            return EthersU256::zero();
+        }
+        gross_at(cap, steps).map_or(EthersU256::zero(), |(_, _, g)| g.saturating_sub(gross))
+    };
+    SizedOutcome::Trade {
+        size: walked.size,
+        mid,
+        gross,
+        walked,
+        beyond_cap: more(EthersU256::MAX, u32::from(terms.max_steps)),
+        beyond_steps: more(terms.cap, u32::from(apex_exec::lean3::MAX_STEPS_LIMIT)),
+    }
+}
+
+/// P1-2: what each hop of `cycle` is given at `size` on `book`: the size, then
+/// each hop's output in turn. `None` when a pool is not in the book or refuses.
+pub fn hop_inputs(cycle: &Cycle, book: &BTreeMap<Address, Arc<PoolSnapshot>>, size: EthersU256, gas: &SettlementGas) -> Option<Vec<EthersU256>> {
+    let legs = cycle.legs.iter().map(|l| book.get(&l.pool).map(|p| walk_leg(l, p, gas))).collect::<Option<Vec<_>>>()?;
+    let outs = quote_route(&legs, size)?;
+    Some(std::iter::once(size).chain(outs).take(cycle.legs.len()).collect())
+}
+
 /// R40.1: the call for `LeanExecutor3`: no size, no hop minimums. A route with
 /// a v4 hop borrows from PoolManager whatever `lender` says, as R37's does.
 /// P0-1: with `terms.plan4`, the call for `LeanExecutor4` at `executor`
@@ -283,6 +382,9 @@ pub fn sized_call(
 ) -> Result<ExecutorCall, String> {
     if let Some(p4) = terms.plan4 {
         return sized_call4(cycle, book, terms, p4, executor, chain_id, deadline, gas);
+    }
+    if cycle.legs.len() != 2 {
+        return Err(format!("LeanExecutor3 trades two hops, not {}", cycle.legs.len()));
     }
     let executor3 = executor;
     let start = match cycle.start {
@@ -346,7 +448,7 @@ fn sized_call4(
         l1_bound: terms.l1_bound,
         min_net: terms.min_net,
         max_steps: terms.max_steps,
-        hops: vec![hop(0)?, hop(1)?],
+        hops: (0..cycle.legs.len()).map(hop).collect::<Result<Vec<_>, String>>()?,
     };
     let declared = lean4_commitment(&plan, chain_id, executor4).map_err(|e| e.to_string())?;
     let checked = SignedLean4Plan::check(plan, declared, chain_id, executor4).map_err(|e| e.to_string())?;
@@ -355,6 +457,7 @@ fn sized_call4(
 
 /// The armed plan's two hops, as `LeanExecutor2` runs them (R37).
 fn armed_hops2(cycle: &Cycle, size: EthersU256, mid: EthersU256, output: EthersU256) -> Result<[Lean2Hop; 2], String> {
+    two_hops(cycle)?;
     let (size, mid, output) = (u256_to_alloy(size), u256_to_alloy(mid), u256_to_alloy(output));
     let repay = size.checked_add(U256::from(1)).ok_or("the size overflows")?;
     Ok([lean2_hop(&cycle.legs[0], mid, mid)?, lean2_hop(&cycle.legs[1], output, repay)?])
@@ -362,9 +465,19 @@ fn armed_hops2(cycle: &Cycle, size: EthersU256, mid: EthersU256, output: EthersU
 
 /// The armed plan's two hops, each with its minimum.
 fn armed_hops(cycle: &Cycle, size: EthersU256, mid: EthersU256, output: EthersU256) -> Result<[LeanHop; 2], String> {
+    two_hops(cycle)?;
     let (size, mid, output) = (u256_to_alloy(size), u256_to_alloy(mid), u256_to_alloy(output));
     let repay = size.checked_add(U256::from(1)).ok_or("the size overflows")?;
     Ok([lean_hop(&cycle.legs[0], mid, mid)?, lean_hop(&cycle.legs[1], output, repay)?])
+}
+
+/// P1-2: R36's plans and the executors before `LeanExecutor4` trade two hops.
+fn two_hops(cycle: &Cycle) -> Result<(), String> {
+    if cycle.legs.len() == 2 {
+        Ok(())
+    } else {
+        Err(format!("this plan trades two hops, not {}", cycle.legs.len()))
+    }
 }
 
 /// The gross of the armed plan on `book`, in its start token (R36, R37): its

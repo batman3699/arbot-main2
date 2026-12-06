@@ -407,8 +407,13 @@ pub fn load_targets(armed: &config::ArmedConfig, now_unix: u64) -> Result<Option
 pub fn armed_cycles(targets: Option<&Targets>, all: &BTreeMap<RouteId, Cycle>) -> BTreeMap<RouteId, Cycle> {
     match targets {
         None => all.clone(),
-        Some(t) => all.iter().filter(|(_, c)| t.has_route(c.start, c.legs[0].pool, c.legs[1].pool)).map(|(k, c)| (*k, c.clone())).collect(),
+        Some(t) => all.iter().filter(|(_, c)| t.route_through(c.start, &route_of(c)).is_some()).map(|(k, c)| (*k, c.clone())).collect(),
     }
+}
+
+/// A cycle's pools in leg order: how the census names its route.
+pub fn route_of(c: &Cycle) -> Vec<Address> {
+    c.legs.iter().map(|l| l.pool).collect()
 }
 
 /// R36: the targeted pools with no inventory record: never loaded, so never
@@ -659,7 +664,21 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
         .map(|(a, p)| (*a, Arc::clone(p)))
         .collect();
     let (frontier, cycles) = frontier::build(base, WETH, &over_floor);
-    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_starts(base, &[WETH, apex_exec::lean2::USDC], &everything).1);
+    // P1-2: the census's routes of three or four pools are cycles only for
+    // LeanExecutor4, the one executor that sizes them: built only when the
+    // sized lane trades on it, and armed by that lane alone.
+    let longer = match (&targets, config.armed.sized.as_ref().and_then(|sz| sz.executor4.as_ref())) {
+        (Some(t), Some(_)) => t.longer_routes(),
+        _ => Vec::new(),
+    };
+    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_routes(base, &[WETH, apex_exec::lean2::USDC], &longer, &everything).1);
+    if !longer.is_empty() {
+        let built = armed_set.values().filter(|c| c.legs.len() > 2).count();
+        info!(routes = longer.len(), cycles = built, "the sized lane arms the census's longer routes on LeanExecutor4");
+        if built < longer.len() {
+            warn!(missing = longer.len() - built, "a longer route's pools are not all loaded, or do not chain: it is not armed");
+        }
+    }
     if targets.is_some() {
         info!(cycles = armed_set.len(), "the arming engine arms the targeted routes' cycles");
     }
@@ -854,11 +873,11 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                     let ranked = targets.clone();
                     let split = targets.clone();
                     let engine = crate::armed::sized::SizedEngine::new(armed_set.clone(), settings, unarmable.clone())
-                        .with_bids(Arc::new(move |start, start_in, other| t.as_ref().map_or_else(Default::default, |t| t.winners_for(start, start_in, other))))
+                        .with_bids(Arc::new(move |start, pools: &[Address]| t.as_ref().map_or_else(Default::default, |t| t.winners_through(start, pools))))
                         // R43: a spike tier's senders go where the census found the most value.
-                        .with_rank(Arc::new(move |c| ranked.as_ref().map_or(0.0, |t| t.usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
+                        .with_rank(Arc::new(move |c| ranked.as_ref().map_or(0.0, |t| t.usd_through(c.start, &route_of(c)))))
                         // R49: and wait on the pool its trades began on.
-                        .with_trigger_usd(Arc::new(move |c| split.as_ref().and_then(|t| t.trigger_usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
+                        .with_trigger_usd(Arc::new(move |c| split.as_ref().and_then(|t| t.trigger_split(c.start, &route_of(c)))))
                         .with_contest(contest.clone(), config.armed.bid_model)
                         // P0-3: no bid under the validity pool's floor.
                         .with_validity_floor(config.armed.validity_floor_wei_per_gas);
@@ -891,7 +910,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     let armed = Arc::new(crate::armed::engine::Engine::new(armed_set.clone(), engine_settings, unarmable)
     .with_bids({
         let t = targets.clone();
-        Arc::new(move |start, start_in, other| t.as_ref().map_or_else(Default::default, |t| t.winners_for(start, start_in, other)))
+        Arc::new(move |start, pools: &[Address]| t.as_ref().map_or_else(Default::default, |t| t.winners_through(start, pools)))
     })
     .with_contest(contest, config.armed.bid_model)
     // P0-3: no bid under the validity pool's floor.

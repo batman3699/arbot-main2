@@ -9,7 +9,7 @@
 use apex_math::cl_math::{get_sqrt_ratio_at_tick, MAX_TICK, MIN_TICK};
 use apex_math::cl_state::ClPoolState;
 use apex_math::cl_swap::TickLadder;
-use apex_math::walk::search::{evaluate, quote_route, search, Searched};
+use apex_math::walk::search::{evaluate, quote_route, search, search_work, Searched};
 use apex_math::walk::{to_start, WalkLeg, WalkPrice, MAX_STEPS, MAX_STEPS_LIMIT};
 use ethers_core::types::U256;
 use serde_json::{json, Value};
@@ -325,7 +325,7 @@ fn sized(c: &Case) -> Searched {
 fn expected(c: &Case) -> Value {
     let books = books(c);
     let legs = legs(c, &books);
-    let s = sized(c);
+    let (s, work) = search_work(&legs, c.cap, price(c), c.max_steps).unwrap_or_else(|| panic!("{}: the search reverted", c.name));
     let outs: Vec<String> = if s.size.is_zero() {
         Vec::new()
     } else {
@@ -336,6 +336,7 @@ fn expected(c: &Case) -> Value {
     json!({
         "size": s.size.to_string(), "mid": s.mid.to_string(), "out": s.out.to_string(), "steps": s.steps,
         "flags": u8::from(s.capped) | (u8::from(s.truncated) << 1), "cross_gas": s.cross_gas, "outs": outs,
+        "work": { "evals": work.evals, "legs": work.legs, "swap_steps": work.swap_steps, "bounds": work.bounds, "nets": work.nets },
     })
 }
 

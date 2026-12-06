@@ -5,7 +5,7 @@
 
 use alloy_primitives::{address, Address, B256, U256};
 use apex_chain::rpc::ws::RawLog;
-use apex_runtime::armed::moves::{observation_of, seed, spread_key, MoveStats, MovesSnapshot, Observation};
+use apex_runtime::armed::moves::{observation_of, seed, spread_key, Gap, MoveStats, MovesSnapshot, Observation};
 use apex_runtime::live::feed::{SWAP, SYNC};
 
 const UNI: Address = address!("00000000000000000000000000000000000000a1");
@@ -207,7 +207,7 @@ fn the_seed_replays_each_pair_s_spread() {
     let at = |pool, t: u64, position| Observation { pool, at_ns: t * S, position };
     // Window one: both up 25 together. Window two: UNI up 25 alone.
     let obs = [at(UNI, 0, 0.0), at(AERO, 0, 0.0), at(UNI, 4, 25.0), at(AERO, 4, 25.0), at(UNI, 14, 50.0)];
-    let m = seed(W, &obs, &[(UNI, AERO), (AERO, UNI)], 2 * S, 64 * S);
+    let m = seed(W, &obs, &[Gap::spread(UNI, AERO), Gap::spread(AERO, UNI)], 2 * S, 64 * S);
     let spread = m.snapshot(64 * S).pools[&spread_key(UNI, AERO)].clone();
     assert_eq!(spread[0], (0.0, 0.0), "together: no gap");
     assert_eq!(spread[1], (25.0, 0.0), "UNI alone: a gap of 25");

@@ -83,6 +83,55 @@ pub struct Searched {
     pub ladder_end: bool,
 }
 
+/// What a search did, which its gas follows ([`search_work`]): the
+/// evaluations it made (the spot's among them), the legs they walked, and the
+/// swap steps those walks computed; then the chain reads the contract makes
+/// once and keeps across evaluations (`LeanPools3.nextBound`, `netOf`): each
+/// leg's boundaries found, and the liquidity nets of the initialized ones it
+/// crossed, the most any one evaluation reached on that leg.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    pub evals: u32,
+    pub legs: u32,
+    pub swap_steps: u32,
+    pub bounds: u32,
+    pub nets: u32,
+}
+
+/// One leg's walk, counted: the swap steps it computed, the boundaries it
+/// found, and the initialized ones it crossed.
+#[derive(Clone, Copy, Default)]
+struct LegCount {
+    swap_steps: u32,
+    bounds: u32,
+    nets: u32,
+}
+
+/// A search's count as it goes: its [`Work`], and each leg's reach so far.
+struct Tally {
+    work: Work,
+    reach: Vec<(u32, u32)>,
+}
+
+impl Tally {
+    fn new(legs: usize) -> Self {
+        Self { work: Work::default(), reach: vec![(0, 0); legs] }
+    }
+
+    fn walked(&mut self, leg: usize, c: LegCount) {
+        self.work.legs = self.work.legs.saturating_add(1);
+        self.work.swap_steps = self.work.swap_steps.saturating_add(c.swap_steps);
+        if let Some(r) = self.reach.get_mut(leg) {
+            *r = (r.0.max(c.bounds), r.1.max(c.nets));
+        }
+    }
+
+    fn done(self) -> Work {
+        let (bounds, nets) = self.reach.iter().fold((0u32, 0u32), |(b, n), r| (b.saturating_add(r.0), n.saturating_add(r.1)));
+        Work { bounds, nets, ..self.work }
+    }
+}
+
 /// Where one leg's walk ended: what it paid, the constant product it then
 /// sits on (what goes in, what comes out), and the boundaries it crossed.
 struct LegEnd {
@@ -104,7 +153,7 @@ enum LegWalk {
 /// One leg's exact-input walk from where it was loaded, step for step as the
 /// pool would pay it, crossing at most `allowed` boundaries. `None` where the
 /// contract reverts, or for an empty leg, which it never sizes.
-fn walk_leg(leg: &WalkLeg, amount_in: U256, allowed: u32) -> Option<LegWalk> {
+fn walk_leg(leg: &WalkLeg, amount_in: U256, allowed: u32, count: &mut LegCount) -> Option<LegWalk> {
     let mut run = Run::new(leg)?;
     let fee_ppm = run.fee_ppm;
     if run.ladder.is_none() {
@@ -115,10 +164,14 @@ fn walk_leg(leg: &WalkLeg, amount_in: U256, allowed: u32) -> Option<LegWalk> {
     let mut remaining = amount_in;
     let (mut out, mut steps, mut cross_gas) = (U256::zero(), 0u32, 0u64);
     while !remaining.is_zero() {
-        if run.bound.is_none() && !run.load()? {
-            return Some(LegWalk::LadderEnd);
+        if run.bound.is_none() {
+            if !run.load()? {
+                return Some(LegWalk::LadderEnd);
+            }
+            count.bounds += 1;
         }
         let b = run.bound?;
+        count.swap_steps += 1;
         let step = compute_swap_step(run.sqrt, b.sqrt, run.liquidity, remaining, fee_ppm)?;
         remaining = remaining.checked_sub(step.amount_in.checked_add(step.fee_amount)?)?;
         out = out.checked_add(step.amount_out)?;
@@ -130,6 +183,7 @@ fn walk_leg(leg: &WalkLeg, amount_in: U256, allowed: u32) -> Option<LegWalk> {
         if steps + 1 > allowed {
             return Some(LegWalk::Refused);
         }
+        count.nets += u32::from(b.initialized);
         cross_gas = cross_gas.saturating_add(run.cross()?);
         if run.liquidity == 0 {
             return Some(LegWalk::Refused);
@@ -148,12 +202,20 @@ fn walk_leg(leg: &WalkLeg, amount_in: U256, allowed: u32) -> Option<LegWalk> {
 /// contract reverts: its arithmetic overflows, `max_steps` is 0 (the codec
 /// refuses it), or a leg is empty.
 pub fn evaluate(legs: &[WalkLeg], x: U256, max_steps: u32) -> Option<ChainAt> {
+    evaluate_in(legs, x, max_steps, &mut Tally::new(legs.len()))
+}
+
+fn evaluate_in(legs: &[WalkLeg], x: U256, max_steps: u32, tally: &mut Tally) -> Option<ChainAt> {
+    tally.work.evals = tally.work.evals.saturating_add(1);
     let mut at = ChainAt { x, alpha: q96(), ..ChainAt::default() };
     let mut amount = x;
     let mut budget = max_steps.checked_sub(1)?;
     let (ppm, q192) = (U256::from(PPM), U256::one() << 192);
     for (i, leg) in legs.iter().enumerate() {
-        let w = match walk_leg(leg, amount, budget)? {
+        let mut count = LegCount::default();
+        let walked = walk_leg(leg, amount, budget, &mut count);
+        tally.walked(i, count);
+        let w = match walked? {
             LegWalk::Ended(w) => w,
             LegWalk::Refused => return Some(at),
             LegWalk::LadderEnd => return Some(ChainAt { ladder_end: true, ..at }),
@@ -220,11 +282,22 @@ fn near(a: U256, b: U256) -> bool {
 /// charged at `price`. `None` where the contract reverts, or for an empty leg
 /// (the executor's `NoTrade(UNSUPPORTED)`).
 pub fn search(legs: &[WalkLeg], cap: U256, price: WalkPrice, max_steps: u32) -> Option<Searched> {
+    search_work(legs, cap, price, max_steps).map(|(s, _)| s)
+}
+
+/// [`search`], and the [`Work`] it took, which the runtime prices its gas by.
+pub fn search_work(legs: &[WalkLeg], cap: U256, price: WalkPrice, max_steps: u32) -> Option<(Searched, Work)> {
+    let mut tally = Tally::new(legs.len());
+    let searched = searched(legs, cap, price, max_steps, &mut tally)?;
+    Some((searched, tally.done()))
+}
+
+fn searched(legs: &[WalkLeg], cap: U256, price: WalkPrice, max_steps: u32, tally: &mut Tally) -> Option<Searched> {
     let none = Searched::default();
     // The contract's rate 0 is no rate: crossing gas is already in the start token.
     let rate = price.rate.filter(|r| !r.is_zero());
     // At the spot no leg walks, so no boundary is read.
-    let spot = evaluate(legs, U256::zero(), max_steps)?;
+    let spot = evaluate_in(legs, U256::zero(), max_steps, tally)?;
     if !spot.ok || cap.is_zero() {
         return Some(none);
     }
@@ -240,7 +313,7 @@ pub fn search(legs: &[WalkLeg], cap: U256, price: WalkPrice, max_steps: u32) -> 
     let (mut lo, mut hi, mut past) = (U256::zero(), cap, false);
     let mut x = forward(U256::zero(), m, spot.gamma, hi, past)?;
     for _ in 0..MAX_EVALS {
-        let at = evaluate(legs, x, max_steps)?;
+        let at = evaluate_in(legs, x, max_steps, tally)?;
         let next;
         if !at.ok {
             truncated = true;
