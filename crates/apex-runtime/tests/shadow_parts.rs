@@ -95,6 +95,16 @@ universe:
 const SECRET: &str = "k3y-that-must-never-print";
 
 /// `secrets_only` over one variable, never the process environment.
+/// P0-1 shadow (2026-12-06): the shipped canary's text without its
+/// `armed.sized.executor4` block. That is the rollback of ARMED.md §5f: the
+/// lane is the deployed `LeanExecutor3`'s again.
+fn without_executor4(text: &str) -> String {
+    let start = text.find("    executor4:\n").expect("the shipped executor4 block");
+    let last = "      runtime_code: var/armed/LeanExecutor4.runtime.hex\n";
+    let end = start + text[start..].find(last).expect("its pre-deploy runtime_code") + last.len();
+    format!("{}{}", &text[..start], &text[end..])
+}
+
 fn env(var: &str, value: &str) -> Env {
     Env::fixed_secrets([(var.to_string(), value.to_string())])
 }
@@ -522,18 +532,33 @@ fn the_shipped_canary_config_parses() {
     assert_eq!(sz.executor3.address, address!("840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"), "the owner's deploy, nonce 112");
     assert_eq!(sz.executor3.code_hash, b256!("0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"), "the deployed code's");
     assert_eq!(sz.executor3.runtime_code, None, "deployed: the boot reads the chain's code");
+    // P0-1 shadow (the operator, 2026-12-06): the lane is LeanExecutor4's
+    // before its deploy, at a placeholder, simulated from `forge inspect`'s
+    // code, which ops/host/deploy.sh holds to this hash (ARMED.md §5f, §5k).
+    let e4 = sz.executor4.as_ref().expect("armed.sized.executor4");
+    assert_eq!(e4.address, address!("00000000000000000000000000000000000e3e04"));
+    assert_eq!(e4.code_hash, b256!("8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6"));
+    assert_eq!(e4.runtime_code.as_deref(), Some(std::path::Path::new("var/armed/LeanExecutor4.runtime.hex")));
+    assert_eq!(sz.lane_executor().0, "armed.sized.executor4");
     // Everything else is the shadow's.
     let shadow = ShadowConfig::load(&path.replace("canary", "shadow"), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!((&c.executor, &c.universe), (&shadow.executor, &shadow.universe));
     assert_eq!(shadow.armed.sized.as_ref().map(|s| &s.executor3), Some(&sz.executor3), "the evaluator simulates the same code");
+    assert_eq!(shadow.armed.sized.as_ref().and_then(|s| s.executor4.as_ref()), Some(e4), "and LeanExecutor4's");
     assert_eq!(shadow.armed.sized.as_ref().map(|s| s.trigger_liquidity_floor_bps), Some(None), "P0-6: the shadow measures its floors");
-    // Deployed, the lane may go live (plan step 13, its own yes); a copy that
-    // still carried the pre-deploy runtime_code is refused (ARMED.md §5c).
+    // As shipped, the lane cannot go live: its LeanExecutor4 is not deployed.
+    // Going live is that deploy (its address and printed hash, runtime_code
+    // gone), or the rollback: without executor4 the lane is the deployed
+    // LeanExecutor3's, and may go live (plan step 13, its own yes).
     let text = std::fs::read_to_string(&path).unwrap();
-    let live = text.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
-    assert_ne!(live, text);
+    let flip = |t: &str| t.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
+    std::fs::write(&at, flip(&text)).unwrap();
+    let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap_err();
+    assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("armed.sized.executor4.runtime_code")), "{refused:?}");
+    let live = flip(&without_executor4(&text));
+    assert_ne!(live, text);
     std::fs::write(&at, &live).unwrap();
     let went = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!(went.armed.sized.as_ref().map(|s| s.mode), Some(apex_runtime::shadow::config::ArmedMode::Live));
@@ -625,10 +650,11 @@ fn executor4_makes_the_sized_lane_lean_executor4s() {
     );
     refused(with(&shared), "armed.sized.executor4");
 
-    // The shipped canary, live, with LeanExecutor4 configured: deployed it
-    // loads; still carrying its pre-deploy runtime_code it is refused.
+    // The shipped canary, live, with LeanExecutor4 deployed in place of the
+    // shipped pre-deploy block: it loads; still carrying runtime_code it is
+    // refused.
     let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = without_executor4(&std::fs::read_to_string(&path).unwrap());
     let hash_line = "      code_hash: \"0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995\"\n";
     let live = text
         .replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1)

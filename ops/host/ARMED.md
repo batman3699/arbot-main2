@@ -121,6 +121,10 @@ run (9 straight after 5):
 It costs about three 21,000-gas transactions from sender 15 (2, 5 and 9);
 1, 3, 4 and 6 to 8 never land.
 
+Since R39 went live (10-29), its ledger knows every key of `armed.keys`,
+sender 15 included. §5k step 3 runs the probe on `armed24.keys` 23 instead,
+a key no lane has sent from.
+
 **P0-3: reading 7 against 8.** Nothing in the repo yet says what an evicted
 validity transaction's status reads. If 7's answers turn to something 8's
 never show (`unknown`, an error) while 8's stay `pending`, that answer is
@@ -394,6 +398,9 @@ $ (the same, with --broadcast --interactive)
   - nonce 88, `0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6`, the 40-file build
     (`0x1de1…`);
   - nonce 90, `0x3F594BafD57aBc31F3db084713867bEb86d751Ed`, `0xb67e…`.
+
+  The trader's revoke on both, with two more unused copies of
+  `LeanExecutor3`, is §5k step 4.
 
 ### b. Authorize the 16 senders on it (the owner)
 
@@ -797,6 +804,8 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   changes. Its address may be neither `executor3`'s nor `armed.executor2`'s,
   and live refuses its `runtime_code`.
 - **Shadow first**, as §5a: the placeholder address and `runtime_code`.
+  Both shipped configs have named it since 2026-12-06; §5k has the
+  operator's steps.
   `ops/host/deploy.sh` packages `dist/LeanExecutor4.runtime.hex` and refuses
   unless its keccak is the revision's `armed.sized.executor4.code_hash`:
 
@@ -1157,6 +1166,123 @@ first pass after a stall. Expect `held` to rise by a few at each boot and
 `skipped.rate` to stay near zero. A steady climb in `held` means
 something sends in bursts again. A short window is renewed early, so a
 boot also adds about one renewal a sender.
+
+### k. 2026-12-06: `LeanExecutor4` in shadow, the probe, four revokes (the operator)
+
+The operator asked for these on 2026-12-06. The session that prepared them
+had no route to the host (its AWS credentials were refused) and holds no
+owner key, so every step below is the operator's. What it checked on Base
+that day:
+- **The shipped configs** name `LeanExecutor4` at the placeholder
+  `0x…0e3e04` with `runtime_code` (§5f). The code is `forge inspect`'s,
+  23,293 bytes, keccak
+  `0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6`.
+  - It has no immutables, so the inspected code is the code a deploy runs.
+  - Its storage layout is `LeanExecutor2`'s and `LeanExecutor3`'s: `owner`,
+    `executors` at slot 1, `profitRecipient` at slot 2. The evaluator's
+    pre-deploy override (`armed::run::simulate_request`) therefore makes
+    the trader an executor of the simulated code, as it did for theirs.
+- **Capital.** The eight spike senders (`armed24.keys` 16–23) held 0 ETH at
+  nonce 0: §6h's step 4 was never done. R39's 16 held 0.0012–0.0019 ETH
+  each, 0.0277 ETH in all, at nonces 29–76. The owner held 0.0018 ETH,
+  0.0042 WETH and 6.82 USDC.
+- **Two more unused executors.** The owner's nonces 113 and 114 (11-29,
+  05:28 and 05:29 UTC), a minute after the deploy of §6h step 1, deployed two
+  more copies of the same `LeanExecutor3`: `0xcadF8A78E87786a4720019B8D6381c56B0eF63D2`
+  and `0x3182308084940C49Bc459f683E7c75300e33b958`. Each holds nothing, and
+  on each the trader is an executor, as on §3a's two.
+
+In this order:
+
+1. **Package** (the operator's machine, README §2). Run
+   `ops/host/deploy.sh <rev>` from a clean checkout of the revision. It
+   packages `dist/LeanExecutor4.runtime.hex`, and refuses unless that file's
+   keccak is the hash above. A working tree with other `.sol` files can
+   compile to other code under via_ir (§3a): if it refuses there, run it
+   from a clean clone. Transfer as README §2.
+2. **Install, with no archive** (the host). Unpack, build and install as in
+   README §7, then add the runtime code and restart the canary:
+
+   ```
+   # tar -xzf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
+   # sudo -u apex -H bash -c 'cd /opt/apex && ~/.cargo/bin/cargo build -j 4 --release --locked -p apex-runtime --bin apex'
+   # install -o root -g root -m 0755 /opt/apex/target/release/apex /opt/apex/bin/apex
+   # install -o root -g root -m 0644 /root/dist/REVISION /opt/apex/REVISION
+   # install -o apex -g apex -m 0644 /root/dist/LeanExecutor4.runtime.hex /opt/apex/var/armed/LeanExecutor4.runtime.hex
+   # systemctl restart apex-canary
+   # journalctl -u apex-canary --no-pager --since -5min | grep -E "sized lane arms beside|not the configured code|armed-live sends|ERROR"
+   ```
+
+   - Expect "the sized lane arms beside R39's" with `plan=4` and
+     `mode=Shadow`.
+   - R39 stays live on `LeanExecutor2`. The sized lane records plan 4 arms
+     and sends nothing.
+   - "not the configured code" means the file is missing or is another
+     build's. The sized lane then arms nothing, and R39 is untouched.
+   - Do not archive `var/apex` here. An archive would:
+     - leave the contest sample unfit for four days (§4);
+     - put the census on block offsets for a day;
+     - clear the reactive canary's stop file (README §7).
+3. **The probe** (§1d), on a sender no ledger has seen.
+   - R39 has sent from all 16 of `armed.keys`; sender 15 was at nonce 76.
+     The probe refuses all of them.
+   - Use `armed24.keys` 23, the last of `armed-spike.keys`, which no tranche
+     uses.
+
+   a. The operator first checks that `ops/armed-senders-le3.json`'s
+      `senders[23]` is `0xa7F06256C5Dd09A61a4Ee55F364bc518347C9838`.
+      Then the owner funds it. The probe's sends need 25,000 gas at about
+      1 gwei, so 0.0002 ETH is ample:
+
+   ```
+   $ cast send 0xa7F06256C5Dd09A61a4Ee55F364bc518347C9838 --value 0.0002ether --rpc-url https://mainnet.base.org --interactive
+   ```
+
+   b. The host makes a copy of the canary's config for the probe alone, with
+      R39's lane in shadow (the probe refuses a live one) and the 24-key
+      file, then runs the probe:
+
+   ```
+   # sed -e 's/^  mode: live$/  mode: shadow/' -e 's#keys_file: var/armed/armed.keys #keys_file: var/armed/armed24.keys #' /opt/apex/ops/canary.base.yaml > /root/probe.yaml
+   # grep -nE "^  mode:|keys_file:" /root/probe.yaml
+   # bash -c 'set -a; . /etc/apex/shadow.env; set +a; cd /opt/apex && bin/apex validity-probe --config /root/probe.yaml --sender 23'
+   ```
+
+   - The `grep` shows `mode: shadow` and `armed24.keys`.
+   - The running canary keeps its own file, and R39 keeps sending from its
+     16.
+   - The probe still refuses a sender R39's ledger knows.
+   - The live boot compares nonces only for the senders its ledger names
+     (`armed::live`'s `begin`). When the sized lane goes live, sender 23
+     starts from where the probe left it.
+   - A pass is nine lines, each `"pass": true`, and exit 0. Case 9 is
+     P0-1c's guard: `executor4` stays out of live until it passes.
+4. **Revoke the trader on the four unused copies** (the owner): §3a's two
+   and the two above.
+   - Dry runs on 2026-12-06: from the owner each returned `0x` at 29,278
+     gas, and from the trader each reverted `NotOwner()`.
+
+   ```
+   $ T=0xCB436Ba3acb945b3fc8EE6345857262584356595
+   $ for A in 0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6 0x3F594BafD57aBc31F3db084713867bEb86d751Ed 0xcadF8A78E87786a4720019B8D6381c56B0eF63D2 0x3182308084940C49Bc459f683E7c75300e33b958; do cast send $A "setExecutor(address,bool)" $T false --rpc-url https://mainnet.base.org --interactive; done
+   $ for A in 0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6 0x3F594BafD57aBc31F3db084713867bEb86d751Ed 0xcadF8A78E87786a4720019B8D6381c56B0eF63D2 0x3182308084940C49Bc459f683E7c75300e33b958; do cast call $A "executors(address)(bool)" $T --rpc-url https://mainnet.base.org; done
+   ```
+
+   - The second loop prints `false` four times.
+   - Keep the trader on `LeanExecutor2` (`0x443A…`) and on `LeanExecutor3`
+     (`0x840E…`). The evaluator simulates every fire on them from the
+     trader's address. Revoked there, every simulation would revert.
+5. **A day later, read the shadow.** `ops/host/remote.sh armed-sized`: the
+   sized lane's fires against `LeanExecutor4`'s code. `simulated` must equal
+   `sim_agreed`. Then add the census's triangles (§9b step 2) and measure
+   other start tokens by hand (§10b step 1), one change at a time: the
+   canary also carries R39's live lane.
+6. **Going live on `LeanExecutor4` is its own decision.** It needs:
+   - the owner's deploy (§5f);
+   - `setExecutors` for the lane's senders;
+   - a funded tranche (none on 2026-12-06);
+   - the config's address and printed hash, with `runtime_code` gone;
+   - then the lane's switch (§6h step 5).
 
 ## 6. R43: spike tiers on the sized lane
 
