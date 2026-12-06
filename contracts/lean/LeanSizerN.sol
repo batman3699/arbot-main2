@@ -55,8 +55,10 @@ struct ChainAt {
 /// costs more than the segment beyond it pays: it only compares the points it
 /// evaluated. The floor is still checked on what the swaps return.
 ///
-/// No Rust mirror exists yet: the runtime cannot predict this size to the unit
-/// until `apex_math` has one.
+/// P1-2: `apex_math::walk::search` mirrors it integer for integer, held to it
+/// case for case by `crates/apex-exec/tests/fixtures/sizer_n_cases.json`
+/// (`test/lean/LeanSizerN.t.sol`), so the runtime predicts this size to the
+/// unit.
 library LeanSizerN {
     uint256 internal constant Q96 = 0x1000000000000000000000000;
     uint256 internal constant Q192 = 1 << 192;

@@ -22,6 +22,9 @@
 //!
 //! The walk stops one unit short of a boundary it declines to pass, so the real
 //! swap doesn't pay to cross a tick it gains nothing from.
+//!
+//! Three and four hops are [`search`]'s: `LeanExecutor4` sizes them with a
+//! search over the exact quote chain, not this closed form.
 
 use crate::cl_math::{
     compute_swap_step, get_amount0_delta, get_amount1_delta, get_sqrt_ratio_at_tick, max_sqrt_ratio,
@@ -30,6 +33,8 @@ use crate::cl_math::{
 use crate::cl_state::ClPoolState;
 use crate::cl_swap::{quote_exact_input_multi_tick, word_edge, LadderStep, TickLadder};
 use ethers_core::types::U256;
+
+pub mod search;
 
 /// The launch value of the plan's `maxSteps`.
 pub const MAX_STEPS: u32 = 8;
