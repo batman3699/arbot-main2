@@ -4,7 +4,8 @@
 //!
 //! Every case ends where the chain says it did: included (a receipt), or
 //! expired (its bound passed with the sender's nonce unmoved). An acceptance
-//! alone is never a pass. The six cases, about two 21,000-gas inclusions:
+//! alone is never a pass. The nine cases, three 21,000-gas inclusions (2, 5
+//! and 9):
 //! 1. `never`: a predicate that cannot hold is not included by its bound, and
 //!    the nonce and balance do not move;
 //! 2. `now`: one already true is included within two blocks;
@@ -21,7 +22,13 @@
 //!    bound: every answer it gave, and when it changed;
 //! 8. `kept`: the same at twice `armed.validity_floor_wei_per_gas` (at least
 //!    [`KEPT_TIP_MIN_WEI_PER_GAS`]), its status asked the same way: what a
-//!    held transaction answers for its whole life, beside 7's.
+//!    held transaction answers for its whole life, beside 7's;
+//! 9. `guard` (P0-1c): a plan 4 arm through an Aerodrome pool at its most,
+//!    seven predicates over three addresses, four of them whole words with
+//!    no mask, the fee guard exactly as `aerodrome_fee` builds it, all true,
+//!    included. 5's eight are masked words of one address; no case before 9
+//!    sent a whole word or a second address. 9 runs straight after 5: 7 and
+//!    8 leave a tip far over the default at the nonce.
 //!
 //! 7 and 8 never land and cost nothing. They answer what the audit of
 //! 2026-12-01 (P0-3) found nothing in the repo to say: what an evicted
@@ -34,8 +41,9 @@
 //! refuses one it has).
 
 use crate::armed::live::LiveChain;
-use crate::armed::predicate::{expiry, liquidity_mask, price_mask, Op, Predicate};
+use crate::armed::predicate::{aerodrome_fee, expiry, liquidity_mask, price_mask, Op, Predicate};
 use crate::live::frontier::WETH;
+use apex_exec::lean2::USDC;
 use crate::sign::{Eip1559Tx, LaneKey};
 use alloy_primitives::{Address, B256};
 use apex_chain::base::send::SendAnswer;
@@ -54,6 +62,9 @@ pub const TIP_WEI_PER_GAS: u128 = 1_000_000;
 pub const EVICTED_TIP_WEI_PER_GAS: u128 = 1;
 /// P0-3: case 8's least tip, 1 gwei, for a floor of 0 or below half of it.
 pub const KEPT_TIP_MIN_WEI_PER_GAS: u128 = 1_000_000_000;
+/// P0-1c: case 9's plan fee, 300 bps: Aerodrome's `MAX_FEE`, which no fee the
+/// factory sets can pass, so the guard holds on any state the factory allows.
+pub const GUARD_PLAN_FEE_PPM: u32 = 30_000;
 /// How often 7 and 8 ask the status.
 const STATUS_EVERY: Duration = Duration::from_millis(500);
 
@@ -86,11 +97,34 @@ pub fn probe_predicates(head: u64, sender: Address) -> Vec<(String, Value)> {
         word(4, liquidity, Op::AtLeast, U256::zero()),
         bound(6),
     ];
+    // P0-1c: a plan 4 arm through an Aerodrome pool, at its most. A
+    // concentrated trigger and its liquidity floor (masked words, WETH
+    // standing in for the pool), the Aerodrome pool's two reserves (whole
+    // words, USDC standing in), the factory's fee guard as `aerodrome_fee`
+    // builds it, and the bound. WETH has no custom fee, so the guard holds.
+    let whole = |address: Address, slot: u64| {
+        json!(Predicate::Storage {
+            address: format!("{address:#x}"),
+            slot: format!("{slot:#x}"),
+            mask: None,
+            op: Op::AtLeast,
+            value: format!("{:#x}", U256::zero()),
+        })
+    };
+    let mut guard = vec![
+        word(0, price, Op::AtLeast, U256::zero()),
+        word(4, liquidity, Op::AtLeast, U256::zero()),
+        whole(USDC, 8),
+        whole(USDC, 9),
+    ];
+    guard.extend(aerodrome_fee(WETH, 0, GUARD_PLAN_FEE_PPM).0.iter().map(|p| json!(p)));
+    guard.push(bound(6));
     vec![
         ("never".into(), json!([never, bound(6)])),
         ("now".into(), json!([Predicate::BlockNumber { op: Op::AtLeast, value: format!("{head:#x}") }, bound(6)])),
         ("held".into(), json!([never, bound(25)])),
         ("eight".into(), Value::Array(eight)),
+        ("guard".into(), Value::Array(guard)),
     ]
 }
 
@@ -171,8 +205,8 @@ pub struct StatusSeen {
 }
 
 impl Probe<'_> {
-    /// Every case in order, each handed to `emit` once settled. Whether all
-    /// passed; a read that fails ends the run there.
+    /// Every case in order (9 straight after 5), each handed to `emit` once
+    /// settled. Whether all passed; a read that fails ends the run there.
     pub async fn run(&self, mut emit: impl FnMut(&Action)) -> bool {
         match self.cases(&mut emit).await {
             Ok(all) => all,
@@ -236,6 +270,16 @@ impl Probe<'_> {
         let pass = matches!(outcome, Outcome::Included { .. });
         nonce += u64::from(pass);
         done(Action { case: 5, name: "eight", sends: vec![s], status: None, outcome, pass });
+
+        // 9 (P0-1c): the Aerodrome guard's shape, all true. Here, not after
+        // 8: 7 and 8 leave a tip far over this one's at the nonce.
+        let (head, sets) = self.sets().await?;
+        let fees = self.fees().await?;
+        let s = self.send(nonce, fees, Vec::new(), &sets[4].1).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
+        let pass = matches!(outcome, Outcome::Included { .. });
+        nonce += u64::from(pass);
+        done(Action { case: 9, name: "guard", sends: vec![s], status: None, outcome, pass });
 
         // 6: five replacements, back to back, an eighth more each.
         let (head, sets) = self.sets().await?;

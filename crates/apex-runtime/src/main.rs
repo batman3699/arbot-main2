@@ -556,7 +556,7 @@ async fn send_probe() -> ExitCode {
     }
 }
 
-/// `apex validity-probe [--config <path>] --sender I` (Task 8.5 R36): six
+/// `apex validity-probe [--config <path>] --sender I` (Task 8.5 R36): nine
 /// cases of `base_sendRawTransactionValidity` from armed sender `I`, each
 /// printed as a line once the chain has settled it. The armed lane stays in
 /// shadow: the sender's nonce moves.

@@ -91,7 +91,8 @@ As root: `/etc/apex` is root's alone, and root reads the 0400 keys file.
 The environment file is sourced into the process, never printed.
 
 It prints one JSON line per case, each ending in `"pass": true` or `false`;
-the exit status is 0 only if all eight pass. The cases:
+the exit status is 0 only if all nine pass. The cases, in the order they
+run (9 straight after 5):
 
 1. A predicate that can never hold expires.
 2. One already true lands within two blocks.
@@ -107,9 +108,18 @@ the exit status is 0 only if all eight pass. The cases:
    seen at and the milliseconds after the send.
 8. `kept`: the same at twice `armed.validity_floor_wei_per_gas` (at least
    1 gwei), watched the same way: what a held transaction answers.
+9. `guard` (P0-1c, 2026-12-06): a plan 4 arm through an Aerodrome pool at
+   its most, all true, lands: seven predicates over three addresses, four
+   of them whole words with no mask, the fee guard exactly as
+   `armed::predicate::aerodrome_fee` builds it (§5f). 5's eight are masked
+   words of one address, so before 9 no run had sent a whole word or a
+   second address. If 9 fails while 5 passes, Base refuses the guard's
+   shape: every plan 4 arm through Aerodrome would be refused at its send.
+   Keep `executor4` off until 9 passes. It runs straight after 5, because
+   7 and 8 leave a tip far over the default at the nonce.
 
-It costs about two 21,000-gas transactions from sender 15; 7 and 8 never
-land.
+It costs about three 21,000-gas transactions from sender 15 (2, 5 and 9);
+1, 3, 4 and 6 to 8 never land.
 
 **P0-3: reading 7 against 8.** Nothing in the repo yet says what an evicted
 validity transaction's status reads. If 7's answers turn to something 8's
@@ -830,7 +840,10 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   window, which the book's head read catches. A pool whose `customFee` does
   not read is not loaded. Plan 3 reads the fee at execution and carries no
   such predicate. Not covered: the factory's pause (`isPaused`, the low byte
-  of slot 0), which reverts every Aerodrome swap, under either plan.
+  of slot 0), which reverts every Aerodrome swap, under either plan. Base
+  has not yet been shown to take the guard's shape (whole words, a third
+  address): the probe's case 9 (§1d) sends it. Run it before `executor4`
+  goes live.
 - A profit that nets in PoolManager (a route that starts on a v4 pool) is
   taken straight to the recipient: its `Transfer` is from PoolManager, which
   the receipt reader counts as paid. In our own transaction only our
