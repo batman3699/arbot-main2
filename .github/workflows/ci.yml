@@ -113,6 +113,54 @@ jobs:
       - name: deployable contract sizes (EIP-170)
         run: ./scripts/ci/check_executor_size.sh
 
+  python:
+    name: python (census and data scripts)
+    runs-on: ubuntu-latest
+    # The census in scripts/data picks every route the armed lanes arm --
+    # apex-targets.service runs it on the host every day -- and until this job
+    # no Python ran in CI at all. Its tests ran when someone remembered to.
+    #
+    # Ten minutes, not the default six hours: both suites take under a second,
+    # so a run that needs minutes is a test waiting on something it should not.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: scripts/data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          # The host's interpreter, not the runner's: apex-targets.service runs
+          # /usr/bin/python3 on Ubuntu 24.04, which is 3.12. Pinned, so the
+          # runner image moving on does not move the census's Python with it.
+          python-version: "3.12"
+      # No `pip install`, and that is checked rather than assumed: both suites
+      # pass in a venv with no packages in it. The scripts that import requests
+      # or yaml are operator tools no test loads; a test that ever loads one
+      # fails here at import, instead of passing on a laptop that has them.
+      - name: census (arb_census)
+        # From scripts/data with `-t .`, so the package imports as `arb_census`,
+        # as `python3 -m arb_census.targets` does on the host.
+        #
+        # The proxy is a closed port. Every request the tested code makes goes
+        # through urllib, which honours it, so a test that reaches the network
+        # fails here in seconds instead of passing on a good day and flaking on
+        # a bad one. None does: on 2026-12-06 both suites passed inside an empty
+        # network namespace. It is set per step because checkout and
+        # setup-python do need the network.
+        env:
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+        run: python3 -m unittest discover -s arb_census -t . -p "test_*.py"
+      - name: data scripts (scripts/data/test_*.py)
+        # A glob, not a list of module names, so a new test file runs without
+        # anyone remembering to add it here. `discover -s .` would find these
+        # too, but it recurses into arb_census and runs the census twice.
+        env:
+          http_proxy: http://127.0.0.1:9
+          https_proxy: http://127.0.0.1:9
+        run: python3 -m unittest test_*.py
+
   gates:
     name: invariant gates
     runs-on: ubuntu-latest
