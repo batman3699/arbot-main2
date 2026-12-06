@@ -129,6 +129,32 @@ fn routes_are_matched_weth_in_pool_first() {
     assert_eq!(t.pools(), BTreeSet::from([p(1), p(2)]));
 }
 
+/// P1-1: a census of 500 routes, looked up by key: each route answers for
+/// itself alone, in its own direction and start token.
+#[test]
+fn five_hundred_routes_each_answer_for_themselves() {
+    let a = |n: u16| Address::left_padding_from(&n.to_be_bytes());
+    let routes: Vec<String> = (0..500u16)
+        .map(|i| {
+            let own = if i % 2 == 0 { format!(r#","bids_wei_per_gas":[{i}]"#) } else { String::new() };
+            format!(r#"{{"pools":["{:#x}","{:#x}"],"usd":{i}.5,"arbs":3{own},"trigger_usd":[{i}.0,1.0]}}"#, a(2 * i + 1), a(2 * i + 2))
+        })
+        .collect();
+    let t = load(&targets_json("2026-10-24T01:10:00Z", true, &routes.join(","), "1,2,3"), GENERATED).unwrap();
+    assert_eq!(t.routes.len(), 500);
+    for i in (0..500u16).step_by(37).chain([499]) {
+        let (x, y) = (a(2 * i + 1), a(2 * i + 2));
+        assert!(t.has_route(WETH, x, y));
+        assert!(!t.has_route(WETH, y, x), "the other direction is another route");
+        assert!(!t.has_route(USDC, x, y), "and so is the other start token");
+        assert_eq!(t.usd_for(WETH, x, y), f64::from(i) + 0.5);
+        assert_eq!(t.usd_for(WETH, y, x), 0.0);
+        assert_eq!(t.trigger_usd_for(WETH, x, y), Some([f64::from(i), 1.0]));
+        let own = [u128::from(i)];
+        assert_eq!(t.bids_for(WETH, x, y), if i % 2 == 0 { &own[..] } else { &[1, 2, 3][..] });
+    }
+}
+
 #[test]
 fn a_route_without_twenty_bids_bids_against_everyone_s() {
     let routes = [route(p(1), p(2), Some("5,6")), route(p(3), p(4), None)].join(",");

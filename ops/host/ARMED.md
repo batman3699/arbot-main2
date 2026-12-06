@@ -1618,3 +1618,127 @@ nothing, and the next census drops its routes. If the tax module's
 parameters are ever set, the boot refuses the venue's pools by itself; what
 it cannot see is a parameter set between boots, so a "mev tax" refusal at a
 restart is the cue to leave the venue off until the book prices the tax.
+
+## 8. P1-1: the census at 500 routes
+
+The audit of 2026-12-01 (P1-1) asks for 500 census routes, not 50. The
+census's routes are all that both armed lanes arm, so this is the
+coverage it ranks first. R23 said where that value is (2026-10-08): "in
+Uniswap v4 and Aerodrome v2, and in pools on our own venues that the shadow
+does not hold". The code is ready. The step waits for the own node.
+
+### a. What is ready (2026-12-06)
+
+- **Both engines keep up at 500 routes.** `tests/armed_capacity_bench.rs`
+  measures 500 routes over 222 pools, 1,000 slots, three threads a lane.
+  - Ten swapped pools (136 stale slots) are repriced in about 50 ms, in
+    each lane.
+  - On Base the same day, the 222 busiest pools swapped 3.7 to a block on
+    average (p90 8, at most 40, in 1,200 blocks over five hours).
+  - A block in which 30 or more of them move leaves R39 a pass behind. Its
+    arms already out keep their predicates.
+  - The measurement ran on a 2.3 GHz four-core Xeon, not the host.
+- **The engines find a route by key**, not by scanning the routes for
+  every candidate of every pass.
+- **The census passes over a route the runtime would not load.** A route
+  through a v4 pool the runtime refuses gives its place to the next. The
+  runtime refuses a v4 pool that is missing from the v4 inventory, or that
+  has any of these:
+  - native ETH as `currency1`, or native ETH against WETH;
+  - a dynamic fee;
+  - a hook that returns a delta;
+  - a hook not in `ops/v4-hooks.base.json`.
+- **The census prints two lines, and `targets.json` keeps them** as
+  `skipped` and `eligible`:
+
+  ```
+  P1-1: <n> routes the runtime would not load passed over ($<usd>): {'<reason>': <n>, ...}
+  P1-1: <n> routes hold $<usd> of the $<usd> the census found on <n> eligible routes (<share>)
+  ```
+
+  A pool of our other venues that the inventories lack is not passed
+  over: `target_pools.py` still reads its record after the census.
+
+### b. Why it waits for the own node
+
+- More routes are more pools in the book.
+  - The audit counts about 100 pools today: the WETH pairs over $50k.
+  - 500 routes add their pools under the floor and their USDC pairs. That
+    is an estimated 200 to 400 more; the boot line below gives the count.
+- Every pool is read through `rpc.http[0]`, at boot and at each 30-minute
+  full reload.
+- Today that is BlockPI, which ran out of units on 2026-11-08 and returned
+  503 from 2026-11-26 (the audit, §1 item 5). Tripling the book there
+  invites a third outage.
+- So the own node goes first, as `rpc.http[0]` and `rpc.ws[0]` (the audit's
+  P0-4), with BlockPI and publicnode behind it.
+
+### c. The step (the host, once the node is first)
+
+1. **Read the share at 50 first:**
+   `journalctl -u apex-targets --since -2d | grep P1-1`. If 50 routes
+   already hold nearly all the eligible value, 500 buys little: stop there
+   and say so.
+2. **Install this revision's unit**, which passes `--data` and `--v4-hooks`.
+   Raise `--top` in steps of a day each: 150, then 300, then 500.
+
+   ```
+   # install -m 0644 /opt/apex/ops/host/apex-targets.service /etc/systemd/system/
+   # sed -i 's/ --top 50 / --top 150 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+   Each step's first run reads each new route's cheap winners (40 a day,
+   seven days back) over the public endpoints (R41.2). For 50 routes that
+   backfill took about 20 minutes. Ten times the routes may take hours,
+   against the unit's 6-hour `TimeoutStartSec`, which is why the steps are
+   small. Watch the run's length in `systemctl status apex-targets`.
+3. **Check, after each step's restart of the canary:**
+   - the boot line `the census's targets read`: its `routes`, its `pools`,
+     and `missing` at 0 (`target_pools.py` read every pool the inventories
+     lacked);
+   - the boot line `the arming engine arms the targeted routes' cycles`:
+     its `cycles` near `routes`. A route whose pools did not load, or whose
+     token does not move exactly, does not arm;
+   - the status line `armed pass` (README §9): the share priced at the book
+     as it stood stays high, and "left waiting a pass" stays near zero
+     outside bursts. If it does not, the pass is saturated: go back a step.
+4. **Back out:** set `--top` to the step before, then
+   `systemctl daemon-reload && systemctl start apex-targets`. The run
+   restarts the canary.
+
+Once 500 has held for a day, commit `--top 500` in
+`ops/host/apex-targets.service`.
+
+### d. What P1-1 did not build, and why
+
+- **`min_depth_usd` of $10k for targeted pools: already the case.** A
+  targeted pool passes the depth floor and the fee cap (R36, R47). The
+  floor governs only the parked reactive lane.
+- **Dropping the WETH-pair requirement: nothing to drop for two hops.** A
+  two-hop cycle starts in WETH or USDC, so its pair holds one of them, and
+  USDC pairs load when targeted (R37). A pair with neither needs three
+  hops (P1-2).
+- **v4 dynamic-fee pools: 0.2-0.3% of the priced volume. Not built.** The
+  basis is two half-hour samples of v4 `Swap` logs, 2026-12-06, priced
+  where the pool's key was known.
+- **More v4 hooks, admitted on evidence: not built.**
+  - Hooks that return deltas carried 2.0% and 68.3% of the priced volume
+    in the two samples. A delta changes the amounts by design, so "admit
+    once simulated swaps match the quote" never admits one. Each would need
+    its own model.
+  - Hooks without delta flags, off the allowlist: 0.0-0.2% of the priced
+    volume (0.9-3.2% of the swaps, most of them unpriced). Review one by
+    hand into `ops/v4-hooks.base.json` when the census's P1-1 line passes
+    over value as "hook not allowlisted".
+  - Caveats: about 17% of the v4 swaps were on pools whose key the samples
+    could not read. Volume is not arbitrage value.
+- **New venues (Uniswap v2, SushiSwap v3, PancakeSwap v2, the Aerodrome
+  forks): deferred.**
+  - R23 (2026-10-01..08, all bots, before Denim) valued Uniswap v2 at
+    +$3.1k a week, the factory `0x36077d39…` at +$2.6k, and `cl_ade6` at
+    +$2.0k. It names neither SushiSwap v3 nor PancakeSwap v2.
+  - Each venue needs an executor hop, a book reader, event decoding,
+    predicates, a census venue and a gas model. That is weeks of work for
+    a share of those sums.
+  - They come after 500 routes and three hops (P1-2).

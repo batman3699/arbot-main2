@@ -28,6 +28,85 @@ def arb(pools=("pa", "pb"), weth_in="pa", venues=("uniswap_v3", "aerodrome_v2"),
 V4_ID = "0x" + "c1" * 32
 
 
+
+def v4_record(pool_id, currency0=WETH, currency1="0x" + "a1" * 20, fee=3000, hooks="0x" + "0" * 40):
+    return {"pool_id": pool_id, "currency0": currency0, "currency1": currency1, "fee": fee,
+            "tick_spacing": 60, "hooks": hooks}
+
+
+class Loadable(unittest.TestCase):
+    """P1-1: a route the runtime would not load takes no place among the targets."""
+
+    HOOK = "0xB0b24B89dB0dafbE43C5b40226b63A179f592880"
+
+    def test_the_runtimes_v4_refusals_in_its_order(self):
+        allowed = {self.HOOK.lower()}
+        native = "0x" + "0" * 40
+        self.assertIsNone(T.v4_refusal(v4_record("x"), allowed))
+        self.assertIsNone(T.v4_refusal(v4_record("x", hooks=self.HOOK), allowed), "a reviewed hook")
+        self.assertIsNone(T.v4_refusal(v4_record("x", currency0=native, currency1=USDC), allowed),
+                          "R60: native ETH against any token but WETH")
+        self.assertEqual(T.v4_refusal(v4_record("x", currency1=native), allowed), "native currency1")
+        self.assertEqual(T.v4_refusal(v4_record("x", currency0=native, currency1=WETH.upper()), allowed),
+                         "native ETH against WETH")
+        self.assertEqual(T.v4_refusal(v4_record("x", fee=0x800000), allowed), "dynamic fee")
+        self.assertEqual(T.v4_refusal(v4_record("x", fee=0x800000, hooks="0x" + "0" * 39 + "4"), allowed),
+                         "dynamic fee", "the first reason, as the runtime gives it")
+        self.assertEqual(T.v4_refusal(v4_record("x", hooks="0x" + "1" * 40), allowed), "hook returns a delta")
+        self.assertEqual(T.v4_refusal(v4_record("x", hooks="0x" + "1" * 36 + "2880"), allowed),
+                         "hook not allowlisted", "no delta bit, and not reviewed")
+
+    def test_admission_reads_the_inventory_and_the_hook_list(self):
+        ok, dynamic, hooked, unreviewed = ("0x" + c * 64 for c in "abcd")
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "base"
+            (data / "uniswap_v4").mkdir(parents=True)
+            lines = [v4_record(ok.upper().replace("0X", "0x")), v4_record(dynamic, fee=0x800000),
+                     v4_record(hooked, hooks=self.HOOK), v4_record(unreviewed, hooks="0x" + "2" * 36 + "2880")]
+            (data / "uniswap_v4" / "pools.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines) + "\n")
+            hooks = Path(d) / "hooks.json"
+            hooks.write_text(json.dumps({"hooks": [{"address": self.HOOK, "code_hash": "0x" + "00" * 32,
+                                                    "name": "h", "reason": "r", "reviewed": "d"}]}))
+            v4 = T.v4_admission(data, hooks)
+            without_list = T.v4_admission(data, Path(d) / "missing.json")
+            nothing = T.v4_admission(Path(d) / "elsewhere", hooks)
+        self.assertEqual(v4, {ok: None, dynamic: "dynamic fee", hooked: None, unreviewed: "hook not allowlisted"})
+        self.assertEqual(T.refusal_of(ok.upper().replace("0X", "0x"), v4), None)
+        self.assertEqual(T.refusal_of("0x" + "e" * 64, v4), "not in the v4 inventory")
+        self.assertIsNone(T.refusal_of("pa", v4), "an address: target_pools.py records any our venues hold")
+        self.assertIsNone(T.refusal_of("0x" + "f" * 40, {}))
+        self.assertEqual(without_list[hooked], "hook not allowlisted", "no list, no hook")
+        self.assertEqual(nothing, {}, "no inventory: the runtime loads no v4 pool")
+        self.assertEqual(T.refusal_of(ok, nothing), "not in the v4 inventory")
+
+    def test_a_route_the_runtime_refuses_gives_its_place_to_the_next(self):
+        refused = "0x" + "d" * 64
+        days = [{"arbs": [arb(pools=("pa", refused), venues=("uniswap_v3", "uniswap_v4"), usd=50.0),
+                          arb(pools=("pb", "pc"), weth_in="pb", usd=20.0),
+                          arb(pools=("pd", "pe"), weth_in="pd", usd=10.0),
+                          arb(pools=("pf", "pg"), weth_in="pf", usd=5.0)]}] * 3
+        why = {refused: "dynamic fee"}
+        out = T.build(days, top=2, refuse=lambda pool: why.get(pool))
+        self.assertEqual([r["pools"] for r in out["routes"]], [["pb", "pc"], ["pd", "pe"]])
+        self.assertEqual(out["skipped"], {"routes": 1, "usd": 150.0, "by_reason": {"dynamic fee": 1}})
+        self.assertTrue(out["ok"])
+        # Ranked under the cut, a refused route is not counted: it took no place.
+        out = T.build(days, top=1, refuse=lambda pool: "hook not allowlisted" if pool == "pd" else None)
+        self.assertEqual([r["pools"] for r in out["routes"]], [["pa", refused]])
+        self.assertEqual(out["skipped"]["routes"], 0)
+
+    def test_without_admission_rules_the_file_counts_nothing(self):
+        out = T.build([{"arbs": [arb()]}] * 3, top=50)
+        self.assertNotIn("skipped", out)
+
+    def test_the_file_says_what_the_census_found_beyond_the_cut(self):
+        days = [{"arbs": [arb(pools=("pb", "pc"), weth_in="pb", usd=20.0), arb(pools=("pd", "pe"), weth_in="pd", usd=10.0),
+                          arb(pools=("pa", "pb"), offset=1, usd=99.0)]}] * 3
+        out = T.build(days, top=1)
+        self.assertEqual(out["eligible"], {"routes": 2, "usd": 90.0}, "offset 1 is not eligible")
+        self.assertEqual(sum(r["usd"] for r in out["routes"]), 60.0)
+
+
 class Select(unittest.TestCase):
     def test_only_two_hop_weth_routes_on_our_venues_taken_in_the_trigger_block(self):
         self.assertTrue(T.select(arb()))

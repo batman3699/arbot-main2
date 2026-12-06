@@ -142,6 +142,11 @@ pub struct Targets {
     winners: BTreeMap<RouteKey, RouteWinners>,
     #[serde(skip)]
     everyone: RouteWinners,
+    /// P1-1: each route's place in `routes`, by its key, built by `load`:
+    /// the engines look a route up for every candidate of every pass, and
+    /// the census may name 500.
+    #[serde(skip)]
+    by_key: BTreeMap<RouteKey, usize>,
 }
 
 /// R38: the contest section as the census writes it; its `report` is for
@@ -230,6 +235,12 @@ impl Targets {
         }
         self.everyone = RouteWinners { all, bands: None };
         self.winners = by_route;
+        self.by_key = self.routes.iter().enumerate().map(|(i, r)| ((r.start, r.pools), i)).collect();
+    }
+
+    /// The route `start` into `start_in`, then `other`, if targeted.
+    fn route(&self, start: Address, start_in: Address, other: Address) -> Option<&TargetRoute> {
+        self.by_key.get(&(start, [start_in, other])).and_then(|i| self.routes.get(*i))
     }
 
     /// Every pool a targeted route uses.
@@ -246,31 +257,27 @@ impl Targets {
     /// Whether the route `start_in`, then `other`, is targeted in `start`
     /// (R37): WETH into a WETH/USDC pool and USDC into it are opposite trades.
     pub fn has_route(&self, start: Address, start_in: Address, other: Address) -> bool {
-        self.routes.iter().any(|r| r.start == start && r.pools == [start_in, other])
+        self.route(start, start_in, other).is_some()
     }
 
     /// R43: what the census valued the route at, in dollars over its days:
     /// `start` into `start_in`, then `other`. Nothing for one it does not
     /// target.
     pub fn usd_for(&self, start: Address, start_in: Address, other: Address) -> f64 {
-        self.routes.iter().filter(|r| r.start == start && r.pools == [start_in, other]).map(|r| r.usd).sum()
+        self.route(start, start_in, other).map_or(0.0, |r| r.usd)
     }
 
     /// R49: the route's value by the pool its trades began on, `start_in`'s
     /// first; `None` for a route it does not target or has no split for.
     pub fn trigger_usd_for(&self, start: Address, start_in: Address, other: Address) -> Option<[f64; 2]> {
-        self.routes.iter().find(|r| r.start == start && r.pools == [start_in, other]).and_then(|r| r.trigger_usd)
+        self.route(start, start_in, other).and_then(|r| r.trigger_usd)
     }
 
     /// The winners' bids an arm on the route `start` into `start_in`, then
     /// `other`, bids against: its own when it has them, every targeted
     /// route's otherwise, never the other start token's on the same pools.
     pub fn bids_for(&self, start: Address, start_in: Address, other: Address) -> &[u128] {
-        self.routes
-            .iter()
-            .find(|r| r.start == start && r.pools == [start_in, other])
-            .and_then(|r| r.bids_wei_per_gas.as_deref())
-            .unwrap_or(&self.bids_wei_per_gas)
+        self.route(start, start_in, other).and_then(|r| r.bids_wei_per_gas.as_deref()).unwrap_or(&self.bids_wei_per_gas)
     }
 
     /// R41.2: the winners an arm on that route bids against, by the gap it

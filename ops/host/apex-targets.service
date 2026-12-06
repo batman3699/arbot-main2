@@ -12,7 +12,12 @@ WorkingDirectory=/opt/apex/scripts/data
 # endpoints, 50 blocks a query (never BlockPI's key). A failed scan ("-") does
 # not stop the census.
 ExecStartPre=-/usr/sbin/runuser -u apex -- /usr/bin/python3 v4_inventory.py --out /opt/apex/data/base/uniswap_v4/pools.jsonl --follow /opt/apex/var/census/v4-inventory.cursor --rpc public
-ExecStart=/usr/sbin/runuser -u apex -- /usr/bin/nice -n 19 /usr/bin/python3 -m arb_census.targets --race /opt/apex/var/census --days 7 --top 50 --out /opt/apex/var/armed/targets.json --share-out /opt/apex/var/apex/armed-share.json --var /opt/apex/var/apex --meta /opt/apex/var/census/meta.json --gaps /opt/apex/var/census/r33-gaps.json --live-ledger /opt/apex/var/armed/armed-live.jsonl
+# P1-1: --top stays 50 until the own node is rpc.http[0] and rpc.ws[0] (the
+# audit's P0-4): more routes are more pools in the book, all read through the
+# first endpoint. Then raise it in steps to 500 (ARMED.md §8). A route through
+# a v4 pool the runtime refuses (--v4-hooks, the canary's universe.v4_hooks)
+# gives its place to the next.
+ExecStart=/usr/sbin/runuser -u apex -- /usr/bin/nice -n 19 /usr/bin/python3 -m arb_census.targets --race /opt/apex/var/census --days 7 --top 50 --out /opt/apex/var/armed/targets.json --share-out /opt/apex/var/apex/armed-share.json --var /opt/apex/var/apex --meta /opt/apex/var/census/meta.json --gaps /opt/apex/var/census/r33-gaps.json --live-ledger /opt/apex/var/armed/armed-live.jsonl --data /opt/apex/data/base --v4-hooks /opt/apex/ops/v4-hooks.base.json
 # R37: the targeted pools no inventory holds (new pools under the census's
 # routes), read from their factories, before the restart loads them.
 ExecStartPost=-/usr/sbin/runuser -u apex -- /usr/bin/python3 target_pools.py --targets /opt/apex/var/armed/targets.json --data /opt/apex/data/base --rpc public

@@ -18,6 +18,13 @@ The target universe is deliberately strict: two-hop routes over
 The script never guesses missing route fields. If Task 1's route-aware census
 schema is unavailable, it fails rather than silently writing an empty target
 set.
+
+P1-1: a route through a v4 pool the runtime would not load (``--data``'s v4
+inventory and ``--v4-hooks``, by the runtime's own rules) gives its place to
+the next. The file says how many ranked within the cut and why (``skipped``),
+and what the census found eligible (``eligible``), so the selected routes'
+share of the value can be read before ``--top`` is raised (ops/host/ARMED.md
+§8).
 """
 from __future__ import annotations
 
@@ -30,7 +37,7 @@ import sys
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from arb_census import contest, race
 from arb_census.venues import USDC, WETH
@@ -57,9 +64,66 @@ HOOK_VENUES = frozenset({"slipstream_9cb2", "factory:0x9cb220581b91b0c83223012fe
 HOOK_INVENTORY = Path("aerodrome_slipstream_hook") / "pools.jsonl"
 
 
+# P1-1: the runtime's admission of a v4 pool (live::inventory::load_v4 and
+# live::v4::refusal), applied before the ranking's cut. At --top 500 a route
+# through a pool the runtime refuses would only take a place from one it can
+# arm. A 20-byte pool of our venues is always loadable: target_pools.py reads
+# a record for any pool the inventories lack, after this script runs.
+V4_INVENTORY = Path("uniswap_v4") / "pools.jsonl"
+V4_DYNAMIC_FEE = 0x800000
+# A hook's four delta-returning permission bits, the low bits of its address.
+V4_RETURNS_DELTA = 0xF
+NATIVE = "0x" + "0" * 40
+# Where the canary's config points its hook allowlist (universe.v4_hooks).
+DEFAULT_V4_HOOKS = "/opt/apex/ops/v4-hooks.base.json"
+
+
 def venues_for(data: Path) -> frozenset:
     """The venues a route may trade, given the inventories under `data`."""
     return VENUES | HOOK_VENUES if (data / HOOK_INVENTORY).is_file() else VENUES
+
+
+def v4_refusal(record: Mapping[str, Any], allowed_hooks: set[str]) -> str | None:
+    """Why the runtime refuses the v4 pool `record` describes, in its words
+    and its order, or None when it loads it."""
+    currency0, currency1 = str(record["currency0"]).lower(), str(record["currency1"]).lower()
+    hooks = str(record["hooks"]).lower()
+    if int(currency1, 16) == 0:
+        return "native currency1"
+    if int(currency0, 16) == 0 and currency1 == WETH.lower():
+        return "native ETH against WETH"
+    if int(record["fee"]) & V4_DYNAMIC_FEE:
+        return "dynamic fee"
+    if int(hooks, 16) & V4_RETURNS_DELTA:
+        return "hook returns a delta"
+    if int(hooks, 16) != 0 and hooks not in allowed_hooks:
+        return "hook not allowlisted"
+    return None
+
+
+def v4_admission(data: Path, hooks: Path | None) -> dict[str, str | None]:
+    """Each v4 pool ID in `data`'s inventory: why the runtime refuses it, or
+    None. Without the hook list no hook is allowed, as in a runtime without
+    `universe.v4_hooks`; without the inventory, no v4 pool loads at all."""
+    allowed: set[str] = set()
+    if hooks is not None and hooks.is_file():
+        allowed = {str(h["address"]).lower() for h in json.loads(hooks.read_text())["hooks"]}
+    path = data / V4_INVENTORY
+    if not path.is_file():
+        return {}
+    out: dict[str, str | None] = {}
+    for line in path.read_text().splitlines():
+        if line.strip():
+            record = json.loads(line)
+            out[str(record["pool_id"]).lower()] = v4_refusal(record, allowed)
+    return out
+
+
+def refusal_of(pool: str, v4: Mapping[str, str | None]) -> str | None:
+    """Why the runtime would not load `pool`; only a v4 pool's ID can say."""
+    if len(pool) != 66:
+        return None
+    return v4.get(pool.lower(), "not in the v4 inventory")
 
 
 def _normalise(value: Any) -> str | None:
@@ -321,12 +385,16 @@ def _all_finite(value: Any) -> bool:
     return True
 
 
-def build(days: Sequence[Mapping[str, Any]], top: int = 50) -> dict[str, Any]:
+def build(days: Sequence[Mapping[str, Any]], top: int = 50,
+          refuse: Callable[[str], str | None] | None = None) -> dict[str, Any]:
     """Build Task 2's ``targets.json`` from daily R34 race results.
 
     Route ranking uses accumulated trigger-block arbitrage value. Bid samples
     are raw effective priority fees per gas in wei and are drawn only from the
     selected top-K routes, not from routes the runtime will never arm.
+
+    P1-1: with `refuse`, a route through a pool it names a reason for gives
+    its place to the next, and the file counts what was passed over.
     """
     if isinstance(top, bool) or not isinstance(top, int) or top < 0:
         raise ValueError("top must be a non-negative integer")
@@ -393,7 +461,21 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50) -> dict[str, Any]:
                 finite_source_data = False
 
     ordered = sorted(by_route.items(), key=lambda pair: (-pair[1]["usd"], pair[0]))
-    selected_pairs = ordered[:top]
+    skipped: dict[str, int] = {}
+    skipped_usd = 0.0
+    if refuse is None:
+        selected_pairs = ordered[:top]
+    else:
+        selected_pairs = []
+        for key, item in ordered:
+            if len(selected_pairs) == top:
+                break
+            why = next((w for w in (refuse(pool) for pool in item["pools"]) if w), None)
+            if why is None:
+                selected_pairs.append((key, item))
+            else:
+                skipped[why] = skipped.get(why, 0) + 1
+                skipped_usd += item["usd"]
     selected_keys = {key for key, _ in selected_pairs}
 
     # R41.2: the edges in wei at the last day's ETH price, which the runtime
@@ -450,6 +532,13 @@ def build(days: Sequence[Mapping[str, Any]], top: int = 50) -> dict[str, Any]:
     }
     if banded:
         payload["band_edges_wei"] = [int(edge * 10**18 / eth_usd) for edge in BAND_EDGES_USD]
+    # P1-1: everything the census found eligible, against which the selected
+    # routes' share of the value is read before raising --top.
+    payload["eligible"] = {"routes": len(by_route), "usd": sum(item["usd"] for item in by_route.values())}
+    if refuse is not None:
+        # P1-1: the routes that ranked within the cut and would not load.
+        payload["skipped"] = {"routes": sum(skipped.values()), "usd": skipped_usd,
+                              "by_reason": dict(sorted(skipped.items()))}
     payload["ok"] = bool(enough_days and routes and finite_source_data and _all_finite(payload))
     return payload
 
@@ -826,9 +915,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--live-ledger", required=True, help="Task 8 armed-live.jsonl path")
     parser.add_argument("--rate", type=float, default=6.0, help="RPC calls per second per endpoint")
     parser.add_argument("--data", default="/opt/apex/data/base", help="the inventory root: which venues are switched on")
+    parser.add_argument("--v4-hooks", default=DEFAULT_V4_HOOKS,
+                        help="the runtime's v4 hook allowlist (universe.v4_hooks): a hooked v4 pool off it is not loaded")
     args = parser.parse_args(argv)
     global VENUES
     VENUES = venues_for(Path(args.data))
+    # P1-1: the v4 pools the runtime loads; a route through one it refuses
+    # gives its place to the next.
+    v4 = v4_admission(Path(args.data), Path(args.v4_hooks))
+    if not v4:
+        print(f"P1-1: no v4 inventory under {args.data}: every v4 route is passed over, as the runtime loads none",
+              flush=True)
+    elif not Path(args.v4_hooks).is_file():
+        print(f"P1-1: no hook allowlist at {args.v4_hooks}: every hooked v4 route is passed over", flush=True)
+
+    def refuse(pool: str) -> str | None:
+        return refusal_of(pool, v4)
 
     if args.days < 1:
         parser.error("--days must be >= 1")
@@ -856,7 +958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # R41.2: the selected routes' cheap winners, read once into each day's
     # cache; the ranking is by value alone, so the second build selects the
     # same routes.
-    selected = {(r["pools"][0], r["pools"][1], r["start"]) for r in build(days, args.top)["routes"]}
+    selected = {(r["pools"][0], r["pools"][1], r["start"]) for r in build(days, args.top, refuse)["routes"]}
     for day, data in zip(days_to_process, days):
         read = sample_small(data, selected, rpc)
         # R49: and the pools their triggers were on, where the cache has none.
@@ -864,7 +966,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if read or pools:
             _atomic_gzip_json(race_dir / f"race-{day}.json.gz", data)
             print(f"{day}: read {read} cheap winners' receipts, {pools} trigger pools", flush=True)
-    targets = build(days, args.top)
+    targets = build(days, args.top, refuse)
+    passed, eligible = targets["skipped"], targets["eligible"]
+    if passed["routes"]:
+        print(f"P1-1: {passed['routes']} routes the runtime would not load passed over (${passed['usd']:,.0f}): "
+              f"{passed['by_reason']}", flush=True)
+    chosen = sum(r["usd"] for r in targets["routes"])
+    share = chosen / eligible["usd"] if eligible["usd"] > 0 else 0.0
+    print(f"P1-1: {len(targets['routes'])} routes hold ${chosen:,.0f} of the ${eligible['usd']:,.0f} the census "
+          f"found on {eligible['routes']} eligible routes ({share:.0%})", flush=True)
     # R38: the armed bid's contest sample, from our own judged fires. It
     # never changes whether the targets publish.
     contest.attach_contest(targets, var_dir, Path(args.live_ledger), days_to_process)
