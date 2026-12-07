@@ -9,6 +9,7 @@ Nothing on this host broadcasts: the shadow's only lane is the null dispatcher.
 | `apex-shadow.service` | the systemd unit |
 | `provision.sh` | one-time host setup, as root |
 | `deploy.sh` | packages a committed revision and the pool inventory (run on the operator's machine) |
+| `ship.sh` | an update in one command: `deploy.sh`, the transfer, the build, the install and the restart through SSM, with a saved rollback (§7; run on the operator's machine) |
 | `shadow.env.example` | the two secret names `/etc/apex/shadow.env` holds |
 
 Conventions below: `$` lines run on the operator's machine, `#` lines in an SSM
@@ -51,6 +52,9 @@ $ aws ssm start-session --target <instance-id>
 
 The host has no inbound path, so the archives go through a private S3 bucket
 and short-lived presigned URLs (the instance role needs no S3 permission).
+For an update, `ops/host/ship.sh` (§7) does this transfer and the host's
+checks; it needs only the bucket, made once below. The steps below are for a
+new host (§4) and for §7's manual fallback.
 
 ```
 $ ops/host/deploy.sh <revision>          # prints the manifest's sha256: keep it
@@ -176,18 +180,69 @@ and a new `signer.address` in `ops/shadow.base.yaml`.
 
 ## 7. Updating
 
+One command, from the operator's machine, signed in as for `remote.sh`:
+
+```
+$ ops/host/ship.sh --dry-run <revision>   # deploy.sh, the S3 keys and the host's script; nothing is sent
+$ ops/host/ship.sh <revision>             # restarts apex-canary, and no other unit
+$ ops/host/ship.sh --rollback <short>     # the rollback line a ship prints: puts back what it replaced
+```
+
+`--restart <unit>` restarts another unit instead, in a ship or a rollback.
+Since §10b that is never `apex-shadow`: it conflicts with the canary, and
+starting it stops the canary. A ship never starts a stopped unit.
+
+A ship is one SSM command of up to two hours, most of it the build:
+- `deploy.sh` runs first. `dist/` then goes to
+  `s3://apex-shadow-dist-<account>/<short>/`, each file presigned for an hour.
+  The URLs reach the host inside the command, and `curl` reads each from
+  stdin: none is on a command line. SSM's command history keeps them, past
+  their hour.
+- The host fetches the files into `/root/dist/<short>/`. It refuses unless
+  `MANIFEST.sha256` hashes to the value `deploy.sh` printed and
+  `sha256sum -c` passes.
+- It saves `bin/apex`, `REVISION`, `ops/`, `scripts/` and `var/armed`'s
+  runtime hex in `/root/rollback-<installed short>/`.
+- It unpacks all but `ops/` and `scripts/` over `/opt`, with fresh mtimes.
+  It then builds as apex at nice 19, beside the running canary.
+  - The fresh mtimes matter: `git archive` stamps every file with the
+    commit's time, and cargo skips a source older than its last build, even
+    one that changed.
+  - A restart during the build boots the old binary on its own `ops/`. The
+    census restarts the canary daily, after its 00:20 UTC run.
+  - A failed build installs nothing and restarts nothing.
+- Then, back to back, it installs `ops/`, `scripts/`, the binary, `REVISION`
+  and any `LeanExecutor*.runtime.hex` in the package. A failure there puts
+  the saved files back.
+- It restarts the unit and waits up to three minutes for the boot's last
+  lines. It prints those that matter (ARMED.md §5k's grep, from the restart
+  on) and the rollback command.
+  - It ends UNHEALTHY if the unit is not active or systemd restarted it.
+    Read the lines, then roll back.
+- It never touches `var/apex` and installs no unit file. It names any
+  installed unit that differs from the revision's `ops/host/`.
+- `/root/ship.log` keeps each command's outcome. `/root/ship.lock` lets only
+  one command run at a time.
+
+The manual fallback, in an SSM session (`-m`: fresh mtimes, as above):
+
 ```
 $ ops/host/deploy.sh <revision>     # then §2's transfer and checks
-# tar -xzf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
+# tar -xzmf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
 # sudo -u apex -H bash -c 'cd /opt/apex && ~/.cargo/bin/cargo build -j 4 --release --locked -p apex-runtime --bin apex'
 # install -o root -g root -m 0755 /opt/apex/target/release/apex /opt/apex/bin/apex
 # install -o root -g root -m 0644 /root/dist/REVISION /opt/apex/REVISION
-# systemctl restart apex-shadow
+# systemctl restart apex-canary
 ```
 
-The same revision restarted is the same run. A new revision starts a new
-fourteen-day clock: archive `/opt/apex/var/apex` first
-(`systemctl stop apex-shadow && mv /opt/apex/var/apex /opt/apex/var/run-<n> && install -d -o apex -g apex /opt/apex/var/apex`).
+The same revision restarted is the same run, and so is a new revision on the
+same run (ARMED.md §5k). Neither archives `var/apex`: an archive resets the
+contest sample, the census day and the reactive canary's stop file. Only a
+new run (the shadow's new fourteen-day clock) archives, by hand, with the
+unit stopped (`apex-canary` since §10b):
+`systemctl stop apex-canary && mv /opt/apex/var/apex /opt/apex/var/run-<n> && install -d -o apex -g apex /opt/apex/var/apex`.
+A ship after that leaves the canary stopped. The census's daily restart
+does not: it starts a stopped canary.
 
 Then link the last eight complete days' flashblock ledgers back. Hard links
 use no space, and the archive keeps its copies.

@@ -1263,20 +1263,28 @@ steps stand.
 
 In this order:
 
-1. **Package** (the operator's machine, README §2). Run
-   `ops/host/deploy.sh <rev>` from a clean checkout of the revision. For a
-   revision that still carries `runtime_code`, it packages
-   `dist/LeanExecutor4.runtime.hex`, and refuses unless that file's keccak is
-   the hash above. A working tree with other `.sol` files can compile to
-   other code under via_ir (§3a): if it refuses there, run it from a clean
-   clone. Transfer as README §2.
-2. **Install, with no archive** (the host). Unpack, build and install as in
-   README §7, then restart the canary. The `LeanExecutor4.runtime.hex` line
-   is only for a revision that still carries `runtime_code`; leave it out
-   from 2026-12-07's on:
+1. **Package and ship** (the operator's machine, README §7), from a clean
+   checkout of the revision:
 
    ```
-   # tar -xzf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
+   $ ops/host/ship.sh --dry-run <rev>   # deploy.sh, the S3 keys and the host's script; nothing is sent
+   $ ops/host/ship.sh <rev>             # step 2 on the host; restarts apex-canary only; prints the rollback
+   ```
+
+   `deploy.sh` runs first. For a revision that still carries `runtime_code`,
+   it packages `dist/LeanExecutor4.runtime.hex`, and refuses unless that
+   file's keccak is the hash above. A working tree with other `.sol` files
+   can compile to other code under via_ir (§3a): if it refuses there, run it
+   from a clean clone.
+2. **Install, with no archive** (the host). `ship.sh` does this step and
+   never archives. It installs the binary, `REVISION`, `ops/`, `scripts/` and
+   any `LeanExecutor4.runtime.hex` in the package, restarts the canary, and
+   prints the grep below from the restart on. By hand, after README §2's
+   transfer (the `LeanExecutor4.runtime.hex` line only for a revision that
+   still carries `runtime_code`; leave it out from 2026-12-07's on):
+
+   ```
+   # tar -xzmf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
    # sudo -u apex -H bash -c 'cd /opt/apex && ~/.cargo/bin/cargo build -j 4 --release --locked -p apex-runtime --bin apex'
    # install -o root -g root -m 0755 /opt/apex/target/release/apex /opt/apex/bin/apex
    # install -o root -g root -m 0644 /root/dist/REVISION /opt/apex/REVISION
@@ -1293,6 +1301,9 @@ In this order:
      build's; from 2026-12-07's revision on, that the chain's code at the
      address is not `code_hash`. The sized lane then arms nothing, and R39
      is untouched.
+   - A wrong boot: `ship.sh --rollback <short>`, the line `ship.sh` printed,
+     puts back the previous binary, `REVISION`, `ops/`, `scripts/` and
+     runtime hex, and restarts the canary.
    - Do not archive `var/apex` here. An archive would:
      - leave the contest sample unfit for four days (§4);
      - put the census on block offsets for a day;
