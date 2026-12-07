@@ -372,10 +372,13 @@ made 2026-10-29), then §3a–c.
 
 ### a. Deploy (the owner)
 
+Read the owner's nonce once, first. Type the number it prints for `<N>`:
+
 ```
+$ cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
 $ forge clean
 $ forge build script/DeployLeanExecutor2.s.sol
-$ forge script script/DeployLeanExecutor2.s.sol --sig "run(address,address)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+$ forge script script/DeployLeanExecutor2.s.sol --sig "run(address,address,uint64)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
 $ (the same, with --broadcast --interactive)
 ```
 
@@ -383,6 +386,22 @@ $ (the same, with --broadcast --interactive)
   `armed.executor2.address` and `.code_hash`.
 - The script refuses another chain. It checks the roles and Morpho's USDC
   approval before anything is broadcast.
+- **One copy (since 2026-12-07).** The script deploys from the owner at nonce
+  `<N>`, and refuses in simulation unless the owner's nonce is `<N>`:
+  - The dry run first prints "LeanExecutor2 deploys to `<address>` at the
+    owner's nonce `<N>`". The broadcast lands there or nowhere: set the
+    senders file's `executor` (§3b) to it before broadcasting.
+  - Once the broadcast is mined, the same command refuses and sends nothing:
+    "the owner's nonce is `<N+1>`, not `<N>`: code at `<address>` means this
+    deploy went out at nonce `<N>`; do not run it again".
+  - On a refusal, `cast code <address>` decides. Code there is this deploy,
+    done. None means another of the owner's transactions took `<N>`, perhaps
+    one sent between the dry run and the broadcast: read the nonce again and
+    dry-run again, to a new address.
+  - Type `<N>` by hand. `$(cast nonce …)` inside the command would read the
+    next nonce on a re-run, and deploy another copy.
+  - `--interactive` takes the owner's key: the script broadcasts from the
+    owner, and forge will not sign for it with another.
 - Build the script's own files first ("Compiling 18 files"). Under via_ir the
   bytecode depends on what is compiled together:
   - the 18 files give code hash `0xb67e…9c7e`, which the shadow simulated and
@@ -390,7 +409,8 @@ $ (the same, with --broadcast --interactive)
   - `forge script` straight after `forge clean` compiles 40 files, and a full
     build 83; both give `0x1de1…fd38`.
 - Compare the dry run's printed hash with `code_hash` before broadcasting.
-  Each broadcast deploys another copy, at the owner's next nonce.
+  Before the nonce check, each broadcast deployed another copy at the owner's
+  next nonce: the two below.
 - Done on 2026-10-29 (UTC): `0x443A997cF27Dac4BB32e007d4168492abC77ad6e`,
   owner nonce 89, block 53247811, code hash `0xb67e…9c7e`, 1,947,588 gas.
   Two other copies are unused and hold nothing; on each, the trader is still an
@@ -698,10 +718,15 @@ the walk: the mirror short of the chain), and `simulated` against
 
 ### c. Deploy, authorize, flip (the owner, then the host)
 
-1. Forge clean, `forge build script/DeployLeanExecutor3.s.sol`, a dry run, then
-   the owner broadcasts. The printed code hash becomes
+1. Read the owner's nonce once (`cast nonce <owner> --rpc-url
+   https://mainnet.base.org`). Forge clean, `forge build
+   script/DeployLeanExecutor3.s.sol`, a dry run with that number typed in
+   (`--sig "run(address,address,uint64)" <owner> <trader> <N>`), then the
+   owner broadcasts the same command. The dry run prints the address the
+   deploy lands at; a re-run after the broadcast refuses and sends nothing
+   (§3a, "One copy"). The printed code hash becomes
    `armed.sized.executor3.code_hash`, the address its `address`, and
-   `runtime_code` goes.
+   `runtime_code` goes. §6h step 1 has the full command.
 2. Authorize the senders in one transaction:
    `forge script script/AuthorizeArmedSenders.s.sol --sig "runBatch()"`, with
    `ops/armed-senders.json`'s `executor` set to the new address.
@@ -817,12 +842,30 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   mismatch, "the sized lane's executor is not the configured code: the sized
   lane arms nothing". `apex armed-eval` simulates each fire against that code
   and reads its `Traded` (no lender's fee: the gross is `out − amountIn`).
-- **Deploy and authorize** (the owner): `forge build
-  script/DeployLeanExecutor4.s.sol`, a dry run, the broadcast; the printed
-  hash and address go into `executor4`, `runtime_code` goes. Authorize the
-  lane's senders in one transaction, `AuthorizeArmedSenders --sig
-  "runBatchFrom(string)"` with the senders file's `executor` set to the new
-  address (`LeanExecutor4` has `setExecutors`).
+- **Deploy and authorize** (the owner). Read the owner's nonce once and type
+  the number it prints for `<N>`. Then a clean build of the script alone, the
+  dry run, and the same command broadcast:
+
+  ```
+  $ cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
+  $ forge clean && forge build script/DeployLeanExecutor4.s.sol
+  $ forge script script/DeployLeanExecutor4.s.sol --sig "run(address,address,uint64)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+  $ (the same, with --broadcast --interactive)
+  ```
+
+  - The dry run prints "LeanExecutor4 deploys to `<address>` at the owner's
+    nonce `<N>`", then the code hash. The hash must be `0x8b25…3be6`, the
+    shipped `code_hash`: the script's clean build (28 files) and `forge
+    inspect`'s full build give the same code (checked 2026-12-07). Set the
+    senders file's `executor` to the address before the broadcast.
+  - Once the broadcast is mined, the same command refuses and sends nothing.
+    So does the broadcast itself if the owner sends anything after the dry
+    run (§5k step 3a's funding, say). §3a's "One copy" says what to do on a
+    refusal.
+  - The printed hash and address go into `executor4`, and `runtime_code` goes.
+    Authorize the lane's senders in one transaction, `AuthorizeArmedSenders
+    --sig "runBatchFrom(string)"` with the senders file's `executor` set to the
+    new address (`LeanExecutor4` has `setExecutors`).
 - **Switch with the lane stopped and its arms expired**: a pending arm is its
   executor's, and the worker sends only to its configured executor. Stop
   `apex-canary`, wait `armed.sized.window_s` past the last arm, change the
@@ -1187,7 +1230,8 @@ that day:
   each, 0.0277 ETH in all, at nonces 29–76. The owner held 0.0018 ETH,
   0.0042 WETH and 6.82 USDC.
 - **Two more unused executors.** The owner's nonces 113 and 114 (11-29,
-  05:28 and 05:29 UTC), a minute after the deploy of §6h step 1, deployed two
+  05:28 and 05:29 UTC), four and five minutes after the deploy of §6h step 1
+  (block time 05:24 UTC), deployed two
   more copies of the same `LeanExecutor3`: `0xcadF8A78E87786a4720019B8D6381c56B0eF63D2`
   and `0x3182308084940C49Bc459f683E7c75300e33b958`. Each holds nothing, and
   on each the trader is an executor, as on §3a's two.
@@ -1642,25 +1686,31 @@ tranche of three. R39 is retired: its 16 senders move to the sized lane.
 In order, the owner (each `forge script` first as a dry run, then with
 `--broadcast --interactive`; the owner wallet needs about 1 ETH first):
 
-1. Deploy, from a clean build of the script alone:
+1. Deploy, from a clean build of the script alone, at the owner's nonce read
+   once beforehand: type the number `cast nonce` prints for `<N>` (§3a's "One
+   copy" has why, and what a refusal means):
    ```
+   cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
    forge clean && forge build script/DeployLeanExecutor3.s.sol
-   forge script script/DeployLeanExecutor3.s.sol --sig "run(address,address)" \
-     0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 \
+   forge script script/DeployLeanExecutor3.s.sol --sig "run(address,address,uint64)" \
+     0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> \
      --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
    ```
    It must print the code hash `0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995`,
-   the shipped `code_hash`. The dry run of 2026-11-29 deployed to
-   `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847` (the owner's next nonce);
-   both sender files name that address, and are corrected first if the
-   broadcast prints another. Like every real sender list they are the
-   operator's working tree's, not git's (`ops/armed-senders.example.json`
-   and `-tranche.example.json` have their shape).
+   the shipped `code_hash`. The dry run prints the address the broadcast
+   lands at, `<N>`'s; both sender files are set to it first. Like every real
+   sender list they are the operator's working tree's, not git's
+   (`ops/armed-senders.example.json` and `-tranche.example.json` have their
+   shape). Once the broadcast is mined, the same command refuses and sends
+   nothing.
    **Done 2026-11-29 05:23 UTC:** `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847`,
    tx `0x8957ed259e52c7362eda30dc0f05bc68dedb148088cecd2ca93a3d523ea8b96d`,
    block 63,697,396 (nonce 112, 0.000025 ETH). On chain its runtime hashes to
    the code hash above, `owner` and `profitRecipient` are the owner, and the
-   trader `0xCB43…6595` is an executor.
+   trader `0xCB43…6595` is an executor. That was before the nonce check, with
+   `--sig "run(address,address)"`: two more broadcasts of the same creation
+   code, at 05:28 and 05:29 UTC, deployed the unused copies at nonces 113 and
+   114 (§5k).
 2. The host's config takes the address, with `runtime_code` gone (a deploy of
    that revision): the shadow then judges the chain's code. R62 is that
    revision; `ops/host/deploy.sh` then packages no `LeanExecutor3.runtime.hex`.
