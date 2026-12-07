@@ -829,10 +829,13 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
   changes. Its address may be neither `executor3`'s nor `armed.executor2`'s,
   and live refuses its `runtime_code`.
 - **Shadow first**, as §5a: the placeholder address and `runtime_code`.
-  Both shipped configs have named it since 2026-12-06; §5k has the
-  operator's steps.
-  `ops/host/deploy.sh` packages `dist/LeanExecutor4.runtime.hex` and refuses
-  unless its keccak is the revision's `armed.sized.executor4.code_hash`:
+  Both shipped configs named it from 2026-12-06 to the owner's deploy of
+  2026-12-07 (below). Since then they name the deployed address with no
+  `runtime_code`: the boot checks the chain's code, and `ops/host/deploy.sh`
+  packages no runtime code for it. §5k has the operator's steps. While a
+  revision carries `runtime_code`, `ops/host/deploy.sh` packages
+  `dist/LeanExecutor4.runtime.hex` and refuses unless its keccak is the
+  revision's `armed.sized.executor4.code_hash`:
 
 ```
 # install -o apex -g apex -m 0644 /root/dist/LeanExecutor4.runtime.hex /opt/apex/var/armed/LeanExecutor4.runtime.hex
@@ -866,6 +869,16 @@ takes that saving off its floor; its bid per gas rises by as much. Its plan's
     Authorize the lane's senders in one transaction, `AuthorizeArmedSenders
     --sig "runBatchFrom(string)"` with the senders file's `executor` set to the
     new address (`LeanExecutor4` has `setExecutors`).
+  - **Deployed 2026-12-07 02:24:50 UTC** (the owner):
+    `0x874CfdbE5487051AA37c260b3b5540BA7928f8b2`, tx
+    `0x39f22a0f7f50432798be2ed14afe51fbe2f4e9e5fc4f646912409fab0921d71c`,
+    block 67,099,575, nonce 116, 5,162,187 gas, 0.0000311 ETH. On chain its
+    runtime is 23,293 bytes and hashes to `0x8b25…3be6`, the shipped
+    `code_hash`. `owner` and `profitRecipient` are the owner, the trader
+    `0xCB43…6595` is an executor, and the circuit is closed. Both shipped
+    configs name it, with `runtime_code` gone. Not done: the senders'
+    `setExecutors` (none of the lane's senders is funded), so its only
+    executor is the trader, which the evaluator simulates from.
 - **Switch with the lane stopped and its arms expired**: a pending arm is its
   executor's, and the worker sends only to its configured executor. Stop
   `apex-canary`, wait `armed.sized.window_s` past the last arm, change the
@@ -1236,16 +1249,31 @@ that day:
   and `0x3182308084940C49Bc459f683E7c75300e33b958`. Each holds nothing, and
   on each the trader is an executor, as on §3a's two.
 
+**2026-12-07: the owner deployed `LeanExecutor4`** (§5f:
+`0x874CfdbE5487051AA37c260b3b5540BA7928f8b2`, nonce 116, block 67,099,575),
+before the host had run its shadow. The revision that names it carries its
+address with no `runtime_code`, so steps 1 and 2 shrink:
+- `ops/host/deploy.sh` packages no `LeanExecutor4.runtime.hex`;
+- step 2 has no `install` of it;
+- the boot checks the chain's code, and "not the configured code" then
+  means the chain's code is not `code_hash`.
+
+Package that revision or a later one, not 18fc242 or ac7ebf6. The other
+steps stand.
+
 In this order:
 
 1. **Package** (the operator's machine, README §2). Run
-   `ops/host/deploy.sh <rev>` from a clean checkout of the revision. It
-   packages `dist/LeanExecutor4.runtime.hex`, and refuses unless that file's
-   keccak is the hash above. A working tree with other `.sol` files can
-   compile to other code under via_ir (§3a): if it refuses there, run it
-   from a clean clone. Transfer as README §2.
+   `ops/host/deploy.sh <rev>` from a clean checkout of the revision. For a
+   revision that still carries `runtime_code`, it packages
+   `dist/LeanExecutor4.runtime.hex`, and refuses unless that file's keccak is
+   the hash above. A working tree with other `.sol` files can compile to
+   other code under via_ir (§3a): if it refuses there, run it from a clean
+   clone. Transfer as README §2.
 2. **Install, with no archive** (the host). Unpack, build and install as in
-   README §7, then add the runtime code and restart the canary:
+   README §7, then restart the canary. The `LeanExecutor4.runtime.hex` line
+   is only for a revision that still carries `runtime_code`; leave it out
+   from 2026-12-07's on:
 
    ```
    # tar -xzf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
@@ -1262,7 +1290,9 @@ In this order:
    - R39 stays live on `LeanExecutor2`. The sized lane records plan 4 arms
      and sends nothing.
    - "not the configured code" means the file is missing or is another
-     build's. The sized lane then arms nothing, and R39 is untouched.
+     build's; from 2026-12-07's revision on, that the chain's code at the
+     address is not `code_hash`. The sized lane then arms nothing, and R39
+     is untouched.
    - Do not archive `var/apex` here. An archive would:
      - leave the contest sample unfit for four days (§4);
      - put the census on block offsets for a day;
@@ -1322,10 +1352,11 @@ In this order:
    other start tokens by hand (§10b step 1), one change at a time: the
    canary also carries R39's live lane.
 6. **Going live on `LeanExecutor4` is its own decision.** It needs:
-   - the owner's deploy (§5f);
+   - the owner's deploy (§5f): done 2026-12-07;
    - `setExecutors` for the lane's senders;
    - a funded tranche (none on 2026-12-06);
-   - the config's address and printed hash, with `runtime_code` gone;
+   - the config's address and printed hash, with `runtime_code` gone: done
+     2026-12-07;
    - then the lane's switch (§6h step 5).
 
 ## 6. R43: spike tiers on the sized lane

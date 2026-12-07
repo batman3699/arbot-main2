@@ -150,21 +150,18 @@ armed:
     executor3:
       address: "0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"
       code_hash: "0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"
-    # P0-1 shadow (2026-12-06, the operator's decision): LeanExecutor4 before
-    # its deploy (ops/host/ARMED.md §5f). Every arm of this lane is plan 4's,
-    # priced with LeanExecutor4's gas model; the evaluator simulates each fire
-    # against runtime_code at the placeholder address. executor3 stays
-    # required and nothing is sent to it. The deploy installs
-    # dist/LeanExecutor4.runtime.hex, whose keccak must be code_hash (`forge
-    # inspect` of this revision); without it the lane arms nothing, with a
-    # warning, and R39 is untouched. Live refuses runtime_code: going live is
-    # the owner's deploy (its address and printed hash here, runtime_code
-    # gone), setExecutors for the lane's senders, then the lane's switch.
-    # Rollback: remove this block and restart.
+    # P0-1 (the operator's decisions, 2026-12-06 and 12-07): LeanExecutor4, as
+    # the owner deployed it at nonce 116 (ops/host/ARMED.md §5f). Every arm of
+    # this lane is plan 4's, priced with LeanExecutor4's gas model, and the
+    # evaluator simulates each fire against the chain's code here. The boot
+    # checks that code against code_hash: on a mismatch the lane arms nothing,
+    # with a warning, and R39 is untouched. executor3 stays required and
+    # nothing is sent to it. The lane stays in shadow: going live is
+    # setExecutors for the lane's senders, a funded tranche, then the lane's
+    # switch. Rollback: remove this block and restart.
     executor4:
-      address: "0x00000000000000000000000000000000000e3e04"
+      address: "0x874CfdbE5487051AA37c260b3b5540BA7928f8b2"
       code_hash: "0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6"
-      runtime_code: var/armed/LeanExecutor4.runtime.hex
     # R39 on chain, 2026-10-29 18:23 to 11-03 08:15 UTC: 1 revert in 325
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
