@@ -158,8 +158,8 @@ contract LeanSizerNTest is Test {
     /// boundary 4,500, a net 3,100; the runtime prices the pools' dearer).
     function modelled(string memory e) internal view returns (uint256) {
         string memory w = string.concat(e, ".work");
-        return 1_000 * num(string.concat(w, ".evals")) + 3_600 * num(string.concat(w, ".legs"))
-            + 1_800 * num(string.concat(w, ".swap_steps")) + 4_500 * num(string.concat(w, ".bounds"))
+        return 1_000 * num(string.concat(w, ".evals")) + 3_900 * num(string.concat(w, ".legs"))
+            + 2_400 * num(string.concat(w, ".swap_steps")) + 4_500 * num(string.concat(w, ".bounds"))
             + 3_100 * num(string.concat(w, ".nets"));
     }
 

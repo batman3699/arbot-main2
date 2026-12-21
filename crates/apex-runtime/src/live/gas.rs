@@ -350,13 +350,14 @@ impl SearchGas {
 /// `test/lean/LeanSizerN.t.sol`'s, which holds the contract under them, with
 /// the mocks' reads at 4,500 a boundary and 3,100 a net, on every case of
 /// `sizer_n_cases.json` (71 routes of three and four hops, 8k to 377k gas
-/// each; the terms rounded up from a least-squares fit, residuals within 6%,
-/// the model 1.01 to 1.41 times each case and 1.09 times their sum). The mocks' reads are cheaper than the pools': a Uniswap or
+/// each). The terms are the least slack that holds every case as forge
+/// 1.10-1.11 with solc 0.8.24 measures it: the first fit (leg 3,600, swap
+/// step 1,800) was under 48 of the 71 cases by up to 10%. The mocks' reads are cheaper than the pools': a Uniswap or
 /// PancakeSwap `ticks()` returns four slots, Slipstream's more. So a boundary
 /// and its net are priced together at [`SIZED4`]'s `step`, the dearest a
 /// boundary has been measured at through this executor's reads, walk and
 /// quote together, of which a bitmap word is the lesser part.
-pub const SEARCH4: SearchGas = SearchGas { eval: 1_000, leg: 3_600, swap_step: 1_800, bound: 6_000, net: 15_000 };
+pub const SEARCH4: SearchGas = SearchGas { eval: 1_000, leg: 3_900, swap_step: 2_400, bound: 6_000, net: 15_000 };
 
 /// P1-2: the most gas limit a route of three or four hops may carry: the
 /// dearest pair's under `LeanExecutor4`, two hooked Slipstream pools walking
