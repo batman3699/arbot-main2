@@ -2068,7 +2068,7 @@ the operator asks for triangles, and the lane is on `LeanExecutor4` (§5f).
   That is every winner's take, before our share. Ours is likely hundreds of
   dollars a day, not thousands (an estimate). The census's `triangles` block
   will say what the market is after Denim.
-- **The steps truncate the search.** At 3 to 8 crossings over three pools, a
+- **The steps truncate the search.** At 2 to 7 crossings over three pools, a
   triangle whose best size crosses more is sized short. The executor still
   checks its profit on chain.
 - **Four hops: not targeted.** A route of four hooked pools has no step

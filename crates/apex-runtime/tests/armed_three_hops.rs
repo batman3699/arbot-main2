@@ -187,8 +187,8 @@ fn the_n_hop_limit_is_the_dearest_pair_s_at_sixteen_steps() {
 }
 
 /// Every triangle of the lane's venues walks the most steps its limit allows
-/// under the ceiling: three for two hooked pools and a Slipstream one, eight
-/// for three Aerodrome v2 pools.
+/// under the ceiling: two for three hooked pools, three for two hooked pools
+/// and a Slipstream one, seven for three Aerodrome v2 pools.
 #[test]
 fn every_triangle_walks_the_most_steps_its_limit_allows() {
     let mut seen = BTreeMap::new();
@@ -206,10 +206,11 @@ fn every_triangle_walks_the_most_steps_its_limit_allows() {
             }
         }
     }
-    assert_eq!(seen.values().min(), Some(&3));
+    assert_eq!(seen.values().min(), Some(&2));
+    assert_eq!(seen[&(Venue::SlipstreamHook, Venue::SlipstreamHook, Venue::SlipstreamHook)], 2);
     assert_eq!(seen[&(Venue::Slipstream, Venue::SlipstreamHook, Venue::SlipstreamHook)], 3);
-    assert_eq!(seen[&(Venue::AerodromeV2, Venue::AerodromeV2, Venue::AerodromeV2)], 8);
-    assert_eq!(seen[&(Venue::UniswapV3, Venue::PancakeV3, Venue::Slipstream)], 6);
+    assert_eq!(seen[&(Venue::AerodromeV2, Venue::AerodromeV2, Venue::AerodromeV2)], 7);
+    assert_eq!(seen[&(Venue::UniswapV3, Venue::PancakeV3, Venue::Slipstream)], 5);
     // A pair keeps its tier's steps: its limit is funded as it was.
     let pair: BTreeMap<Address, Arc<PoolSnapshot>> =
         [pool(A, Venue::SlipstreamHook, (WETH, USDC), (18, 6), TICKS[0]), pool(B, Venue::SlipstreamHook, (WETH, USDC), (18, 6), TICKS[0])]
@@ -299,7 +300,7 @@ fn the_sized_engine_arms_a_triangle_on_lean_executor4_alone() {
     assert_eq!(armed.iter().map(|a| a.trigger_leg).collect::<BTreeSet<_>>(), BTreeSet::from([0, 1, 2]), "a slot on each pool");
     let pools: Vec<String> = [A, B, C].iter().map(|p| format!("{p:#x}")).collect();
     let steps = steps_for(&c, &terms4(&c, 8), &LEAN, 8).unwrap();
-    assert_eq!(steps, 6, "the tier's 8 steps would be over the dearest pair's limit");
+    assert_eq!(steps, 5, "the tier's 8 steps would be over the dearest pair's limit");
     for a in &armed {
         assert_eq!(a.pools, pools, "in trade order");
         assert_eq!(a.venues, vec!["UniswapV3", "PancakeV3", "Slipstream"]);
