@@ -1466,7 +1466,7 @@ fn calibration_file(dir: &Path, at_ms: u64, groups: &[(apex_runtime::armed::cali
 fn gated_policy(file: &Path, ledger: &Path) -> LivePolicy {
     use apex_runtime::armed::live::CalibrationGate;
     LivePolicy {
-        calibration: Some(CalibrationGate { file: file.to_path_buf(), max_age_ms: 3_600_000, ledger: ledger.to_path_buf() }),
+        calibration: Some(CalibrationGate { file: file.to_path_buf(), max_age_ms: 3_600_000, ledger: ledger.to_path_buf(), bootstrap_fires: 0 }),
         ..spike_policy(100 * ETH, Reserve::WorstCase)
     }
 }
@@ -1538,6 +1538,30 @@ async fn each_group_sends_from_the_senders_its_evidence_allows() {
     start(&f).await;
     two_a_group(&f, 1, NOW).await;
     assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(15).address()], "another ledger's evidence is none");
+}
+
+/// A pilot's bootstrap: under `bootstrap_fires` live fires a holding group
+/// sends from every sender; a stopped one from none; a grown one, as before.
+#[tokio::test]
+async fn a_bootstrapping_group_sends_from_every_sender() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let groups = [(TierGroup::Ordinary, 10, 5), (TierGroup::Spike(0), 15, 0), (TierGroup::Spike(1), 10, 4)];
+    let file = calibration_file(dir.path(), NOW, &groups, ledger);
+    let mut p = gated_policy(&file, ledger);
+    if let Some(g) = p.calibration.as_mut() {
+        g.bootstrap_fires = 30;
+    }
+    let f = fixture(p, vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(2).address(), key(15).address(), key(16).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), None),
+        ("tiers[0]".to_string(), Some(0)),
+        ("tiers[1]".to_string(), None),
+    ]);
 }
 
 /// P0-5: the file is read at most once a minute: what it says after a read

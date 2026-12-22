@@ -978,6 +978,17 @@ sized run `apex armed-eval` writes the lane's calibration,
   judging. The worker holds the stopped group to no sender from its first
   send. The boot logs each group's evidence:
   `the sized lane's calibration at boot`.
+- **A funded pilot's bootstrap** (`armed.sized.calibration.bootstrap_fires`,
+  default 0, at most 1000). A group whose gate reads `no_evidence` or `hold`
+  on fewer live fires than this sends from every sender it is configured,
+  and the boot does not refuse it. Both the boot's check and the worker's
+  read it. `stop` still stops a group inside the bootstrap, and a stale
+  file still holds it to one sender. A missing or other-ledger file at the
+  worker also still means one. Past the bootstrap, the gate above decides.
+  Why: one sender a group, at spike tiers' few fires, leaves most of a funded
+  tranche idle for weeks. Set it with `reserve: worst_case`, so the day's
+  budget holds every pending arm's whole gas limit. 30 is the rates' own
+  `MIN_RATE_FIRES`.
 - **The rates the engine charges** are, for each group:
   - with 30 live fires behind them, its live `NoTrade` and revert rates per
     fire;

@@ -485,6 +485,12 @@ pub struct CalibrationConfig {
     /// most one sender a group until it is fresh again.
     #[serde(default = "an_hour_s")]
     pub max_age_s: u64,
+    /// A funded pilot's bootstrap: a tier group with fewer live fires than
+    /// this, whose gate is not `stop` or `grow`, sends from every sender it
+    /// is configured, and the boot does not refuse it. 0 (the default) is
+    /// none: one sender until the gate reads `grow` (ARMED.md §5g).
+    #[serde(default)]
+    pub bootstrap_fires: u64,
 }
 
 impl SizedConfig {
@@ -806,6 +812,9 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
     if let Some(c) = &sz.calibration {
         if !(1..=60).contains(&c.days) || !(300..=86_400).contains(&c.max_age_s) {
             return Err(invalid("armed.sized.calibration: days 1-60, max_age_s 300-86400"));
+        }
+        if c.bootstrap_fires > 1_000 {
+            return Err(invalid("armed.sized.calibration: bootstrap_fires 0-1000"));
         }
         let ledgers = [Some(&sz.ledger), Some(&sz.verdicts), sz.live_ledger.as_ref(), c.live_ledger.as_ref(), a.live.as_ref().map(|l| &l.ledger)];
         if ledgers.contains(&Some(&c.file)) {

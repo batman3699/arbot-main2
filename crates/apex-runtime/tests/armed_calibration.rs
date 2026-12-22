@@ -410,6 +410,34 @@ fn a_stale_file_allows_at_most_one_sender() {
     assert_eq!(c.allowed(TierGroup::Spike(1), now, HOUR_MS), Some(1), "no evidence");
 }
 
+/// A funded pilot's bootstrap: a group that holds, or has no evidence, sends
+/// from every sender it is given until it has `bootstrap_fires` live fires,
+/// and the boot does not refuse it. A stop still stops; a stale file still
+/// holds it to one; at 0 nothing changes.
+#[test]
+fn a_bootstrap_allows_the_configured_senders_until_its_fires() {
+    let now = OCT_24_UTC + HOUR_MS;
+    let mut c = Calibration::default();
+    day(&mut c, "2026-10-24", TierGroup::Spike(0), live(15, 0));
+    day(&mut c, "2026-10-24", TierGroup::Spike(1), live(10, 4));
+    c.derive(now, 14, &[]);
+    assert_eq!(group(&c, TierGroup::Spike(0)).gate, Gate::Stop);
+    assert_eq!(group(&c, TierGroup::Spike(1)).gate, Gate::Hold);
+
+    assert_eq!(c.allowed_with(TierGroup::Spike(1), now, HOUR_MS, 30), None, "holds on 10 fires, under 30: every sender");
+    assert_eq!(c.allowed_with(TierGroup::Spike(1), now, HOUR_MS, 10), Some(1), "10 fires is the bootstrap's end: one");
+    assert_eq!(c.allowed_with(TierGroup::Spike(1), now, HOUR_MS, 0), Some(1), "no bootstrap: one");
+    assert_eq!(c.allowed_with(TierGroup::Spike(2), now, HOUR_MS, 30), None, "no evidence: every sender");
+    assert_eq!(c.allowed_with(TierGroup::Spike(0), now, HOUR_MS, 30), Some(0), "a stop stops inside the bootstrap");
+    assert_eq!(c.allowed_with(TierGroup::Spike(1), now + HOUR_MS + 1, HOUR_MS, 30), Some(1), "stale: the evaluator has stopped");
+
+    let groups = [(TierGroup::Spike(1), 3), (TierGroup::Spike(2), 3)];
+    assert!(c.check_senders_with(&groups, 30).is_ok());
+    assert!(c.check_senders_with(&groups, 0).is_err(), "no bootstrap: the boot refuses");
+    assert!(c.check_senders_with(&[(TierGroup::Spike(1), 3)], 10).is_err(), "past the bootstrap: refused");
+    assert!(Calibration::default().check_senders_with(&[(TierGroup::Ordinary, 16)], 30).is_ok(), "no file yet: inside it");
+}
+
 /// The evidence is the sends of the ledger the evaluator read: a worker that
 /// writes another takes it as none.
 #[test]
@@ -548,7 +576,7 @@ fn the_evaluator_counts_each_run_once() {
     let ledger = dir.path().join("armed-live-sized.jsonl");
     let records = [submitting(1, OCT_24_UTC + 10, 105, tx(1)), landed(1, tx(1), LandedClass::Traded, 5, 390_000, OCT_24_UTC + 4_000)];
     std::fs::write(&ledger, records.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect::<String>()).unwrap();
-    let c = CalibrationConfig { file: dir.path().join("calibration.json"), live_ledger: None, days: 14, max_age_s: 3_600 };
+    let c = CalibrationConfig { file: dir.path().join("calibration.json"), live_ledger: None, days: 14, max_age_s: 3_600, bootstrap_fires: 0 };
     let a = arm(1, 3, 0.5, OCT_24_UTC, (100, 110));
     let judged = vec![(a, verdict(true, Some((true, true)), Some("traded"), serde_json::json!({})))];
     let now = OCT_24_UTC + HOUR_MS;

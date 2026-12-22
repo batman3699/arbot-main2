@@ -593,7 +593,21 @@ impl Calibration {
     /// most one when the file is older than `max_age_ms` at `now_ms` (its
     /// evaluator has stopped). `None`: as many as configured.
     pub fn allowed(&self, group: TierGroup, now_ms: u64, max_age_ms: u64) -> Option<usize> {
-        let allowed = self.group(group).map_or(Gate::NoEvidence.allowed(), |g| g.allowed_senders);
+        self.allowed_with(group, now_ms, max_age_ms, 0)
+    }
+
+    /// [`Self::allowed`] under a bootstrap of `bootstrap_fires` live fires
+    /// (`armed.sized.calibration.bootstrap_fires`; 0 is none): a group whose
+    /// gate reads [`Gate::NoEvidence`] or [`Gate::Hold`] on fewer live fires
+    /// than that sends from every sender it is configured, so a funded pilot
+    /// gathers its evidence at its full width. [`Gate::Stop`] still stops it,
+    /// and a stale file still holds it to one: the evaluator has stopped.
+    pub fn allowed_with(&self, group: TierGroup, now_ms: u64, max_age_ms: u64, bootstrap_fires: u64) -> Option<usize> {
+        let allowed = if self.bootstrapping(group, bootstrap_fires) {
+            None
+        } else {
+            self.group(group).map_or(Gate::NoEvidence.allowed(), |g| g.allowed_senders)
+        };
         if now_ms.saturating_sub(self.at_ms) > max_age_ms {
             return Some(allowed.map_or(1, |n| n.min(1)));
         }
@@ -607,6 +621,14 @@ impl Calibration {
     /// evidence allows now, one sender or none: a group that falls back does
     /// not stop the next boot, the daily restart, of a process R39's lane
     /// shares.
+    /// Whether `group` is inside its bootstrap: its gate is not
+    /// [`Gate::Stop`] or [`Gate::Grow`], and it has fewer live fires than
+    /// `bootstrap_fires` (never, at 0).
+    pub fn bootstrapping(&self, group: TierGroup, bootstrap_fires: u64) -> bool {
+        let (gate, fires) = self.group(group).map_or((Gate::NoEvidence, 0), |g| (g.gate, g.live.fires));
+        bootstrap_fires > 0 && fires < bootstrap_fires && matches!(gate, Gate::NoEvidence | Gate::Hold)
+    }
+
     pub fn earned(&self, group: TierGroup) -> bool {
         let key = group.key();
         self.grown.contains_key(&key) || self.group(group).is_some_and(|g| g.gate == Gate::Grow)
@@ -630,8 +652,14 @@ impl Calibration {
     /// evidence has not earned ([`Self::earned`]) is refused, by name, with
     /// what its evidence says.
     pub fn check_senders(&self, groups: &[(TierGroup, usize)]) -> Result<(), String> {
+        self.check_senders_with(groups, 0)
+    }
+
+    /// [`Self::check_senders`] under a bootstrap of `bootstrap_fires` live
+    /// fires: a group inside it ([`Self::bootstrapping`]) is not refused.
+    pub fn check_senders_with(&self, groups: &[(TierGroup, usize)], bootstrap_fires: u64) -> Result<(), String> {
         for (group, senders) in groups {
-            if *senders <= 1 || self.earned(*group) {
+            if *senders <= 1 || self.earned(*group) || self.bootstrapping(*group, bootstrap_fires) {
                 continue;
             }
             let why = match self.group(*group).filter(|g| g.live.fires > 0) {

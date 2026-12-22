@@ -1295,7 +1295,7 @@ fn check_calibration(sz: &config::SizedConfig, ledger: Option<&std::path::Path>)
             "the sized lane's calibration at boot"
         );
     }
-    cal.check_senders(&groups).map_err(ShadowError::Boot)
+    cal.check_senders_with(&groups, sz.calibration.as_ref().map_or(0, |c| c.bootstrap_fires)).map_err(ShadowError::Boot)
 }
 
 /// R43: one live lane's worker, as its boot takes it: its senders' keys, the
@@ -1341,6 +1341,7 @@ impl LaneBoot {
                 file: c.file.clone(),
                 max_age_ms: c.max_age_s.saturating_mul(1_000),
                 ledger: ledger.clone(),
+                bootstrap_fires: c.bootstrap_fires,
             }),
             keys,
             ledger,

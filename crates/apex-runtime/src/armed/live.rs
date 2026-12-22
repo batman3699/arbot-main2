@@ -171,6 +171,8 @@ pub struct CalibrationGate {
     pub file: PathBuf,
     pub max_age_ms: u64,
     pub ledger: PathBuf,
+    /// `armed.sized.calibration.bootstrap_fires`: 0, no bootstrap.
+    pub bootstrap_fires: u64,
 }
 
 /// P0-5: the calibration as last read, and what it allowed each group.
@@ -1313,7 +1315,7 @@ impl ArmedLive {
                 }
             };
         }
-        let allowed = cache.calibration.as_ref().map_or(Some(1), |c| c.allowed(group, now_ms, gate.max_age_ms));
+        let allowed = cache.calibration.as_ref().map_or(Some(1), |c| c.allowed_with(group, now_ms, gate.max_age_ms, gate.bootstrap_fires));
         if cache.allowed.get(&group) != Some(&allowed) {
             let name = group.name();
             match allowed {
