@@ -4,7 +4,7 @@
 //! through Aerodrome at its most, all true.
 
 use alloy_primitives::Address;
-use apex_runtime::validity_probe::probe_predicates;
+use apex_runtime::validity_probe::{blocks_per_2s, inclusion_tip, probe_predicates, tag, TIP_WEI_PER_GAS};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -40,7 +40,7 @@ fn never() -> Value {
 
 #[test]
 fn the_probe_s_predicates_are_the_cases() {
-    let cases = probe_predicates(100, Address::repeat_byte(0xa1));
+    let cases = probe_predicates(100, Address::repeat_byte(0xa1), 1);
     let names: Vec<&str> = cases.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, ["never", "now", "held", "eight", "guard"]);
 
@@ -75,7 +75,7 @@ fn the_probe_s_predicates_are_the_cases() {
 fn case_nine_is_the_aerodrome_guard_s_shape_and_holds() {
     use apex_runtime::armed::predicate::aerodrome_fee;
     use apex_runtime::validity_probe::GUARD_PLAN_FEE_PPM;
-    let cases = probe_predicates(100, Address::repeat_byte(0xa1));
+    let cases = probe_predicates(100, Address::repeat_byte(0xa1), 1);
     let guard = json!([
         storage("0x0", PRICE, ">=", "0x0"),
         storage("0x4", LIQUIDITY, ">=", "0x0"),
@@ -98,6 +98,51 @@ fn case_nine_is_the_aerodrome_guard_s_shape_and_holds() {
     let weth: Address = WETH.parse().unwrap();
     let (built, _) = aerodrome_fee(weth, 0, GUARD_PLAN_FEE_PPM);
     assert_eq!(json!(built), json!(all[4..6]));
+}
+
+/// R41: under Denim's 200 ms blocks every bound is ten times the blocks, the
+/// same wall time as the 2 s blocks the cases were written in: `held` is 50 s,
+/// inside Base's 60 s lifetime.
+#[test]
+fn under_denim_the_bounds_keep_their_wall_time() {
+    assert_eq!((blocks_per_2s(200), blocks_per_2s(2_000)), (10, 1));
+    let k = blocks_per_2s(200);
+    let cases = probe_predicates(100, Address::repeat_byte(0xa1), k);
+    assert_eq!(cases[0].1, json!([never(), block("<=", "0xa0")]), "head 100 + 60");
+    assert_eq!(cases[1].1, json!([block(">=", "0x64"), block("<=", "0xa0")]));
+    assert_eq!(cases[2].1, json!([never(), block("<=", "0x15e")]), "head 100 + 250: 50 s");
+    for (name, set) in &cases[3..] {
+        let last = set.as_array().unwrap().last().unwrap();
+        assert_eq!(last, &block("<=", "0xa0"), "{name}'s bound");
+    }
+}
+
+/// P0-3: the full validity pool evicts a bid under its floor unseen, so the
+/// cases tip twice the floor: 0.4 gwei at the shipped 0.2. R36's 0.001 gwei
+/// made 2, 5 and 9 expire on 2026-12-23. With no floor, R36's tip.
+#[test]
+fn the_probe_tips_twice_the_validity_floor() {
+    assert_eq!(inclusion_tip(200_000_000), 400_000_000);
+    assert_eq!(inclusion_tip(0), TIP_WEI_PER_GAS);
+    let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(path).unwrap();
+    let floor: u128 = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("validity_floor_wei_per_gas:"))
+        .and_then(|v| v.split('#').next()?.trim().parse().ok())
+        .expect("the shipped canary's validity floor");
+    assert!(inclusion_tip(floor) > floor, "the probe bids over the shipped floor");
+}
+
+/// Each case signs its own transaction: the sequencer passes over a hash it
+/// has seen in the last two minutes, and cases 1, 2, 3, 5 and 9 once shared
+/// one (2026-12-23). Every tag differs, and each fits the gas limit's room.
+#[test]
+fn no_two_cases_sign_the_same_transaction() {
+    let tags: Vec<Vec<u8>> = [1u8, 2, 3, 0x13, 4, 5, 9, 6, 7, 8, 10, 11, 12].into_iter().map(tag).collect();
+    let unique: std::collections::BTreeSet<&Vec<u8>> = tags.iter().collect();
+    assert_eq!(unique.len(), tags.len());
+    assert!(tags.iter().all(|t| !t.is_empty() && 21_000 + 16 * t.len() as u64 <= 25_000));
 }
 
 /// The probe moves its sender's nonce. A sender armed-live's ledger already

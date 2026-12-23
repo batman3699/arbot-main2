@@ -125,7 +125,8 @@ armed:
     # stays at one sender.
     calibration:
       file: var/apex/armed-sized-calibration.json
-      live_ledger: var/armed/armed-live-sized.jsonl
+      # Pilot: the sized lane sends alone, so it writes armed.live.ledger.
+      live_ledger: var/armed/armed-live.jsonl
     # P0-6: this evaluator measures floors on each sized fire's trigger
     # liquidity (ARMED.md §5h); the arms carry none until the canary's
     # armed.sized.trigger_liquidity_floor_bps is set, here alike.
