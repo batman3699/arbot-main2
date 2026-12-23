@@ -74,8 +74,13 @@ race: var/apex/race.jsonl
 # R41: Denim ends pendingLogs: heads and canonical logs only.
 feed:
   pending_logs: false
+# Pilot (the roadmap of 2026-12-21, step 5): R39 is off (`mode: shadow`), and
+# the sized lane sends alone from `live.keys_file` on LeanExecutor4: one
+# spike tier of three senders, every pending arm reserved at its worst case,
+# with P0-5's bootstrap. Rollback: `armed.sized.mode: shadow` and a restart
+# (R39 back: `mode: live` and `keys_file: var/armed/armed.keys`).
 armed:
-  mode: live
+  mode: shadow
   ledger: var/apex/armed.jsonl
   verdicts: var/apex/armed-verdicts.jsonl
   targets: var/armed/targets.json
@@ -143,7 +148,7 @@ armed:
   # gone: the boot reads its code from the chain and checks it hashes to
   # code_hash, and live no longer refuses the lane on runtime_code.
   sized:
-    mode: shadow
+    mode: live
     ledger: var/apex/armed-sized.jsonl
     verdicts: var/apex/armed-sized-verdicts.jsonl
     live_ledger: var/armed/armed-live-sized.jsonl
@@ -173,10 +178,13 @@ armed:
     # half the predicted, and from none once it is credibly under; older
     # than an hour (the evaluator has stopped), from one at most. The boot
     # refuses a group given more than one sender its evidence has not
-    # earned: going live, tiers[0] below sends from one (senders: 1,
-    # max_senders: 1) until `apex armed-eval --calibration` shows it grown.
+    # earned. The pilot's bootstrap: a group sends from all its senders until
+    # it has 30 live fires (MIN_RATE_FIRES, where the evaluator first rates
+    # it), unless its gate reads stop; the boot and the live worker allow
+    # the same (ARMED.md §5g).
     calibration:
       file: var/apex/armed-sized-calibration.json
+      bootstrap_fires: 30
     # P0-6: no trigger_liquidity_floor_bps. Each arm records its trigger
     # pool's liquidity at the threshold, and apex armed-eval measures floors
     # of 50 to 100% of it on the fires (ARMED.md §5h). Set one here, in bps,
@@ -191,13 +199,16 @@ armed:
     # first tranche (the operator, 2026-11-29): three senders, the first three
     # of ops/armed-senders-spike.json, each 0.331 ETH for a route on two
     # hooked pools at 125 gwei (R63); all 24 of armed24.keys are authorized
-    # on the deployed LeanExecutor3, the rest funded later (§6h). A pending
-    # spike arm holds a NoTrade's cost of the lane's own day's budget; a fire
-    # that finds no paying size returns without trading and still pays its
-    # gas at its bid (about 0.013-0.05 ETH at 125 gwei), which this budget
-    # caps.
+    # on the deployed LeanExecutor3, the rest funded later (§6h). The pilot
+    # sends to LeanExecutor4, so its three are authorized there (setExecutors,
+    # ARMED.md §6h step 5) before the switch. A fire that finds no paying size
+    # returns without trading and still pays its gas at its bid (about
+    # 0.013-0.05 ETH at 125 gwei), which this budget caps.
     max_senders: 3
-    reserve: no_trade
+    # Pilot: a pending arm holds its whole gas limit at its fee, so the day's
+    # 1.0 ETH bounds what is at risk: three spike arms at 2.6M gas and 125
+    # gwei hold about 0.975 ETH.
+    reserve: worst_case
     daily_loss_budget_wei: 1000000000000000000  # 1.0 ETH (plan step 9, the operator): 24 senders' pending arms hold about 0.9
     tiers:
       # Plan step 9's first tranche (the operator, 2026-11-29): one tier of
@@ -229,7 +240,9 @@ armed:
   # fires, 3,261 in four hours, spent BlockPI's prepaid units on 2026-10-29.
   eval_simulations_per_run: 2
   live:
-    keys_file: var/armed/armed.keys            # R39's 16; armed24.keys (R39's 16, then the sized lane's 8) when both send
+    # Pilot: exactly the three funded spike keys (armed24.keys 16-18, the
+    # first three of armed-spike.keys): the boot needs one key a slot.
+    keys_file: var/armed/armed-pilot.keys
     sequencer: https://mainnet-sequencer.base.org
     ledger: var/armed/armed-live.jsonl
     kill_file: var/armed/armed.disable

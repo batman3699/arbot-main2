@@ -1381,6 +1381,107 @@ In this order:
      2026-12-07;
    - then the lane's switch (§6h step 5).
 
+### l. The pilot: the sized lane alone on `LeanExecutor4` (the roadmap of 2026-12-21)
+
+The roadmap of 2026-12-21 (step 5), after the independent review of 12-22,
+and the operator's go-ahead of 12-23. The shipped canary is the pilot:
+
+- `armed.mode: shadow`. R39 stops sending; `LeanExecutor2`, its caps and
+  its trader stay as they are. Under the 0.2 gwei floor (§5i) it armed
+  almost nothing that paid.
+- `armed.sized.mode: live`. The sized lane sends alone, to `LeanExecutor4`,
+  from `armed.live.keys_file`, and writes `armed.live.ledger`.
+- `armed.live.keys_file: var/armed/armed-pilot.keys`. The boot wants
+  exactly one key a slot (`lane_keys`): the three funded spike keys,
+  `armed24.keys` 16-18, which are the first three of `armed-spike.keys`.
+- One spike tier, three senders, 125 gwei (§6h, R63), unchanged.
+- `reserve: worst_case`. A pending arm holds its whole gas limit at its
+  fee. Three arms at 2.6M gas and 125 gwei hold about 0.975 ETH, under the
+  day's 1.0 ETH, so the budget bounds every loss the lane can owe at once.
+- `calibration.bootstrap_fires: 30` (§5g). The tier group sends from all
+  three until 30 live fires, unless its gate reads `stop`.
+- `ops/shadow.base.yaml`'s `armed.sized.calibration.live_ledger` is
+  `var/armed/armed-live.jsonl`, the ledger the lane writes alone.
+  Otherwise the canary would take the evaluator's file as no evidence.
+
+**This revision boots live.** Ship it only after the steps below. Until
+then, run main at or after the merge of PR 6 (b77e5ac), which still ships
+R39 live and the sized lane in shadow.
+
+1. **The previous revision on the host, and §5k steps 1-4.** Ship main
+   (§5k step 1). Run the probe on `armed24.keys` 23 with case 9 passing
+   (step 3). Have the owner revoke the trader on the four unused copies
+   (step 4).
+2. **Authorize on `LeanExecutor4`** (the owner). The probe's sender needs
+   no authorization: its sends are self-transfers. Copy
+   `ops/armed-senders-le3.json` with `.executor` changed, and authorize
+   all 24 in one transaction, as on `LeanExecutor3` (§6h step 3), so the
+   ramp needs no second one:
+
+   ```
+   $ jq '.executor = "0x874CfdbE5487051AA37c260b3b5540BA7928f8b2"' ops/armed-senders-le3.json > ops/armed-senders-le4.json
+   $ jq -r '.executor, (.senders | length), .allowed' ops/armed-senders-le4.json   # 0x874C…f8b2, 24, true
+   $ forge script script/AuthorizeArmedSenders.s.sol --sig "runBatchFrom(string)" ops/armed-senders-le4.json --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+   $ # the same with --broadcast --interactive; it prints each sender `true`
+   ```
+3. **Fund the three** (the owner). The owner wallet needs about 1 ETH.
+   Recompute the amount first from the base fee of the day: each sender
+   needs 2,597,500 × (2 × base fee + 125 gwei) + 0.000001 + 0.0002 ETH.
+   That is 0.3249 ETH at 0.005 gwei, and 0.331 covers a base fee up to
+   1.17 gwei. `ops/armed-senders-t1.json` names the three at 0.331 ETH:
+
+   ```
+   $ cast base-fee --rpc-url https://mainnet.base.org
+   $ forge script script/FundArmedSenders.s.sol --sig "runFrom(string)" ops/armed-senders-t1.json --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+   $ # the same with --broadcast --interactive
+   ```
+4. **The pilot's key file** (the host). It holds the three keys and nothing
+   else, mode 0400, for the unit's user. No key is ever printed:
+
+   ```
+   # touch /opt/apex/var/armed/armed.disable
+   # cd /opt/apex/var/armed && (umask 077; head -n 3 armed-spike.keys > armed-pilot.keys) && chown apex:apex armed-pilot.keys && chmod 0400 armed-pilot.keys
+   # grep -c . armed-pilot.keys   # 3
+   ```
+
+   The kill file is touched first, so the boot that follows sends nothing
+   until it is removed.
+5. **Ship this revision** (§5k step 1, `ops/host/ship.sh`, dry run first).
+   Then read the boot:
+
+   ```
+   # journalctl -u apex-canary --no-pager --since -5min | grep -E "sized lane arms beside|calibration at boot|armed-live sends|not the configured code|ERROR"
+   ```
+
+   - "the sized lane arms beside R39's" with `plan=4`, `mode=Live`,
+     `senders=3` and `reserve=WorstCase`.
+   - "the sized lane's calibration at boot" for `tiers[0]` with 3 senders.
+   - "armed-live sends validity transactions through this endpoint" with
+     `senders=3` and `LeanExecutor4`'s address.
+   - "not the configured code", an `ERROR` or a refused boot:
+     `ship.sh --rollback <short>`.
+6. **Remove the kill file** and watch the first sends:
+
+   ```
+   # rm /opt/apex/var/armed/armed.disable
+   # journalctl -u apex-canary -f | grep -E "armed live"
+   ```
+
+   - The evaluator's next run (`apex-armed-eval.timer`, every 5 minutes)
+     writes the calibration of this ledger. Until it does, the worker sends
+     from one sender.
+
+**What decides grow or stop** is fire count, not days: the gate from 30
+live fires (§5g). Until then, the day's budget and the tripwire bound the
+loss. Each sender's loss is also bounded by what it holds.
+
+**Rollback:** `armed.sized.mode: shadow` and a restart. R39 back:
+`armed.mode: live` and `keys_file: var/armed/armed.keys` as well, and
+`ops/shadow.base.yaml`'s `live_ledger` back to
+`var/armed/armed-live-sized.jsonl` if both lanes then send. A soft stop is
+the kill file; the owner can also revoke senders with
+`setExecutors(..., false)` or trip the circuit.
+
 ## 6. R43: spike tiers on the sized lane
 
 Over 2026-11-03..09, 41 trades of $100 or more held 56% of the value on the
@@ -1776,10 +1877,10 @@ In order, the owner (each `forge script` first as a dry run, then with
 5. Going live is plan step 13, its own yes: `armed.mode: shadow` (R39 off),
    `armed.sized.mode: live`, a key file of exactly the three funded keys (the
    first three of `armed-spike.keys`), the kill file removed, and a restart.
-   P0-5 (§5g): the lane then sends from one sender (`max_senders: 1`,
-   `tiers[0].senders: 1`) until its evidence grows it, and
    `ops/shadow.base.yaml`'s `armed.sized.calibration.live_ledger` becomes
    `var/armed/armed-live.jsonl`, the ledger a sized lane live alone writes.
+   The 2026-12-21 pilot does this on `LeanExecutor4`, with P0-5's bootstrap
+   in place of one sender a group (§5l).
 
 Rollback: `armed.sized.mode: shadow` and a restart; the owner can revoke any
 sender with `setExecutors(..., false)` or trip the circuit.

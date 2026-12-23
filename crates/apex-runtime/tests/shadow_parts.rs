@@ -450,7 +450,7 @@ fn the_armed_live_files_live_outside_the_archived_run_directory() {
 fn the_shipped_canary_config_parses() {
     let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
     let c = ShadowConfig::load_canary(&path, &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
-    let k = c.canary.expect("a canary section");
+    let k = c.canary.as_ref().expect("a canary section");
     assert_eq!(k.loss_cap_wei, 1_000_000_000_000_000);
     assert_eq!((k.max_consecutive_reverts, k.max_consecutive_refusals, k.max_landed), (5, 2, 100));
     assert_eq!((k.receipt_poll_ms, k.settle_timeout_ms), (250, 10_000));
@@ -467,10 +467,12 @@ fn the_shipped_canary_config_parses() {
         .expect("the shipped rival bids load");
     assert!(bids.len() >= 100, "{} rival bids", bids.len());
     assert!(c.journal.to_str().unwrap().contains("canary"));
-    // R37: armed-live, the operator's switch of 2026-10-29 (ARMED.md §1f),
-    // every cap here.
+    // R37: armed-live, every cap here. The pilot (the roadmap of 2026-12-21,
+    // step 5): R39 stops sending (`armed.mode: shadow`, its executor and caps
+    // kept) and the sized lane sends alone.
     let a = &c.armed;
-    assert_eq!(a.mode, apex_runtime::shadow::config::ArmedMode::Live);
+    assert_eq!(a.mode, apex_runtime::shadow::config::ArmedMode::Shadow, "the pilot: R39 is off");
+    assert_eq!(c.live_lane(), Some(apex_runtime::shadow::config::Lane::Sized), "the pilot: the sized lane sends alone");
     assert_eq!(a.bid_model, apex_runtime::armed::bid::BidModel::BestBid, "R38: best_bid sends until the operator switches");
     assert_eq!(a.targets.as_deref(), Some(std::path::Path::new("var/armed/targets.json")));
     assert_eq!((a.daily_loss_budget_wei, a.max_priority_wei_per_gas), (10_000_000_000_000_000, 20_000_000_000));
@@ -480,14 +482,17 @@ fn the_shipped_canary_config_parses() {
     // P1-4: under the 13 a second the sequencer answered with 429, for both
     // lanes, their windows spread by slot.
     assert_eq!(live.send_rate_per_s, 10);
-    // R43 live (the operator, 2026-11-18): the sized lane is its eight spike
-    // senders alone, to the deployed LeanExecutor3, with its own ledger and
-    // day's budget. R43 shadow (the operator, 2026-11-20): it arms in shadow
-    // until the owner funds those eight, so R39 sends alone, on its own 16
-    // keys. Going live again is the lane's mode and armed24.keys.
-    assert_eq!(live.keys_file, std::path::PathBuf::from("var/armed/armed.keys"));
+    // R43: the sized lane is its spike senders alone, with its own day's
+    // budget. The pilot: it sends alone, from a key file holding exactly its
+    // three funded spike keys (the boot wants one key a slot, lane_keys).
+    assert_eq!(live.keys_file, std::path::PathBuf::from("var/armed/armed-pilot.keys"));
     let sz = a.sized.as_ref().expect("armed.sized");
-    assert_eq!(sz.mode, apex_runtime::shadow::config::ArmedMode::Shadow);
+    assert_eq!(sz.mode, apex_runtime::shadow::config::ArmedMode::Live);
+    // The pilot: every pending arm holds its whole gas limit at its fee, and
+    // P0-5's bootstrap lets each tier group use all its senders until 30 live
+    // fires stand behind it (MIN_RATE_FIRES).
+    assert_eq!(sz.reserve, apex_runtime::armed::sized::Reserve::WorstCase);
+    assert_eq!(sz.calibration.as_ref().map(|c| c.bootstrap_fires), Some(apex_runtime::armed::calibration::MIN_RATE_FIRES));
     // Plan step 9's first tranche (the operator, 2026-11-29): three senders,
     // funded under 1 ETH; R63: for a route on two hooked pools at 125 gwei.
     assert_eq!(sz.max_senders, 3);
@@ -517,6 +522,11 @@ fn the_shipped_canary_config_parses() {
         let worst = two_hooked_gas * (2 * 1_000_000_000 + t.cap_wei_per_gas) + a.l1_fee_bound_wei + a.sender_reserve_wei;
         assert!(worst <= funded, "a two-hooked-pool arm at {} wei/gas needs {worst} wei, over the {funded} funded", t.cap_wei_per_gas);
     }
+    // The pilot's worst case: every sender pending at once on such an arm, at
+    // its cap over a 1 gwei base fee, still fits the day's budget, so the
+    // reserve never holds back the third sender on that route.
+    let pending: u128 = sz.spike_tiers(a).iter().map(|t| t.senders as u128 * two_hooked_gas * (2 * 1_000_000_000 + t.cap_wei_per_gas)).sum();
+    assert!(pending <= sz.daily_loss_budget_wei.unwrap(), "{pending} wei pending, over the day's budget");
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
     // P0-6: no trigger floor is enforced until the evaluator's sweep has
@@ -546,21 +556,18 @@ fn the_shipped_canary_config_parses() {
     assert_eq!(shadow.armed.sized.as_ref().map(|s| &s.executor3), Some(&sz.executor3), "the evaluator simulates the same code");
     assert_eq!(shadow.armed.sized.as_ref().and_then(|s| s.executor4.as_ref()), Some(e4), "and LeanExecutor4's");
     assert_eq!(shadow.armed.sized.as_ref().map(|s| s.trigger_liquidity_floor_bps), Some(None), "P0-6: the shadow measures its floors");
-    // Flipped live, the lane sends to the deployed LeanExecutor4 (plan step
-    // 13, its own yes, after setExecutors for its senders and their funding).
-    // The rollback, without executor4, is the deployed LeanExecutor3's lane,
-    // and may go live too.
-    let text = std::fs::read_to_string(&path).unwrap();
-    let flip = |t: &str| t.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
+    // The pilot (plan step 13, after setExecutors for its senders and their
+    // funding): the lane sends to the deployed LeanExecutor4. The rollback,
+    // without executor4, is the deployed LeanExecutor3's lane, and may stay
+    // live.
+    let live = std::fs::read_to_string(&path).unwrap();
+    assert!(live.contains("  sized:\n    mode: live\n"), "the pilot: the sized lane is live");
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
-    std::fs::write(&at, flip(&without_executor4(&text))).unwrap();
+    std::fs::write(&at, without_executor4(&live)).unwrap();
     let back = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!(back.armed.sized.as_ref().map(|s| s.lane_executor().0), Some("armed.sized.executor3"), "the rollback");
-    let live = flip(&text);
-    assert_ne!(live, text);
-    std::fs::write(&at, &live).unwrap();
-    let went = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    let went = ShadowConfig::load_canary(&path, &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!(went.armed.sized.as_ref().map(|s| s.mode), Some(apex_runtime::shadow::config::ArmedMode::Live));
     assert_eq!(went.armed.sized.as_ref().map(|s| s.lane_executor().1.address), Some(e4.address), "it sends to LeanExecutor4");
     // P0-5: live, the lane is held to its calibration: the file the evaluator
@@ -568,34 +575,37 @@ fn the_shipped_canary_config_parses() {
     let cal = went.armed.sized.as_ref().and_then(|s| s.calibration.clone()).expect("armed.sized.calibration");
     let path_of = |p: &str| std::path::PathBuf::from(p);
     assert_eq!((cal.file.clone(), cal.days, cal.max_age_s, cal.live_ledger.clone()), (path_of("var/apex/armed-sized-calibration.json"), 14, 3_600, None));
-    assert_eq!(went.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live-sized.jsonl")), "both live: its own ledger");
+    // Plan step 13: the sized lane live alone (R39 off) writes
+    // armed.live.ledger, so the evaluator's live_ledger names it in the same
+    // change (ARMED.md §5g); otherwise the canary takes the file as no
+    // evidence and each group sends from one sender.
+    assert_eq!(went.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live.jsonl")), "alone: armed.live.ledger");
     assert_eq!(went.evidence_ledger(), went.sized_live_ledger());
     let evaluator = shadow.armed.sized.as_ref().and_then(|s| s.calibration.clone()).expect("the evaluator's armed.sized.calibration");
     assert_eq!(evaluator.file, cal.file, "one file: the evaluator writes it, the canary reads it");
-    assert_eq!(shadow.evidence_ledger(), went.evidence_ledger(), "the evaluator reads the canary's sends");
+    assert_eq!(shadow.evidence_ledger(), went.evidence_ledger(), "the evaluator reads the pilot's sends");
     assert_eq!(shadow.sized_live_ledger(), None, "the shadow sends nothing");
-    // Plan step 13: the sized lane live alone (R39 off) writes
-    // armed.live.ledger, so the evaluator's live_ledger changes in the same
-    // change (ARMED.md §5g); until it does, the canary takes the file as no
-    // evidence and each group sends from one sender.
-    let alone = live.replacen("armed:\n  mode: live\n", "armed:\n  mode: shadow\n", 1);
-    assert_ne!(alone, live);
-    std::fs::write(&at, &alone).unwrap();
-    let step13 = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
-    assert_eq!(step13.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live.jsonl")), "alone: armed.live.ledger");
-    assert_ne!(shadow.evidence_ledger(), step13.sized_live_ledger(), "the shipped evaluator reads the both-live ledger");
+    // R39 back beside it, the lane writes its own ledger, and the evaluator's
+    // live_ledger goes back with it.
+    let both = live.replacen("armed:\n  mode: shadow\n", "armed:\n  mode: live\n", 1);
+    assert_ne!(both, live);
+    std::fs::write(&at, &both).unwrap();
+    let beside = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(beside.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live-sized.jsonl")), "both live: its own ledger");
+    assert_ne!(shadow.evidence_ledger(), beside.sized_live_ledger(), "the shipped evaluator reads the pilot's ledger");
     let shadow_text = std::fs::read_to_string(path.replace("canary", "shadow")).unwrap();
-    let evaluator_line = "      live_ledger: var/armed/armed-live-sized.jsonl\n";
-    let shadow13 = shadow_text.replacen(evaluator_line, "      live_ledger: var/armed/armed-live.jsonl\n", 1);
-    assert_ne!(shadow13, shadow_text);
-    let shadow13 = ShadowConfig::from_yaml_str(&shadow13, &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
-    assert_eq!(shadow13.evidence_ledger(), step13.sized_live_ledger(), "changed, it reads the lane's sends");
-    let block = "    calibration:\n      file: var/apex/armed-sized-calibration.json\n";
+    let evaluator_line = "      live_ledger: var/armed/armed-live.jsonl\n";
+    let shadow_both = shadow_text.replacen(evaluator_line, "      live_ledger: var/armed/armed-live-sized.jsonl\n", 1);
+    assert_ne!(shadow_both, shadow_text);
+    let shadow_both = ShadowConfig::from_yaml_str(&shadow_both, &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(shadow_both.evidence_ledger(), beside.sized_live_ledger(), "changed, it reads the lane's sends");
+    let block = "    calibration:\n      file: var/apex/armed-sized-calibration.json\n      bootstrap_fires: 30\n";
     for (text, why) in [
         (live.replacen(block, "", 1), "needs armed.sized.calibration"),
-        (live.replacen(block, &format!("{block}      live_ledger: var/armed/armed-live.jsonl\n"), 1), "the ledger the lane's worker writes"),
+        (live.replacen(block, &format!("{block}      live_ledger: var/armed/armed-live-sized.jsonl\n"), 1), "the ledger the lane's worker writes"),
         (live.replacen(block, "    calibration:\n      file: var/armed/armed-live-sized.jsonl\n", 1), "a file of its own"),
         (live.replacen(block, &format!("{block}      days: 0\n"), 1), "days 1-60"),
+        (live.replacen(block, "    calibration:\n      file: var/apex/armed-sized-calibration.json\n      bootstrap_fires: 1001\n", 1), "bootstrap_fires"),
     ] {
         assert_ne!(text, live);
         std::fs::write(&at, &text).unwrap();
@@ -651,15 +661,12 @@ fn executor4_makes_the_sized_lane_lean_executor4s() {
     );
     refused(with(&shared), "armed.sized.executor4");
 
-    // The shipped canary, live: it loads and sends to the deployed
-    // LeanExecutor4; carrying runtime_code beside it, it is refused.
+    // The shipped canary, live (the pilot): it loads and sends to the
+    // deployed LeanExecutor4; carrying runtime_code beside it, it is refused.
     let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(&path).unwrap();
+    let live = std::fs::read_to_string(&path).unwrap();
     let hash_line = "      code_hash: \"0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6\"\n";
-    let live = text
-        .replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1)
-        .replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
-    assert_ne!(live, text);
+    assert!(live.contains("  sized:\n    mode: live\n"), "the pilot: the sized lane is live");
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
     std::fs::write(&at, &live).unwrap();
@@ -1119,27 +1126,34 @@ fn executor2_runs_only_on_its_configured_code() {
     assert!(check_executor2_hash(&empty, alloy_primitives::keccak256([])).unwrap_err().contains("no code"));
 }
 
-/// The shipped canary is live and carries the deployed LeanExecutor2
-/// (ARMED.md §3c): no pre-deploy `runtime_code`, so it may send to it; one
-/// that still carried `runtime_code` is refused.
+/// The shipped canary carries the deployed LeanExecutor2 (ARMED.md §3c): no
+/// pre-deploy `runtime_code`, so R39 may send to it; one that still carried
+/// `runtime_code` is refused. The pilot (the roadmap of 2026-12-21) ships
+/// R39 off; `mode: live` is its way back.
 #[test]
 fn a_live_run_sends_to_the_deployed_executor2() {
+    use apex_runtime::shadow::config::ArmedMode;
     let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
     let env = env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key");
     let c = ShadowConfig::load_canary(&path, &env).unwrap();
-    assert_eq!(c.armed.mode, apex_runtime::shadow::config::ArmedMode::Live, "deployed: live sends to it");
+    assert_eq!(c.armed.mode, ArmedMode::Shadow, "the pilot: R39 is off");
     let e = c.armed.executor2.as_ref().expect("armed.executor2");
     assert_eq!(e.address, address!("443A997cF27Dac4BB32e007d4168492abC77ad6e"), "the owner's deploy, nonce 89");
     assert_eq!(e.runtime_code, None, "deployed: the boot reads the chain's code");
     assert_eq!(e.code_hash, alloy_primitives::b256!("b67e7dd210e440dae114d36ca40d13d65fd2150a26a71dc53c86a3af83b39c7e"), "the deployed code's");
     assert_eq!(c.armed.max_size_usdc, 12_000_000_000);
-    assert_eq!(c.armed_executor(), e.address, "armed-live sends where the arms were built for");
+    assert_eq!(c.armed_executor(), address!("874CfdbE5487051AA37c260b3b5540BA7928f8b2"), "the pilot: armed-live sends to LeanExecutor4");
     let shadow = ShadowConfig::load(&format!("{}/../../ops/shadow.base.yaml", env!("CARGO_MANIFEST_DIR")), &env).unwrap();
     assert_eq!(shadow.armed.executor2.as_ref(), Some(e), "the shadow config simulates the same executor");
 
-    let text = std::fs::read_to_string(&path).unwrap();
+    let shipped = std::fs::read_to_string(&path).unwrap();
+    let text = shipped.replacen("armed:\n  mode: shadow\n", "armed:\n  mode: live\n", 1);
+    assert_ne!(text, shipped);
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
+    std::fs::write(&at, &text).unwrap();
+    let back = ShadowConfig::load_canary(at.to_str().unwrap(), &env).unwrap();
+    assert_eq!((back.armed.mode, back.armed_executor()), (ArmedMode::Live, e.address), "R39 back: live sends to it");
     let hash_line = "    code_hash: \"0xb67e7dd210e440dae114d36ca40d13d65fd2150a26a71dc53c86a3af83b39c7e\"\n";
     let pre_deploy = text.replacen(hash_line, &format!("{hash_line}    runtime_code: var/armed/LeanExecutor2.runtime.hex\n"), 1);
     assert_ne!(pre_deploy, text);
@@ -1164,7 +1178,7 @@ fn the_bid_model_is_best_bid_unless_named() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
     for (model, want) in [("best_share", Some(BidModel::BestShare)), ("best_bid", Some(BidModel::BestBid)), ("fixed_tip", None)] {
-        let named = text.replacen("armed:\n  mode: live\n", &format!("armed:\n  mode: live\n  bid_model: {model}\n"), 1);
+        let named = text.replacen("armed:\n  mode: shadow\n", &format!("armed:\n  mode: shadow\n  bid_model: {model}\n"), 1);
         assert_ne!(named, text);
         std::fs::write(&at, named).unwrap();
         let got = ShadowConfig::load_canary(at.to_str().unwrap(), &env).map(|c| c.armed.bid_model);
