@@ -41,6 +41,9 @@
 //! [`blocks_per_2s`] times as many blocks, the same wall time: `held` is
 //! 250 blocks, 50 s.
 //!
+//! Each case's send carries its own data byte ([`tag`]): with none, cases
+//! 1, 2, 3, 5 and 9 signed one transaction, and the repeats went unseen.
+//!
 //! Every case tips [`inclusion_tip`]: twice the validity pool's floor
 //! (`armed.validity_floor_wei_per_gas`). Since the pool filled on 2026-11-13
 //! it evicts a bid under the floor without a word, so at R36's 0.001 gwei
@@ -260,7 +263,7 @@ impl Probe<'_> {
         let balance = self.chain.balance(me).await?;
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
-        let s = self.send(nonce, fees, Vec::new(), &sets[0].1).await?;
+        let s = self.send(nonce, fees, tag(1), &sets[0].1).await?;
         let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = outcome == Outcome::Expired { bound: head + 6 * k } && self.chain.balance(me).await? == balance;
         done(Action { case: 1, name: "never", sends: vec![s], status: None, outcome, pass });
@@ -268,7 +271,7 @@ impl Probe<'_> {
         // 2: true at once.
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
-        let s = self.send(nonce, fees, Vec::new(), &sets[1].1).await?;
+        let s = self.send(nonce, fees, tag(2), &sets[1].1).await?;
         let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Included { after_blocks, .. } if after_blocks <= 2 * k);
         nonce += u64::from(matches!(outcome, Outcome::Included { .. }));
@@ -277,17 +280,17 @@ impl Probe<'_> {
         // 3: held, then another at its nonce and fees.
         let (head, sets) = self.sets().await?;
         let held = self.fees().await?;
-        let first = self.send(nonce, held, Vec::new(), &sets[2].1).await?;
+        let first = self.send(nonce, held, tag(3), &sets[2].1).await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let status = self.rpc.call("base_transactionStatus", json!([format!("{:#x}", first.tx)])).await.ok();
-        let second = self.send(nonce, held, vec![0x01], &sets[2].1).await?;
+        let second = self.send(nonce, held, tag(0x13), &sets[2].1).await?;
         let outcome = self.settle(nonce, &[&first, &second], head, head + 25 * k).await?;
         let pass = outcome == Outcome::Expired { bound: head + 25 * k };
         done(Action { case: 3, name: "held", sends: vec![first, second], status, outcome, pass });
 
         // 4: after that bound, the nonce and fees again.
         let (head, sets) = self.sets().await?;
-        let s = self.send(nonce, held, vec![0x02], &sets[0].1).await?;
+        let s = self.send(nonce, held, tag(4), &sets[0].1).await?;
         let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Expired { .. } | Outcome::Refused);
         done(Action { case: 4, name: "after", sends: vec![s], status: None, outcome, pass });
@@ -295,7 +298,7 @@ impl Probe<'_> {
         // 5: an arm's eight, all true.
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
-        let s = self.send(nonce, fees, Vec::new(), &sets[3].1).await?;
+        let s = self.send(nonce, fees, tag(5), &sets[3].1).await?;
         let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Included { .. });
         nonce += u64::from(pass);
@@ -305,7 +308,7 @@ impl Probe<'_> {
         // 8: 7 and 8 leave a tip far over this one's at the nonce.
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
-        let s = self.send(nonce, fees, Vec::new(), &sets[4].1).await?;
+        let s = self.send(nonce, fees, tag(9), &sets[4].1).await?;
         let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Included { .. });
         nonce += u64::from(pass);
@@ -316,7 +319,7 @@ impl Probe<'_> {
         let (mut tip, mut max_fee) = self.fees().await?;
         let mut sends = Vec::new();
         for _ in 0..5 {
-            sends.push(self.send(nonce, (tip, max_fee), Vec::new(), &sets[0].1).await?);
+            sends.push(self.send(nonce, (tip, max_fee), tag(6), &sets[0].1).await?);
             (tip, max_fee) = (bumped(tip), bumped(max_fee));
         }
         let outcome = self.settle(nonce, &sends.iter().collect::<Vec<_>>(), head, head + 6 * k).await?;
@@ -329,7 +332,7 @@ impl Probe<'_> {
             let (head, sets) = self.sets().await?;
             let (base_tip, max_fee) = self.fees().await?;
             let max_fee = max_fee.saturating_sub(base_tip).saturating_add(tip);
-            let s = self.send(nonce, (tip, max_fee), Vec::new(), &sets[2].1).await?;
+            let s = self.send(nonce, (tip, max_fee), tag(case), &sets[2].1).await?;
             let seen = self.watch_status(s.tx, head + 25 * k).await?;
             let outcome = self.settle(nonce, &[&s], head, head + 25 * k).await?;
             let pass = matches!(outcome, Outcome::Expired { .. } | Outcome::Refused);
@@ -433,6 +436,17 @@ impl Probe<'_> {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+}
+
+/// A case's send data: its own byte, so no two cases sign the same
+/// transaction. Every case but 2, 5 and 9 leaves the nonce where it was, so a
+/// send with no data, the same tip and the same base fee hashed the same as
+/// the case before: on 2026-12-23 cases 1, 2, 3, 5 and 9 all sent one hash,
+/// and the sequencer passed over the repeats unseen (base/base#6701, a hash
+/// seen in the last two minutes). The bytes cost 16 gas each, inside
+/// `GAS_LIMIT`.
+pub fn tag(case: u8) -> Vec<u8> {
+    vec![case]
 }
 
 /// An eighth more, rounded up, as armed-live bumps.
