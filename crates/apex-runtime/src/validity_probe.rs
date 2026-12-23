@@ -41,6 +41,18 @@
 //! [`blocks_per_2s`] times as many blocks, the same wall time: `held` is
 //! 250 blocks, 50 s.
 //!
+//! **`--fresh`** (2026-12-23): after three runs in which 2, 5 and 9 were
+//! accepted and never landed, at 0.001, 0.4 and 1.5 gwei and with every hash
+//! distinct, each of them had followed an expired send at the same nonce
+//! and tip. The isolation run separates that from Base not including our
+//! validity transactions at all:
+//! 10. `plain`: an ordinary self-transfer (`eth_sendRawTransaction`), which
+//!     must land and moves the nonce past every send made at it before;
+//! 11. `fresh`: 2's always-true set at that new nonce, the first transaction
+//!     ever signed at it, which must land;
+//! 12. `fresh_guard`: 9's set at the next nonce, also fresh, only once 11 has
+//!     landed.
+//!
 //! Each case's send carries its own data byte ([`tag`]): with none, cases
 //! 1, 2, 3, 5 and 9 signed one transaction, and the repeats went unseen.
 //!
@@ -249,6 +261,57 @@ impl Probe<'_> {
         }
     }
 
+    /// `--fresh`: cases 10, 11 and 12 (the module's notes), each handed to
+    /// `emit` once settled. Whether all passed; 12 runs only after 11 lands.
+    pub async fn run_fresh(&self, mut emit: impl FnMut(&Action)) -> bool {
+        match self.fresh(&mut emit).await {
+            Ok(all) => all,
+            Err(why) => {
+                emit(&Action { case: 0, name: "read", sends: Vec::new(), status: None, outcome: Outcome::Unsettled { why }, pass: false });
+                false
+            }
+        }
+    }
+
+    async fn fresh(&self, emit: &mut impl FnMut(&Action)) -> Result<bool, String> {
+        let me = self.key.address();
+        let k = blocks_per_2s(self.block_time_ms);
+        let mut nonce = self.chain.nonce(me).await?;
+
+        // 10: a plain self-transfer, outside the validity pool.
+        let head = self.chain.head().await?;
+        let fees = self.fees().await?;
+        let s = self.send_plain(nonce, fees, tag(10)).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
+        let plain = matches!(outcome, Outcome::Included { .. });
+        nonce += u64::from(plain);
+        emit(&Action { case: 10, name: "plain", sends: vec![s], status: None, outcome, pass: plain });
+        if !plain {
+            return Ok(false);
+        }
+
+        // 11: always true, the first send at its nonce.
+        let (head, sets) = self.sets().await?;
+        let fees = self.fees().await?;
+        let s = self.send(nonce, fees, tag(11), &sets[1].1).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
+        let fresh = matches!(outcome, Outcome::Included { .. });
+        nonce += u64::from(fresh);
+        emit(&Action { case: 11, name: "fresh", sends: vec![s], status: None, outcome, pass: fresh });
+        if !fresh {
+            return Ok(false);
+        }
+
+        // 12: the Aerodrome guard's shape, the first send at its nonce.
+        let (head, sets) = self.sets().await?;
+        let fees = self.fees().await?;
+        let s = self.send(nonce, fees, tag(12), &sets[4].1).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
+        let guard = matches!(outcome, Outcome::Included { .. });
+        emit(&Action { case: 12, name: "fresh_guard", sends: vec![s], status: None, outcome, pass: guard });
+        Ok(guard)
+    }
+
     async fn cases(&self, emit: &mut impl FnMut(&Action)) -> Result<bool, String> {
         let me = self.key.address();
         let k = blocks_per_2s(self.block_time_ms);
@@ -383,6 +446,22 @@ impl Probe<'_> {
             .ok_or("the latest block has no base fee")?;
         let tip = inclusion_tip(self.floor_wei_per_gas);
         Ok((tip, base.saturating_mul(2).saturating_add(tip)))
+    }
+
+    /// `--fresh`'s case 10: an ordinary transaction through the run's RPC,
+    /// no validity array.
+    async fn send_plain(&self, nonce: u64, (tip, max_fee): (u128, u128), data: Vec<u8>) -> Result<Sent, String> {
+        let me = self.key.address();
+        let tx = Eip1559Tx { chain_id: self.chain_id, nonce, max_priority_fee_per_gas: tip, max_fee_per_gas: max_fee, gas_limit: GAS_LIMIT, to: me, data };
+        let signed = self.key.sign_eip1559(&tx).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let raw = format!("0x{}", alloy_primitives::hex::encode(&signed.raw));
+        let (answer, accepted) = match self.rpc.call("eth_sendRawTransaction", json!([raw])).await {
+            Ok(_) => ("accepted".to_string(), true),
+            Err(e) => (format!("refused: {e}"), false),
+        };
+        let answer_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(Sent { tx: signed.hash, nonce, priority_wei_per_gas: tip, answer, accepted, answer_ms })
     }
 
     async fn send(&self, nonce: u64, (tip, max_fee): (u128, u128), data: Vec<u8>, validity: &Value) -> Result<Sent, String> {
