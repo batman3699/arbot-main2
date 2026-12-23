@@ -8,7 +8,8 @@
 //! and 9):
 //! 1. `never`: a predicate that cannot hold is not included by its bound, and
 //!    the nonce and balance do not move;
-//! 2. `now`: one already true is included within two blocks;
+//! 2. `now`: one already true is included within two blocks (2 s ones:
+//!    four seconds);
 //! 3. `held`: a never-true transaction bounded 25 blocks out, then another at
 //!    its nonce and fees: the second's answer, the first's status, and the
 //!    first expires;
@@ -36,6 +37,15 @@
 //! seen". Freeing an evicted arm's sender waits on that answer.
 //!
 //! Base takes a bound at most 60 s out, so `held` is 25 blocks, not 30.
+//! Those counts are 2 s blocks'. Under Denim's 200 ms blocks each count is
+//! [`blocks_per_2s`] times as many blocks, the same wall time: `held` is
+//! 250 blocks, 50 s.
+//!
+//! Every case tips [`inclusion_tip`]: twice the validity pool's floor
+//! (`armed.validity_floor_wei_per_gas`). Since the pool filled on 2026-11-13
+//! it evicts a bid under the floor without a word, so at R36's 0.001 gwei
+//! the cases that must land (2, 5 and 9) expired unseen, and those that must
+//! not passed only because nothing could (the run of 2026-12-23).
 //! The sender's nonce moves: run it with the armed lane in shadow, on a
 //! sender armed-live's ledger has no record of (`apex validity-probe`
 //! refuses one it has).
@@ -56,7 +66,8 @@ use std::time::{Duration, Instant};
 
 /// Room for a byte of data over 21,000.
 const GAS_LIMIT: u64 = 25_000;
-/// As `apex send-probe` tips: 0.001 gwei.
+/// R36's tip, 0.001 gwei, as `apex send-probe` tips: now the least
+/// [`inclusion_tip`] gives, for a floor of 0.
 pub const TIP_WEI_PER_GAS: u128 = 1_000_000;
 /// P0-3: case 7's tip, 1 wei a gas: under any floor a full pool holds.
 pub const EVICTED_TIP_WEI_PER_GAS: u128 = 1;
@@ -68,10 +79,24 @@ pub const GUARD_PLAN_FEE_PPM: u32 = 30_000;
 /// How often 7 and 8 ask the status.
 const STATUS_EVERY: Duration = Duration::from_millis(500);
 
-/// The probe's predicate sets at `head`, named, exactly as sent.
-pub fn probe_predicates(head: u64, sender: Address) -> Vec<(String, Value)> {
+/// P0-3: every case's tip but 7's and 8's: twice the floor the full validity
+/// pool holds bids to, so an inclusion is the chain's answer and not the
+/// pool's eviction; at least R36's [`TIP_WEI_PER_GAS`].
+pub fn inclusion_tip(floor_wei_per_gas: u128) -> u128 {
+    floor_wei_per_gas.saturating_mul(2).max(TIP_WEI_PER_GAS)
+}
+
+/// R41: how many blocks of `block_time_ms` make one of the 2 s blocks the
+/// cases were written in: 10 under Denim, 1 before it.
+pub fn blocks_per_2s(block_time_ms: u64) -> u64 {
+    (2_000 / block_time_ms.max(1)).max(1)
+}
+
+/// The probe's predicate sets at `head`, named, exactly as sent, each bound
+/// `per_2s` blocks for every 2 s block it was written in ([`blocks_per_2s`]).
+pub fn probe_predicates(head: u64, sender: Address, per_2s: u64) -> Vec<(String, Value)> {
     let never = json!({"type": "balance", "params": {"address": format!("{sender:#x}"), "op": ">=", "value": format!("{:#x}", U256::one() << 128)}});
-    let bound = |blocks: u64| json!(expiry(head + blocks));
+    let bound = |blocks: u64| json!(expiry(head + blocks * per_2s));
     // Masked words of WETH's storage, bounded by nothing a word can exceed:
     // an arm's shapes, true on any state.
     let word = |slot: u64, mask: U256, op: Op, value: U256| {
@@ -191,8 +216,12 @@ pub struct Probe<'a> {
     pub chain: &'a dyn LiveChain,
     pub submit: &'a ValiditySubmitter,
     /// P0-3: the floor the lanes hold their bids to
-    /// (`armed.validity_floor_wei_per_gas`): case 8 tips twice it.
+    /// (`armed.validity_floor_wei_per_gas`): the cases tip twice it
+    /// ([`inclusion_tip`]), 8 at least 1 gwei.
     pub floor_wei_per_gas: u128,
+    /// R41: the chain's block time (`armed.block_time_ms`): each bound is
+    /// [`blocks_per_2s`] blocks for every 2 s block it was written in.
+    pub block_time_ms: u64,
 }
 
 /// P0-3: one answer `base_transactionStatus` gave, from when it was first
@@ -219,6 +248,7 @@ impl Probe<'_> {
 
     async fn cases(&self, emit: &mut impl FnMut(&Action)) -> Result<bool, String> {
         let me = self.key.address();
+        let k = blocks_per_2s(self.block_time_ms);
         let mut all = true;
         let mut nonce = self.chain.nonce(me).await?;
         let mut done = |a: Action| {
@@ -231,16 +261,16 @@ impl Probe<'_> {
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
         let s = self.send(nonce, fees, Vec::new(), &sets[0].1).await?;
-        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
-        let pass = outcome == Outcome::Expired { bound: head + 6 } && self.chain.balance(me).await? == balance;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
+        let pass = outcome == Outcome::Expired { bound: head + 6 * k } && self.chain.balance(me).await? == balance;
         done(Action { case: 1, name: "never", sends: vec![s], status: None, outcome, pass });
 
         // 2: true at once.
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
         let s = self.send(nonce, fees, Vec::new(), &sets[1].1).await?;
-        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
-        let pass = matches!(outcome, Outcome::Included { after_blocks, .. } if after_blocks <= 2);
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
+        let pass = matches!(outcome, Outcome::Included { after_blocks, .. } if after_blocks <= 2 * k);
         nonce += u64::from(matches!(outcome, Outcome::Included { .. }));
         done(Action { case: 2, name: "now", sends: vec![s], status: None, outcome, pass });
 
@@ -251,14 +281,14 @@ impl Probe<'_> {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let status = self.rpc.call("base_transactionStatus", json!([format!("{:#x}", first.tx)])).await.ok();
         let second = self.send(nonce, held, vec![0x01], &sets[2].1).await?;
-        let outcome = self.settle(nonce, &[&first, &second], head, head + 25).await?;
-        let pass = outcome == Outcome::Expired { bound: head + 25 };
+        let outcome = self.settle(nonce, &[&first, &second], head, head + 25 * k).await?;
+        let pass = outcome == Outcome::Expired { bound: head + 25 * k };
         done(Action { case: 3, name: "held", sends: vec![first, second], status, outcome, pass });
 
         // 4: after that bound, the nonce and fees again.
         let (head, sets) = self.sets().await?;
         let s = self.send(nonce, held, vec![0x02], &sets[0].1).await?;
-        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Expired { .. } | Outcome::Refused);
         done(Action { case: 4, name: "after", sends: vec![s], status: None, outcome, pass });
 
@@ -266,7 +296,7 @@ impl Probe<'_> {
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
         let s = self.send(nonce, fees, Vec::new(), &sets[3].1).await?;
-        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Included { .. });
         nonce += u64::from(pass);
         done(Action { case: 5, name: "eight", sends: vec![s], status: None, outcome, pass });
@@ -276,7 +306,7 @@ impl Probe<'_> {
         let (head, sets) = self.sets().await?;
         let fees = self.fees().await?;
         let s = self.send(nonce, fees, Vec::new(), &sets[4].1).await?;
-        let outcome = self.settle(nonce, &[&s], head, head + 6).await?;
+        let outcome = self.settle(nonce, &[&s], head, head + 6 * k).await?;
         let pass = matches!(outcome, Outcome::Included { .. });
         nonce += u64::from(pass);
         done(Action { case: 9, name: "guard", sends: vec![s], status: None, outcome, pass });
@@ -289,19 +319,19 @@ impl Probe<'_> {
             sends.push(self.send(nonce, (tip, max_fee), Vec::new(), &sets[0].1).await?);
             (tip, max_fee) = (bumped(tip), bumped(max_fee));
         }
-        let outcome = self.settle(nonce, &sends.iter().collect::<Vec<_>>(), head, head + 6).await?;
-        let pass = outcome == Outcome::Expired { bound: head + 6 };
+        let outcome = self.settle(nonce, &sends.iter().collect::<Vec<_>>(), head, head + 6 * k).await?;
+        let pass = outcome == Outcome::Expired { bound: head + 6 * k };
         done(Action { case: 6, name: "bumps", sends, status: None, outcome, pass });
 
         // 7 and 8 (P0-3): under the floor and over it, each watched to its bound.
         let kept = self.floor_wei_per_gas.saturating_mul(2).max(KEPT_TIP_MIN_WEI_PER_GAS);
         for (case, name, tip) in [(7, "evicted", EVICTED_TIP_WEI_PER_GAS), (8, "kept", kept)] {
             let (head, sets) = self.sets().await?;
-            let (_, max_fee) = self.fees().await?;
-            let max_fee = max_fee.saturating_sub(TIP_WEI_PER_GAS).saturating_add(tip);
+            let (base_tip, max_fee) = self.fees().await?;
+            let max_fee = max_fee.saturating_sub(base_tip).saturating_add(tip);
             let s = self.send(nonce, (tip, max_fee), Vec::new(), &sets[2].1).await?;
-            let seen = self.watch_status(s.tx, head + 25).await?;
-            let outcome = self.settle(nonce, &[&s], head, head + 25).await?;
+            let seen = self.watch_status(s.tx, head + 25 * k).await?;
+            let outcome = self.settle(nonce, &[&s], head, head + 25 * k).await?;
             let pass = matches!(outcome, Outcome::Expired { .. } | Outcome::Refused);
             let status = serde_json::to_value(&seen).ok();
             done(Action { case, name, sends: vec![s], status, outcome, pass });
@@ -336,10 +366,11 @@ impl Probe<'_> {
 
     async fn sets(&self) -> Result<(u64, Vec<(String, Value)>), String> {
         let head = self.chain.head().await?;
-        Ok((head, probe_predicates(head, self.key.address())))
+        Ok((head, probe_predicates(head, self.key.address(), blocks_per_2s(self.block_time_ms))))
     }
 
-    /// The tip, and twice the base fee over it, as the canary signs.
+    /// The tip ([`inclusion_tip`]), and twice the base fee over it, as the
+    /// canary signs.
     async fn fees(&self) -> Result<(u128, u128), String> {
         let block = self.rpc.call("eth_getBlockByNumber", json!(["latest", false])).await.map_err(|e| e.to_string())?;
         let base = block
@@ -347,7 +378,8 @@ impl Probe<'_> {
             .and_then(Value::as_str)
             .and_then(|s| u128::from_str_radix(s.strip_prefix("0x")?, 16).ok())
             .ok_or("the latest block has no base fee")?;
-        Ok((TIP_WEI_PER_GAS, base.saturating_mul(2).saturating_add(TIP_WEI_PER_GAS)))
+        let tip = inclusion_tip(self.floor_wei_per_gas);
+        Ok((tip, base.saturating_mul(2).saturating_add(tip)))
     }
 
     async fn send(&self, nonce: u64, (tip, max_fee): (u128, u128), data: Vec<u8>, validity: &Value) -> Result<Sent, String> {
@@ -372,8 +404,9 @@ impl Probe<'_> {
         if sends.iter().all(|s| s.answer.starts_with("refused")) {
             return Ok(Outcome::Refused);
         }
-        // Two seconds a block, and a minute's grace.
-        let give_up = Instant::now() + Duration::from_secs((bound.saturating_sub(head) + 30) * 2);
+        // A block's time, and a minute's grace.
+        let wait_ms = bound.saturating_sub(head).saturating_mul(self.block_time_ms.max(1)).saturating_add(60_000);
+        let give_up = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             let now = self.chain.head().await?;
             for s in sends {

@@ -1353,6 +1353,13 @@ In this order:
      starts from where the probe left it.
    - A pass is nine lines, each `"pass": true`, and exit 0. Case 9 is
      P0-1c's guard: `executor4` stays out of live until it passes.
+   - **2026-12-23: the first run failed 2, 5 and 9.** Each was accepted and
+     expired unseen: the probe tipped R36's 0.001 gwei, under the full
+     validity pool's 0.2 gwei floor (§5i), so 1, 3, 4 and 6 passed only
+     because nothing could land. From the revision after, every case tips
+     twice `armed.validity_floor_wei_per_gas` (0.4 gwei), and each bound
+     keeps its 2 s-block wall time under Denim (`held` 250 blocks, 50 s).
+     The run takes about four minutes and lands three 21,000-gas sends.
 4. **Revoke the trader on the four unused copies** (the owner): §3a's two
    and the two above.
    - Dry runs on 2026-12-06: from the owner each returned `0x` at 29,278
