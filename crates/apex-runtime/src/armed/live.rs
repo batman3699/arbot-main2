@@ -14,7 +14,11 @@
 //!   budget, with everything still pending counted at its own worst case
 //!   (R43: a spike tier's arm may hold a `NoTrade`'s cost of the budget
 //!   instead, `armed.sized.reserve`; its sender still holds the whole worst
-//!   case).
+//!   case);
+//! - P0-5: a sized arm's sender is one of the first its tier group's
+//!   realised evidence allows ([`super::calibration`]): one until the group
+//!   has earned more, none once it is stopped, one while the evidence is
+//!   missing or stale.
 //!
 //! **Write-ahead.** The submission is synced to the ledger before a byte is
 //! sent. An answer is the endpoint's word on that one hash: an acceptance or
@@ -22,6 +26,15 @@
 //!
 //! **Together.** A batch's sends go out as each is written down, none waiting
 //! on another's answer, and one head read bounds them all (R53).
+//!
+//! **The rate (P1-4).** Every send is held to `armed.live.send_rate_per_s`
+//! in any second, one limit for both lanes ([`super::rate`]). A send the rate
+//! holds is kept, not dropped: its slot waits, a spike tier's ahead of the
+//! rest and otherwise in the order held, and goes on a later head or batch,
+//! checked again as its arm then stands. An arm whose window runs out while
+//! it waits, or that another replaces on its slot, never went, and is
+//! skipped as `rate`. A 429 holds every send for a second and puts the
+//! refused one back in line.
 //!
 //! **Replacement.** A refused replacement is re-signed at an eighth more, at
 //! most twice and never over the cap, and the transaction it would have
@@ -42,9 +55,11 @@
 //! boot sends nothing until the reopened ledger's pending transactions are
 //! settled this way.
 
+use super::calibration::{Calibration, TierGroup};
 use super::lines::{Arm, ArmedLine};
 use super::live_ledger::{nonce_views, Halt, LiveLedger, LiveRecord, LiveState, PendingTx};
 use super::predicate::{self, Op, Predicate};
+use super::rate::SendLimiter;
 use crate::canary::chain::read_receipt;
 use crate::denim::{HeadWindow, ReadClock};
 use crate::live::frontier::WETH;
@@ -67,6 +82,8 @@ const BALANCE_TTL_MS: u64 = 60_000;
 const MAX_BUMPS: usize = 2;
 /// Head intervals the cadence guard takes the median of.
 const CADENCE_SAMPLES: usize = 20;
+/// P0-5: how often the calibration file is read again.
+const CALIBRATION_READ_MS: u64 = 60_000;
 const DAY_MS: u64 = 86_400_000;
 
 #[async_trait::async_trait]
@@ -134,6 +151,36 @@ pub struct LivePolicy {
     pub senders: super::sized::Senders,
     /// R43: what a pending spike arm holds of the budget.
     pub reserve: super::sized::Reserve,
+    /// P0-5: the sized lane's gate. None: R39's lane, which has none.
+    pub calibration: Option<CalibrationGate>,
+    /// P0-3: the validity pool's floor (`armed.validity_floor_wei_per_gas`):
+    /// an arm whose priority is under it is skipped as `floor`. The pool
+    /// evicts it without a word (R54), so it would hold its sender for
+    /// nothing. 0: none.
+    pub validity_floor_wei_per_gas: u128,
+    /// P1-4: the send rate (`armed.live.send_rate_per_s`): one limiter,
+    /// shared by every worker that sends to the sequencer.
+    pub send_rate: Arc<SendLimiter>,
+}
+
+/// P0-5: the calibration file the worker gates the sized lane's senders on,
+/// the oldest it is trusted at, and the worker's own ledger: a file whose
+/// evidence was read from another is taken as none.
+#[derive(Clone, Debug)]
+pub struct CalibrationGate {
+    pub file: PathBuf,
+    pub max_age_ms: u64,
+    pub ledger: PathBuf,
+    /// `armed.sized.calibration.bootstrap_fires`: 0, no bootstrap.
+    pub bootstrap_fires: u64,
+}
+
+/// P0-5: the calibration as last read, and what it allowed each group.
+#[derive(Default)]
+struct GateCache {
+    read_ms: Option<u64>,
+    calibration: Option<Calibration>,
+    allowed: BTreeMap<TierGroup, Option<usize>>,
 }
 
 pub struct ArmedLive {
@@ -150,6 +197,7 @@ pub struct ArmedLive {
     /// record made before it.
     turn: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
+    gate: Mutex<GateCache>,
 }
 
 struct Inner {
@@ -178,6 +226,22 @@ struct Inner {
     counts: Counts,
     /// Each landing's cost, by sender, over the last day.
     spends: VecDeque<(u64, Address, u128)>,
+    /// P1-4: the slots whose arm the send rate holds, in the order they go.
+    held: Vec<Held>,
+    held_seq: u64,
+    /// P1-4: the newest base fee, for a held send a head lets go.
+    base_fee_wei: u128,
+}
+
+/// P1-4: a slot whose arm waits for the send rate.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    slot: u16,
+    arm_id: u64,
+    /// A spike tier's arm (R43) goes ahead of the rest: it stands for the
+    /// moves that carry the value.
+    spike: bool,
+    seq: u64,
 }
 
 struct Balance {
@@ -198,6 +262,11 @@ struct Counts {
     won: u64,
     gross_wei: u128,
     cost_wei: u128,
+    /// P1-4: sends the rate held for later, and the endpoint's 429s.
+    held: u64,
+    rate_refused: u64,
+    /// P1-3: what landings paid in each start token but WETH, in its units.
+    paid_start: BTreeMap<Address, U256>,
 }
 
 impl Inner {
@@ -209,9 +278,13 @@ impl Inner {
             LiveRecord::Answered { accepted: Some(false), .. } => c.refused += 1,
             LiveRecord::Answered { accepted: None, .. } => c.silent += 1,
             LiveRecord::Skipped { reason, .. } => *c.skipped.entry(reason.clone()).or_default() += 1,
-            LiveRecord::Landed { sender, gross_wei, paid_wei, cost_wei, at_ms, paid_start, .. } => {
+            LiveRecord::Landed { sender, gross_wei, paid_wei, cost_wei, at_ms, paid_start, start, .. } => {
                 c.landed += 1;
                 c.won += u64::from(*paid_wei > 0 || paid_start.as_deref().is_some_and(|p| p != "0"));
+                if let (Some(token), Some(paid)) = (start, paid_start.as_deref().and_then(|p| U256::from_dec_str(p).ok())) {
+                    let held = c.paid_start.entry(*token).or_default();
+                    *held = held.saturating_add(paid);
+                }
                 c.gross_wei = c.gross_wei.saturating_add(*gross_wei);
                 c.cost_wei = c.cost_wei.saturating_add(*cost_wei);
                 self.spends.push_back((*at_ms, *sender, *cost_wei));
@@ -254,6 +327,23 @@ pub struct LiveReport {
     /// The furthest pending bound past the last head.
     pub expiry_horizon_blocks: Option<u64>,
     pub senders: Vec<SenderReport>,
+    /// P0-5: the senders each tier group's evidence allowed at its last
+    /// send; `null`, all it is given. Empty for R39's lane.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub calibration: BTreeMap<String, Option<usize>>,
+    /// P1-4: the sends a second both lanes are held to; 0 is no limit.
+    pub send_rate_per_s: u32,
+    /// P1-4: sends the rate held for a later head or batch (`skipped.rate`
+    /// counts those that never went), and the slots held now.
+    pub held: u64,
+    pub held_now: usize,
+    /// P1-4: this worker's sends the endpoint refused as too many (429).
+    pub rate_refused: u64,
+    /// P1-3: what landings since boot paid in each start token but WETH, in
+    /// its own units: the profit the recipient holds in it until it is
+    /// converted off chain.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub paid_by_start: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -285,6 +375,8 @@ impl std::fmt::Debug for ArmedLive {
 struct Attempt {
     arm_id: u64,
     slot: usize,
+    /// The arm's own slot, as P1-4 holds it.
+    sender_slot: u16,
     sender: Address,
     read: Readable,
     /// The batch's head, and the block bound taken from it.
@@ -311,7 +403,7 @@ struct InFlight {
 }
 
 struct Readable {
-    pools: [Address; 2],
+    pools: Vec<Address>,
     size: U256,
     /// R37: the start token when not WETH.
     start: Option<Address>,
@@ -360,6 +452,9 @@ impl ArmedLive {
             stops_reads: 0,
             counts: Counts::default(),
             spends: VecDeque::new(),
+            held: Vec::new(),
+            held_seq: 0,
+            base_fee_wei: 0,
         };
         Self {
             keys,
@@ -373,6 +468,7 @@ impl ArmedLive {
             ready: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),
             inner: Mutex::new(inner),
+            gate: Mutex::new(GateCache::default()),
         }
     }
 
@@ -491,6 +587,12 @@ impl ArmedLive {
             stops_reads: inner.stops_reads,
             expiry_horizon_blocks: horizon,
             senders,
+            calibration: self.gate().allowed.iter().map(|(g, n)| (g.key(), *n)).collect(),
+            send_rate_per_s: self.policy.send_rate.per_s(),
+            held: c.held,
+            held_now: inner.held.len(),
+            rate_refused: c.rate_refused,
+            paid_by_start: c.paid_start.iter().map(|(t, u)| (format!("{t:#x}"), u.to_string())).collect(),
         }
     }
 
@@ -501,6 +603,9 @@ impl ArmedLive {
     /// then taken in the batch's order, and a refused replacement re-signed.
     /// Sent one by one, a batch of 16 renewals went out over about 0.4 s
     /// (2026-11-21). One head read bounds the whole batch.
+    ///
+    /// P1-4: what the send rate already holds goes first; a line goes behind
+    /// it, or is held itself when the rate has no room.
     pub async fn on_lines(&self, lines: &[ArmedLine], base_fee_wei: u128, now_ms: u64) {
         let _turn = self.turn.lock().await;
         // R41: each send is judged at its own time: the head lag and the
@@ -508,11 +613,12 @@ impl ArmedLive {
         // then are, not as they were when the batch began.
         let started = std::time::Instant::now();
         let at = || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        self.inner().base_fee_wei = base_fee_wei;
         let mut head = None;
-        let mut flying = Vec::new();
+        let mut flying = self.drain(base_fee_wei, &mut head, &at).await;
         for line in lines {
             let now = at();
-            let held = {
+            let current = {
                 let mut inner = self.inner();
                 match line {
                     ArmedLine::Arm(arm) => {
@@ -536,7 +642,7 @@ impl ArmedLive {
                     }
                 }
             };
-            let arm = match held {
+            let arm = match current {
                 Ok(arm) => arm,
                 // R42: an arm whose sender went to another arm: nothing to
                 // re-sign. Written down, as 11,044 such renewals on
@@ -546,10 +652,28 @@ impl ArmedLive {
                     continue;
                 }
             };
-            if let Some(attempt) = self.check(&arm, base_fee_wei, &mut head, now).await {
+            // P1-4: behind what the rate holds, or held itself.
+            if !self.inner().held.is_empty() || !self.policy.send_rate.room(now) {
+                self.hold(arm.sender_slot, arm.arm_id, now);
+                continue;
+            }
+            if let Some(attempt) = self.check(&arm, base_fee_wei, &mut head, now, false).await {
                 flying.extend(self.dispatch(attempt, now).await);
             }
         }
+        flying.extend(self.drain(base_fee_wei, &mut head, &at).await);
+        self.answer(flying, &at).await;
+    }
+
+    /// P1-4: the newest head's base fee, for the sends the rate holds until a
+    /// later head.
+    pub fn note_base_fee(&self, base_fee_wei: u128) {
+        self.inner().base_fee_wei = base_fee_wei;
+    }
+
+    /// R53: each send's answer, in the order sent, and the re-signing a
+    /// refused replacement calls for, until nothing is in flight.
+    async fn answer(&self, mut flying: Vec<InFlight>, at: &impl Fn() -> u64) {
         while !flying.is_empty() {
             let mut again = Vec::new();
             for sent in flying {
@@ -562,6 +686,84 @@ impl ArmedLive {
             }
             flying = again;
         }
+    }
+
+    /// P1-4: the held slots, first first, while the rate has room, each
+    /// checked again as its arm now stands. An arm its slot no longer
+    /// carries never went, and is skipped as `rate`.
+    async fn drain(&self, base_fee_wei: u128, head: &mut Option<u64>, at: &impl Fn() -> u64) -> Vec<InFlight> {
+        let mut flying = Vec::new();
+        loop {
+            let now = at();
+            if !self.policy.send_rate.room(now) {
+                break;
+            }
+            let (held, arm) = {
+                let mut inner = self.inner();
+                if inner.held.is_empty() {
+                    break;
+                }
+                let held = inner.held.remove(0);
+                let arm = inner.arms.get(&held.slot).filter(|a| a.arm_id == held.arm_id).cloned();
+                (held, arm)
+            };
+            let Some(arm) = arm else {
+                self.record(LiveRecord::Skipped { arm_id: held.arm_id, sender: self.sender_of(held.slot), reason: "rate".into(), at_ms: now }, now);
+                continue;
+            };
+            if let Some(attempt) = self.check(&arm, base_fee_wei, head, now, true).await {
+                flying.extend(self.dispatch(attempt, now).await);
+            }
+        }
+        flying
+    }
+
+    /// P1-4: `arm_id` on `slot` waits for the rate: at the back of its class,
+    /// or where the slot already waits. An arm it replaces there never went,
+    /// and is skipped as `rate`.
+    fn hold(&self, slot: u16, arm_id: u64, now_ms: u64) {
+        let replaced = {
+            let mut guard = self.inner();
+            let inner = &mut *guard;
+            let spike = inner.arms.get(&slot).and_then(|a| a.sized.as_ref()).is_some_and(|s| self.policy.senders.spike(s.tier).is_some());
+            let replaced = match inner.held.iter_mut().find(|h| h.slot == slot) {
+                Some(h) if h.arm_id == arm_id => None,
+                Some(h) => {
+                    let old = h.arm_id;
+                    (h.arm_id, h.spike) = (arm_id, spike);
+                    inner.counts.held += 1;
+                    Some(old)
+                }
+                None => {
+                    inner.held.push(Held { slot, arm_id, spike, seq: inner.held_seq });
+                    inner.held_seq += 1;
+                    inner.counts.held += 1;
+                    None
+                }
+            };
+            inner.held.sort_by_key(|h| (!h.spike, h.seq));
+            replaced
+        };
+        if let Some(old) = replaced {
+            self.record(LiveRecord::Skipped { arm_id: old, sender: self.sender_of(slot), reason: "rate".into(), at_ms: now_ms }, now_ms);
+        }
+    }
+
+    /// P1-4: `slot`'s arm `arm_id` went: the slot waits no more. An earlier
+    /// arm held there never went, and is skipped as `rate`.
+    fn sent_held(&self, slot: u16, arm_id: u64, now_ms: u64) {
+        let replaced = {
+            let mut inner = self.inner();
+            inner.held.iter().position(|h| h.slot == slot).map(|i| inner.held.remove(i)).filter(|h| h.arm_id != arm_id)
+        };
+        if let Some(old) = replaced {
+            self.record(LiveRecord::Skipped { arm_id: old.arm_id, sender: self.sender_of(slot), reason: "rate".into(), at_ms: now_ms }, now_ms);
+        }
+    }
+
+    /// `slot`'s sender, or none for a slot with no key.
+    fn sender_of(&self, slot: u16) -> Address {
+        self.keys.get(usize::from(slot)).map_or(Address::ZERO, LaneKey::address)
     }
 
     /// A new head: the cadence it shows, then every sender with a pending
@@ -606,12 +808,21 @@ impl ArmedLive {
             self.settle(sender, read, head, now_ms);
         }
         self.check_ready();
+        // P1-4: and the sends the rate held, as far as it now lets them go.
+        if !self.inner().held.is_empty() {
+            let started = std::time::Instant::now();
+            let at = || now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let base_fee_wei = self.inner().base_fee_wei;
+            let flying = self.drain(base_fee_wei, &mut Some(head), &at).await;
+            self.answer(flying, &at).await;
+        }
     }
 
     /// One arm or renewal, checked and priced; `None` when it is not to be
     /// sent, with the reason written down. `head` is the batch's, read at
-    /// its first send (R53).
-    async fn check(&self, arm: &Arm, base_fee_wei: u128, head: &mut Option<u64>, now_ms: u64) -> Option<Attempt> {
+    /// its first send (R53). `waited`: the rate held it (P1-4), so a window
+    /// that ran out is the rate's doing.
+    async fn check(&self, arm: &Arm, base_fee_wei: u128, head: &mut Option<u64>, now_ms: u64, waited: bool) -> Option<Attempt> {
         if !self.ready() || !self.cadence_ok(now_ms) || self.policy.kill_file.exists() || self.state(now_ms).halted.is_some() {
             return None;
         }
@@ -645,15 +856,26 @@ impl ArmedLive {
                 return self.skip(arm.arm_id, sender, "tier", now_ms);
             }
         }
+        // P0-5: and only from the first of its group's senders that the
+        // group's realised evidence allows.
+        if let Some(allowed) = tier.and_then(|t| self.calibration_allows(t, now_ms)) {
+            let first = tier.map_or(0, |t| self.policy.senders.slots(t).start);
+            if slot.saturating_sub(first) >= allowed {
+                return self.skip(arm.arm_id, sender, "calibration", now_ms);
+            }
+        }
         // R37: a USDC arm's size is USDC's units, held to USDC's cap. R40.1: a
         // sized arm's plan clamps to its cap on chain, so its size is a
-        // prediction; R43: what is held is the cap its plan carries.
-        let usdc = read.start == Some(apex_exec::lean2::USDC);
-        let cap = match (spike, usdc) {
-            (Some(t), true) => U256::from(t.max_size_usdc),
-            (Some(t), false) => U256::from(t.max_size_wei),
-            (None, true) => self.policy.max_size_usdc,
-            (None, false) => self.policy.max_size_wei,
+        // prediction; R43: what is held is the cap its plan carries. P1-3: an
+        // arm in another start token is held to the wei cap at its own rate,
+        // as the engine capped it; one without a readable rate is not sent.
+        let rate = read.start_per_eth.as_ref().and_then(|[num, den]| Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?)));
+        let (cap_wei, cap_usdc) = match spike {
+            Some(t) => (t.max_size_wei, t.max_size_usdc),
+            None => (self.policy.max_size_wei.low_u128(), self.policy.max_size_usdc.low_u128()),
+        };
+        let Some(cap) = super::threshold::cap_in(read.start.unwrap_or(WETH), cap_wei, cap_usdc, rate) else {
+            return self.skip(arm.arm_id, sender, "size", now_ms);
         };
         let held = match &arm.sized {
             Some(s) => match U256::from_dec_str(&s.cap) {
@@ -677,7 +899,7 @@ impl ArmedLive {
         };
         let to_block = head.saturating_add(self.policy.window_blocks).min(arm.to_block);
         if to_block <= head {
-            return self.skip(arm.arm_id, sender, "expired", now_ms);
+            return self.skip(arm.arm_id, sender, if waited { "rate" } else { "expired" }, now_ms);
         }
         let Ok(validity) = serde_json::to_value(bounded(&arm.predicates, to_block)) else {
             return self.skip(arm.arm_id, sender, "unreadable", now_ms);
@@ -685,6 +907,11 @@ impl ArmedLive {
         let nonce = self.inner().nonces[&sender];
         let cap = spike.map_or(self.policy.max_priority_wei_per_gas, |t| t.cap_wei_per_gas);
         let priority = read.bid.min(cap);
+        // P0-3: the engines lift their bids to the floor; this is the last
+        // word, for an arm made before it rose or under a lower cap here.
+        if priority < self.policy.validity_floor_wei_per_gas {
+            return self.skip(arm.arm_id, sender, "floor", now_ms);
+        }
         let max_fee = base_fee_wei.saturating_mul(2).saturating_add(priority);
         // R43: the gas a pending arm holds of the day's budget. A fixed-size
         // arm can spend its whole limit on a trade that does not pay. A spike
@@ -696,6 +923,7 @@ impl ArmedLive {
         Some(Attempt {
             arm_id: arm.arm_id,
             slot,
+            sender_slot: arm.sender_slot,
             sender,
             read,
             head,
@@ -733,6 +961,12 @@ impl ArmedLive {
         if !self.admits(sender, attempt.nonce, reserved, now_ms) {
             return self.skip(attempt.arm_id, sender, "budget", now_ms);
         }
+        // P1-4: last, so only a send that goes counts: one the rate holds
+        // waits for a later head, as its arm then stands.
+        if !self.policy.send_rate.take(now_ms) {
+            self.hold(attempt.sender_slot, attempt.arm_id, now_ms);
+            return None;
+        }
         let tx = Eip1559Tx {
             chain_id: self.chain_id,
             nonce: attempt.nonce,
@@ -747,7 +981,7 @@ impl ArmedLive {
         };
         let submitting = LiveRecord::Submitting {
             arm_id: attempt.arm_id,
-            pools: attempt.read.pools,
+            pools: attempt.read.pools.clone(),
             sender,
             nonce: attempt.nonce,
             tx: signed.hash,
@@ -765,6 +999,7 @@ impl ArmedLive {
             return None;
         }
         self.apply(&submitting, now_ms);
+        self.sent_held(attempt.sender_slot, attempt.arm_id, now_ms);
         let submit = Arc::clone(&self.submit);
         let validity = attempt.validity.clone();
         let raw = signed.raw;
@@ -793,6 +1028,14 @@ impl ArmedLive {
         let why = said.to_ascii_lowercase();
         if why.contains("nonce too low") {
             self.landing_check(attempt.sender, attempt.head, now_ms).await;
+            return None;
+        }
+        // P1-4: too many sends, so nothing went: every send waits a second,
+        // and this one waits its turn again. With no limit set, as before.
+        if self.policy.send_rate.per_s() > 0 && (why.starts_with("http 429") || why.contains("too many requests")) {
+            self.policy.send_rate.refused(now_ms);
+            self.inner().counts.rate_refused += 1;
+            self.hold(attempt.sender_slot, attempt.arm_id, now_ms);
             return None;
         }
         if !why.contains("underpriced") {
@@ -933,7 +1176,7 @@ impl ArmedLive {
         info!(%sender, nonce, tx = %sent.tx, success = r.success, net_wei = net, "armed live: landed");
         let landed = LiveRecord::Landed {
             arm_id: sent.arm_id,
-            pools: sent.pools,
+            pools: sent.pools.clone(),
             sender,
             nonce,
             tx: sent.tx,
@@ -945,6 +1188,7 @@ impl ArmedLive {
             start: sent.start,
             paid_start: (!in_weth).then(|| read.paid_wei.to_string()),
             class: super::live_ledger::LandedClass::of(r.success, read.sized),
+            gas_used: Some(r.gas_used),
         };
         self.record(landed, now_ms);
         let (day, day_loss, reached) = {
@@ -1038,6 +1282,51 @@ impl ArmedLive {
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn gate(&self) -> MutexGuard<'_, GateCache> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// P0-5: the senders `tier`'s group may send from at `now_ms`: `None`
+    /// with no gate (R39's lane), or when its evidence allows every one it
+    /// is given. The file is read at most once a minute; with none, or one
+    /// that does not read, a group sends from one sender, as with no
+    /// evidence.
+    fn calibration_allows(&self, tier: u8, now_ms: u64) -> Option<usize> {
+        let gate = self.policy.calibration.as_ref()?;
+        let group = TierGroup::of(tier);
+        let mut cache = self.gate();
+        if cache.read_ms.is_none_or(|at| now_ms.saturating_sub(at) >= CALIBRATION_READ_MS) {
+            cache.read_ms = Some(now_ms);
+            cache.calibration = match Calibration::load(&gate.file) {
+                Ok(Some(c)) if !c.about(&gate.ledger) => {
+                    error!(
+                        file = %gate.file.display(),
+                        read = ?c.live_ledger,
+                        ledger = %gate.ledger.display(),
+                        "armed live: the calibration's evidence is another ledger's sends: one sender a tier group until the evaluator's armed.sized.calibration.live_ledger names this ledger (ARMED.md §5g)"
+                    );
+                    None
+                }
+                Ok(c) => c,
+                Err(e) => {
+                    error!(error = %e, file = %gate.file.display(), "armed live: the calibration does not read: one sender a tier group");
+                    None
+                }
+            };
+        }
+        let allowed = cache.calibration.as_ref().map_or(Some(1), |c| c.allowed_with(group, now_ms, gate.max_age_ms, gate.bootstrap_fires));
+        if cache.allowed.get(&group) != Some(&allowed) {
+            let name = group.name();
+            match allowed {
+                Some(0) => warn!(group = %name, "armed live: the calibration stops this tier group: its realised wins are credibly under half the predicted"),
+                Some(n) => info!(group = %name, senders = n, "armed live: the calibration holds this tier group to these senders"),
+                None => info!(group = %name, "armed live: the calibration allows this tier group every sender it is given"),
+            }
+            cache.allowed.insert(group, allowed);
+        }
+        allowed
+    }
 }
 
 /// `units` of a start token in wei at `[num, den]`, the start token's units a
@@ -1050,7 +1339,7 @@ fn in_wei(units: u128, [num, den]: &[String; 2]) -> Option<u128> {
 
 fn readable(arm: &Arm) -> Option<Readable> {
     Some(Readable {
-        pools: [arm.pools[0].parse().ok()?, arm.pools[1].parse().ok()?],
+        pools: arm.pools.iter().map(|p| p.parse().ok()).collect::<Option<Vec<Address>>>()?,
         size: U256::from_dec_str(&arm.size_wei).ok()?,
         start: arm.start,
         start_per_eth: arm.start_per_eth.clone(),

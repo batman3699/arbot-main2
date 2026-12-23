@@ -20,7 +20,7 @@ fn tx(byte: u8) -> B256 {
 fn submitting(sender: Address, nonce: u64, hash: B256, worst_case_wei: u128, at_ms: u64) -> LiveRecord {
     LiveRecord::Submitting {
         arm_id: u64::from(hash.as_slice()[0]),
-        pools: [addr(0xa1), addr(0xb2)],
+        pools: vec![addr(0xa1), addr(0xb2)],
         sender,
         nonce,
         tx: hash,
@@ -42,7 +42,7 @@ fn answered(hash: B256, accepted: Option<bool>, answer: &str, at_ms: u64) -> Liv
 fn landed(sender: Address, nonce: u64, hash: B256, net_wei: i128, at_ms: u64) -> LiveRecord {
     LiveRecord::Landed {
         arm_id: u64::from(hash.as_slice()[0]),
-        pools: [addr(0xa1), addr(0xb2)],
+        pools: vec![addr(0xa1), addr(0xb2)],
         sender,
         nonce,
         tx: hash,
@@ -54,6 +54,7 @@ fn landed(sender: Address, nonce: u64, hash: B256, net_wei: i128, at_ms: u64) ->
         start: None,
         paid_start: None,
         class: None,
+        gas_used: None,
     }
 }
 
@@ -280,7 +281,7 @@ fn all_record_variants_round_trip_and_wei_are_decimal_strings() {
     let records = vec![
         LiveRecord::Submitting {
             arm_id: 9,
-            pools: [addr(0xa1), addr(0xb2)],
+            pools: vec![addr(0xa1), addr(0xb2)],
             sender: addr(1),
             nonce: 7,
             tx: tx(1),
@@ -427,4 +428,53 @@ fn ledger_lines_without_a_class_still_read() {
     let line = r#"{"kind":"landed","arm_id":1,"pools":["0x00000000000000000000000000000000000000a1","0x00000000000000000000000000000000000000b2"],"sender":"0x00000000000000000000000000000000000000c3","nonce":4,"tx":"0x0505050505050505050505050505050505050505050505050505050505050505","gross_wei":"0","paid_wei":"0","cost_wei":"5","net_wei":"-5","at_ms":9}"#;
     let r: LiveRecord = serde_json::from_str(line).expect("an R39 line");
     assert!(matches!(r, LiveRecord::Landed { class: None, .. }));
+}
+
+// ------------------------------------------------------------- P0-3: the floor by day
+
+use apex_runtime::armed::live_ledger::floor_days;
+
+/// A send at `tip` wei a gas.
+fn at_tip(hash: B256, tip: u128, at_ms: u64) -> LiveRecord {
+    match submitting(addr(1), 0, hash, 1, at_ms) {
+        LiveRecord::Submitting { arm_id, pools, sender, nonce, tx, to_block, gas_limit, max_fee_per_gas, worst_case_wei, at_ms, start, start_per_eth, .. } => {
+            LiveRecord::Submitting { arm_id, pools, sender, nonce, tx, to_block, gas_limit, max_fee_per_gas, max_priority_fee_per_gas: tip, worst_case_wei, at_ms, start, start_per_eth }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// P0-3: each UTC day's answers by tip: the highest tip refused as "txpool
+/// is full", the lowest accepted, and the floor one over the highest refused.
+/// An answer whose send was compacted away is not counted; a day with no
+/// full answer has no floor.
+#[test]
+fn the_floor_is_one_over_the_highest_tip_refused_as_full() {
+    let full = "refused: txpool is full";
+    let records = vec![
+        at_tip(tx(1), 150_000_000, OCT_24_UTC),
+        answered(tx(1), Some(false), full, OCT_24_UTC + 10),
+        at_tip(tx(2), 199_999_999, OCT_24_UTC + 20),
+        answered(tx(2), Some(false), full, OCT_24_UTC + 30),
+        at_tip(tx(3), 200_000_000, OCT_24_UTC + 40),
+        answered(tx(3), Some(true), "accepted", OCT_24_UTC + 50),
+        at_tip(tx(4), 900_000_000, OCT_24_UTC + 60),
+        answered(tx(4), None, "silent: timed out", OCT_24_UTC + 70),
+        answered(tx(9), Some(false), full, OCT_24_UTC + 80),
+        at_tip(tx(5), 50_000_000, OCT_25_UTC),
+        answered(tx(5), Some(true), "accepted", OCT_25_UTC + 10),
+    ];
+    let days = floor_days(&records);
+    assert_eq!(days.len(), 2);
+    let d = &days[0];
+    assert_eq!(d.day, "2026-10-24");
+    assert_eq!((d.answered, d.full), (4, 2), "the unmatched answer is not counted");
+    assert_eq!(d.highest_full_wei_per_gas.as_deref(), Some("199999999"));
+    assert_eq!(d.lowest_accepted_wei_per_gas.as_deref(), Some("200000000"));
+    assert_eq!(d.floor_wei_per_gas.as_deref(), Some("200000000"));
+    let e = &days[1];
+    assert_eq!(e.day, "2026-10-25");
+    assert_eq!((e.answered, e.full), (1, 0));
+    assert_eq!(e.floor_wei_per_gas, None, "nothing refused as full: no floor seen");
+    assert_eq!(e.lowest_accepted_wei_per_gas.as_deref(), Some("50000000"));
 }

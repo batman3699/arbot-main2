@@ -94,6 +94,16 @@ universe:
 
 const SECRET: &str = "k3y-that-must-never-print";
 
+/// P0-1: the shipped canary's text without its `armed.sized.executor4`
+/// block. That is the rollback of ARMED.md §5f: the lane is the deployed
+/// `LeanExecutor3`'s again.
+fn without_executor4(text: &str) -> String {
+    let start = text.find("    executor4:\n").expect("the shipped executor4 block");
+    let last = "      code_hash: \"0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6\"\n";
+    let end = start + text[start..].find(last).expect("its code_hash, the block's last line") + last.len();
+    format!("{}{}", &text[..start], &text[end..])
+}
+
 /// `secrets_only` over one variable, never the process environment.
 fn env(var: &str, value: &str) -> Env {
     Env::fixed_secrets([(var.to_string(), value.to_string())])
@@ -281,6 +291,9 @@ fn live_mode_without_its_section_does_not_boot() {
     let live = c.armed.live.expect("its section");
     assert_eq!(live.keys_file, std::path::PathBuf::from("/etc/apex/armed.keys"));
     assert_eq!(live.sequencer, "https://mainnet-sequencer.base.org");
+    assert_eq!(live.send_rate_per_s, 0, "P1-4: unset, no limit, as before");
+    let rated = ShadowConfig::canary_from_yaml_str(&armed_live(var, &format!("{ARMED_LIVE}\n    send_rate_per_s: 10")), &e).unwrap();
+    assert_eq!(rated.armed.live.map(|l| l.send_rate_per_s), Some(10), "P1-4: one limit, for both lanes");
 
     let err = ShadowConfig::canary_from_yaml_str(&armed_live(var, "  liquidity_floor_bps: 9800"), &e).unwrap_err();
     assert!(err.to_string().contains("armed.live"), "{err}");
@@ -464,6 +477,9 @@ fn the_shipped_canary_config_parses() {
     assert_eq!((a.max_size_wei, a.l1_fee_bound_wei, a.sender_reserve_wei), (5_000_000_000_000_000_000, 1_000_000_000_000, 200_000_000_000_000));
     let live = a.live.as_ref().expect("armed.live");
     assert_eq!(live.sequencer, "https://mainnet-sequencer.base.org");
+    // P1-4: under the 13 a second the sequencer answered with 429, for both
+    // lanes, their windows spread by slot.
+    assert_eq!(live.send_rate_per_s, 10);
     // R43 live (the operator, 2026-11-18): the sized lane is its eight spike
     // senders alone, to the deployed LeanExecutor3, with its own ledger and
     // day's budget. R43 shadow (the operator, 2026-11-20): it arms in shadow
@@ -503,6 +519,9 @@ fn the_shipped_canary_config_parses() {
     }
     // R57.3: the spike tiers walk the executor's sixteen steps.
     assert!(sz.spike_tiers(a).iter().all(|t| t.max_steps == 16));
+    // P0-6: no trigger floor is enforced until the evaluator's sweep has
+    // chosen one (ARMED.md §5h).
+    assert_eq!(sz.trigger_liquidity_floor_bps, None);
     // R51 (the operator, 2026-11-21): the lane shadows LeanExecutor3's
     // revision, which composes a v4 pool's protocol fee; R43's deployed
     // LeanExecutor3 (0xf7E3…17Da) refuses those pools, so the lane no longer
@@ -513,26 +532,146 @@ fn the_shipped_canary_config_parses() {
     assert_eq!(sz.executor3.address, address!("840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"), "the owner's deploy, nonce 112");
     assert_eq!(sz.executor3.code_hash, b256!("0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"), "the deployed code's");
     assert_eq!(sz.executor3.runtime_code, None, "deployed: the boot reads the chain's code");
+    // P0-1 (the operator, 2026-12-06 and 12-07): the lane is LeanExecutor4's,
+    // which the owner deployed at nonce 116: its address and printed hash, and
+    // no pre-deploy runtime_code, in the evaluator's file too (ARMED.md §5f).
+    let e4 = sz.executor4.as_ref().expect("armed.sized.executor4");
+    assert_eq!(e4.address, address!("874CfdbE5487051AA37c260b3b5540BA7928f8b2"), "the owner's deploy, nonce 116");
+    assert_eq!(e4.code_hash, b256!("8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6"), "the deployed code's");
+    assert_eq!(e4.runtime_code, None, "deployed: the boot reads the chain's code");
+    assert_eq!(sz.lane_executor().0, "armed.sized.executor4");
     // Everything else is the shadow's.
     let shadow = ShadowConfig::load(&path.replace("canary", "shadow"), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
-    assert_eq!((c.executor, c.universe), (shadow.executor, shadow.universe));
+    assert_eq!((&c.executor, &c.universe), (&shadow.executor, &shadow.universe));
     assert_eq!(shadow.armed.sized.as_ref().map(|s| &s.executor3), Some(&sz.executor3), "the evaluator simulates the same code");
-    // Deployed, the lane may go live (plan step 13, its own yes); a copy that
-    // still carried the pre-deploy runtime_code is refused (ARMED.md §5c).
+    assert_eq!(shadow.armed.sized.as_ref().and_then(|s| s.executor4.as_ref()), Some(e4), "and LeanExecutor4's");
+    assert_eq!(shadow.armed.sized.as_ref().map(|s| s.trigger_liquidity_floor_bps), Some(None), "P0-6: the shadow measures its floors");
+    // Flipped live, the lane sends to the deployed LeanExecutor4 (plan step
+    // 13, its own yes, after setExecutors for its senders and their funding).
+    // The rollback, without executor4, is the deployed LeanExecutor3's lane,
+    // and may go live too.
     let text = std::fs::read_to_string(&path).unwrap();
-    let live = text.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
-    assert_ne!(live, text);
+    let flip = |t: &str| t.replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1).replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("canary.yaml");
+    std::fs::write(&at, flip(&without_executor4(&text))).unwrap();
+    let back = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(back.armed.sized.as_ref().map(|s| s.lane_executor().0), Some("armed.sized.executor3"), "the rollback");
+    let live = flip(&text);
+    assert_ne!(live, text);
     std::fs::write(&at, &live).unwrap();
     let went = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
     assert_eq!(went.armed.sized.as_ref().map(|s| s.mode), Some(apex_runtime::shadow::config::ArmedMode::Live));
+    assert_eq!(went.armed.sized.as_ref().map(|s| s.lane_executor().1.address), Some(e4.address), "it sends to LeanExecutor4");
+    // P0-5: live, the lane is held to its calibration: the file the evaluator
+    // writes with the shadow's config, of the sends this lane's worker makes.
+    let cal = went.armed.sized.as_ref().and_then(|s| s.calibration.clone()).expect("armed.sized.calibration");
+    let path_of = |p: &str| std::path::PathBuf::from(p);
+    assert_eq!((cal.file.clone(), cal.days, cal.max_age_s, cal.live_ledger.clone()), (path_of("var/apex/armed-sized-calibration.json"), 14, 3_600, None));
+    assert_eq!(went.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live-sized.jsonl")), "both live: its own ledger");
+    assert_eq!(went.evidence_ledger(), went.sized_live_ledger());
+    let evaluator = shadow.armed.sized.as_ref().and_then(|s| s.calibration.clone()).expect("the evaluator's armed.sized.calibration");
+    assert_eq!(evaluator.file, cal.file, "one file: the evaluator writes it, the canary reads it");
+    assert_eq!(shadow.evidence_ledger(), went.evidence_ledger(), "the evaluator reads the canary's sends");
+    assert_eq!(shadow.sized_live_ledger(), None, "the shadow sends nothing");
+    // Plan step 13: the sized lane live alone (R39 off) writes
+    // armed.live.ledger, so the evaluator's live_ledger changes in the same
+    // change (ARMED.md §5g); until it does, the canary takes the file as no
+    // evidence and each group sends from one sender.
+    let alone = live.replacen("armed:\n  mode: live\n", "armed:\n  mode: shadow\n", 1);
+    assert_ne!(alone, live);
+    std::fs::write(&at, &alone).unwrap();
+    let step13 = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(step13.sized_live_ledger(), Some(std::path::Path::new("var/armed/armed-live.jsonl")), "alone: armed.live.ledger");
+    assert_ne!(shadow.evidence_ledger(), step13.sized_live_ledger(), "the shipped evaluator reads the both-live ledger");
+    let shadow_text = std::fs::read_to_string(path.replace("canary", "shadow")).unwrap();
+    let evaluator_line = "      live_ledger: var/armed/armed-live-sized.jsonl\n";
+    let shadow13 = shadow_text.replacen(evaluator_line, "      live_ledger: var/armed/armed-live.jsonl\n", 1);
+    assert_ne!(shadow13, shadow_text);
+    let shadow13 = ShadowConfig::from_yaml_str(&shadow13, &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap();
+    assert_eq!(shadow13.evidence_ledger(), step13.sized_live_ledger(), "changed, it reads the lane's sends");
+    let block = "    calibration:\n      file: var/apex/armed-sized-calibration.json\n";
+    for (text, why) in [
+        (live.replacen(block, "", 1), "needs armed.sized.calibration"),
+        (live.replacen(block, &format!("{block}      live_ledger: var/armed/armed-live.jsonl\n"), 1), "the ledger the lane's worker writes"),
+        (live.replacen(block, "    calibration:\n      file: var/armed/armed-live-sized.jsonl\n", 1), "a file of its own"),
+        (live.replacen(block, &format!("{block}      days: 0\n"), 1), "days 1-60"),
+    ] {
+        assert_ne!(text, live);
+        std::fs::write(&at, &text).unwrap();
+        let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap_err();
+        assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains(why)), "{why}: {refused:?}");
+    }
     let hash_line = "      code_hash: \"0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995\"\n";
     let pre_deploy = live.replacen(hash_line, &format!("{hash_line}      runtime_code: var/armed/LeanExecutor3.runtime.hex\n"), 1);
     assert_ne!(pre_deploy, live);
     std::fs::write(&at, pre_deploy).unwrap();
     let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key")).unwrap_err();
     assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("runtime_code")), "{refused:?}");
+}
+
+/// P0-1: `armed.sized.executor4` makes the lane `LeanExecutor4`'s: the
+/// executor its arms are built for and sent to, and the code checked at
+/// boot. Unset, the lane is `LeanExecutor3`'s as before. Its address must be
+/// its own, and a live lane sends only to a deployed one.
+#[test]
+fn executor4_makes_the_sized_lane_lean_executor4s() {
+    use apex_runtime::shadow::config::{ArmedMode, Lane};
+    let e4 = "0x00000000000000000000000000000000000000e4";
+    let block = |address: &str| {
+        format!("    executor4:\n      address: \"{address}\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c4\"\n")
+    };
+    let var = "APEX_SECRET_SHADOW_TEST_EXECUTOR4";
+    let e = env(var, SECRET);
+    let base = denim_yaml(var);
+    let with = |section: &str| base.replace("executor:\n  address", &format!("{section}executor:\n  address"));
+    let sized = "  sized:\n    mode: shadow\n    ledger: var/s.jsonl\n    verdicts: var/sv.jsonl\n    executor3:\n      address: \"0x00000000000000000000000000000000000000e3\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c3\"\n";
+    let c = ShadowConfig::from_yaml_str(&with(&format!("{sized}{}", block(e4))), &e).unwrap();
+    let s = c.armed.sized.clone().expect("the section");
+    let (name, lane) = s.lane_executor();
+    assert_eq!((name, format!("{:#x}", lane.address)), ("armed.sized.executor4", e4.to_string()));
+    assert!(s.check_lane_executor_hash(lane.code_hash).is_ok());
+    let wrong = s.check_lane_executor_hash(B256::repeat_byte(1)).unwrap_err();
+    assert!(wrong.contains("armed.sized.executor4"), "{wrong}");
+    let mut flipped = c.clone();
+    flipped.armed.sized.as_mut().unwrap().mode = ArmedMode::Live;
+    assert_eq!(flipped.live_lane(), Some(Lane::Sized));
+    assert_eq!(format!("{:#x}", flipped.armed_executor()), e4, "the live lane sends to LeanExecutor4");
+    let three = ShadowConfig::from_yaml_str(&with(sized), &e).unwrap().armed.sized.unwrap();
+    assert_eq!((three.executor4.as_ref(), three.lane_executor().0), (None, "armed.sized.executor3"), "unset: LeanExecutor3's lane");
+
+    let refused = |text: String, field: &str| match ShadowConfig::from_yaml_str(&text, &e) {
+        Err(ShadowConfigError::Invalid(m)) => assert!(m.contains(field), "{m} should name {field}"),
+        other => panic!("{field}: expected a refusal, got {:?}", other.map(|c| c.armed.sized)),
+    };
+    refused(with(&format!("{sized}{}", block("0x00000000000000000000000000000000000000e3"))), "armed.sized.executor4");
+    let shared = format!(
+        "  executor2:\n    address: \"{e4}\"\n    code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c2\"\n{sized}{}",
+        block(e4)
+    );
+    refused(with(&shared), "armed.sized.executor4");
+
+    // The shipped canary, live: it loads and sends to the deployed
+    // LeanExecutor4; carrying runtime_code beside it, it is refused.
+    let path = format!("{}/../../ops/canary.base.yaml", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hash_line = "      code_hash: \"0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6\"\n";
+    let live = text
+        .replacen("  sized:\n    mode: shadow\n", "  sized:\n    mode: live\n", 1)
+        .replacen("var/armed/armed.keys ", "var/armed/armed24.keys ", 1);
+    assert_ne!(live, text);
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("canary.yaml");
+    std::fs::write(&at, &live).unwrap();
+    let keys = env("APEX_SECRET_BLOCKPI_KEY", "test-only-not-a-key");
+    let went = ShadowConfig::load_canary(at.to_str().unwrap(), &keys).unwrap();
+    let sz = went.armed.sized.as_ref().unwrap();
+    assert_eq!(format!("{:#x}", sz.lane_executor().1.address), "0x874cfdbe5487051aa37c260b3b5540ba7928f8b2");
+    let pre_deploy = live.replacen(hash_line, &format!("{hash_line}      runtime_code: var/armed/LeanExecutor4.runtime.hex\n"), 1);
+    assert_ne!(pre_deploy, live);
+    std::fs::write(&at, pre_deploy).unwrap();
+    let refused = ShadowConfig::load_canary(at.to_str().unwrap(), &keys).unwrap_err();
+    assert!(matches!(&refused, ShadowConfigError::Invalid(m) if m.contains("armed.sized.executor4.runtime_code")), "{refused:?}");
 }
 
 /// R31: a run that names no rival bids is refused: it would bid nothing.
@@ -564,8 +703,9 @@ fn the_shipped_config_parses() {
     assert_eq!(c.policy.max_cost_confidence_bps, 10_000);
     // R31: the shadow bids as the canary does.
     assert_eq!(c.policy.rival_bids, std::path::PathBuf::from("ops/rival-bids.base.json"));
-    // R54: the evaluator holds bids to the validity pool's floor of 11-20..21.
-    assert_eq!(c.armed.eval_validity_floor_wei_per_gas, 200_000_000);
+    // R54: the evaluator holds bids to the validity pool's floor of 11-20..21;
+    // P0-3: and the engines and the live worker with it, under its new name.
+    assert_eq!(c.armed.validity_floor_wei_per_gas, 200_000_000);
     // R20: the shadow prices the deep pools the census's 500 ppm left out.
     // R30 (operator, 2026-10-20): a $50k floor on the refreshed inventories.
     assert_eq!(
@@ -1061,7 +1201,10 @@ fn the_sized_section_loads_and_its_checks_hold() {
     let s = c.armed.sized.expect("the section");
     assert_eq!((s.max_senders, s.band_cap_bps, s.window_s, s.tier2_multiple), (16, 20, 10, 10));
     assert_eq!((s.min_net_wei, s.max_steps, s.p_no_trade_ppm, s.p_revert_ppm, s.send_rate_per_s), (1, 8, 20_000, 0, 0));
+    assert_eq!(s.trigger_liquidity_floor_bps, None, "P0-6: unset, the trigger floor is measured, not enforced");
     assert!(ShadowConfig::from_yaml_str(&base, &e).unwrap().armed.sized.is_none(), "absent, nothing changes");
+    let floored = ShadowConfig::from_yaml_str(&with(&format!("{sized}    trigger_liquidity_floor_bps: 9000\n")), &e).unwrap();
+    assert_eq!(floored.armed.sized.and_then(|s| s.trigger_liquidity_floor_bps), Some(9_000));
 
     let refused = |text: String, field: &str| match ShadowConfig::from_yaml_str(&text, &e) {
         Err(ShadowConfigError::Invalid(m)) => assert!(m.contains(field), "{m} should name {field}"),
@@ -1073,6 +1216,12 @@ fn the_sized_section_loads_and_its_checks_hold() {
     refused(with(&format!("{sized}    max_senders: 65\n")), "armed.sized");
     refused(with(&format!("{sized}    tier2_multiple: 1\n")), "armed.sized");
     refused(with(&format!("{sized}    p_no_trade_ppm: 1000001\n")), "armed.sized");
+    for bad in ["0", "10001"] {
+        refused(with(&format!("{sized}    trigger_liquidity_floor_bps: {bad}\n")), "armed.sized.trigger_liquidity_floor_bps: 1-10000");
+    }
+    // P1-4: the limit is armed.live's, one for both lanes, so this key takes
+    // no value but 0, and its refusal names the one that counts.
+    refused(with(&format!("{sized}    send_rate_per_s: 10\n")), "armed.sized.send_rate_per_s: 0; the limit is armed.live.send_rate_per_s");
     let both = with(&sized.replace("mode: shadow", "mode: live")).replace("  mode: shadow\n  ledger: var/a.jsonl", "  mode: live\n  ledger: var/a.jsonl");
     refused(both, "both live");
     refused(with(&sized.replace("mode: shadow", "mode: live")), "never `apex shadow`");
@@ -1080,6 +1229,55 @@ fn the_sized_section_loads_and_its_checks_hold() {
         "  executor2:\n    address: \"0x00000000000000000000000000000000000000e3\"\n    code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c2\"\n{sized}"
     );
     refused(with(&shared), "armed.executor2's address");
+}
+
+/// P0-5: `armed.sized.calibration` loads with its defaults, holds its ranges,
+/// is a file of its own, and names the ledger its evidence is read from.
+#[test]
+fn the_calibration_section_loads_and_its_checks_hold() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let var = "APEX_SECRET_SHADOW_TEST_CALIBRATION";
+    let e = env(var, SECRET);
+    let base = denim_yaml(var);
+    let with = |section: &str| base.replace("executor:\n  address", &format!("{section}executor:\n  address"));
+    let sized = "  sized:\n    mode: shadow\n    ledger: var/s.jsonl\n    verdicts: var/sv.jsonl\n    executor3:\n      address: \"0x00000000000000000000000000000000000000e3\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c3\"\n";
+    let block = "    calibration:\n      file: var/c.json\n      live_ledger: var/live-sized.jsonl\n";
+    let c = ShadowConfig::from_yaml_str(&with(&format!("{sized}{block}")), &e).unwrap();
+    let cal = c.armed.sized.as_ref().and_then(|s| s.calibration.clone()).expect("the section");
+    assert_eq!((cal.days, cal.max_age_s), (14, 3_600), "fourteen days of evidence, an hour's age");
+    assert_eq!(c.evidence_ledger(), Some(std::path::Path::new("var/live-sized.jsonl")), "named: the evaluator's");
+    assert_eq!(c.sized_live_ledger(), None);
+    let none = ShadowConfig::from_yaml_str(&with(sized), &e).unwrap();
+    assert_eq!((none.evidence_ledger(), none.armed.sized.as_ref().unwrap().calibration.as_ref()), (None, None), "absent, nothing changes");
+
+    let refused = |text: String, field: &str| match ShadowConfig::from_yaml_str(&text, &e) {
+        Err(ShadowConfigError::Invalid(m)) => assert!(m.contains(field), "{m} should name {field}"),
+        other => panic!("{field}: expected a refusal, got {:?}", other.map(|c| c.armed.sized)),
+    };
+    for bad in ["      days: 0\n", "      days: 61\n", "      max_age_s: 299\n", "      max_age_s: 86401\n"] {
+        refused(with(&format!("{sized}{block}{bad}")), "armed.sized.calibration: days 1-60, max_age_s 300-86400");
+    }
+    refused(with(&format!("{sized}    calibration:\n      file: var/sv.jsonl\n")), "a file of its own");
+    refused(with(&format!("{sized}    calibration:\n      file: var/live-sized.jsonl\n      live_ledger: var/live-sized.jsonl\n")), "a file of its own");
+    assert!(ShadowConfig::from_yaml_str(&with(&format!("{sized}    calibration:\n      fil: var/c.json\n")), &e).is_err(), "unknown fields");
+
+    // Each tier group's senders: the ordinary tiers' share first, then each
+    // spike tier's; a group with none is left out.
+    let mut s = c.armed.sized.clone().unwrap();
+    assert_eq!(s.group_senders(), [(TierGroup::Ordinary, 16)]);
+    let tier = |senders: usize| apex_runtime::shadow::config::SpikeTierConfig {
+        least_net_wei: 1,
+        bid_share_bps: 1,
+        max_priority_wei_per_gas: 1,
+        senders,
+        max_size_wei: None,
+        max_size_usdc: None,
+        max_steps: None,
+    };
+    s.tiers = vec![tier(6), tier(2)];
+    assert_eq!(s.group_senders(), [(TierGroup::Ordinary, 8), (TierGroup::Spike(0), 6), (TierGroup::Spike(1), 2)]);
+    s.max_senders = 8;
+    assert_eq!(s.group_senders(), [(TierGroup::Spike(0), 6), (TierGroup::Spike(1), 2)], "the spike tiers alone");
 }
 
 /// R43: both shipped configs name publicnode after the keyed provider, for
@@ -1199,7 +1397,7 @@ fn both_lanes_send_only_with_the_sized_lane_on_its_spike_tiers_alone() {
     let base = armed_live(var, ARMED_LIVE);
     let with = |section: &str| base.replace("executor:\n  address", &format!("{section}executor:\n  address"));
     let sized = |more: &str| {
-        format!("  sized:\n    mode: live\n    max_senders: 8\n    ledger: var/s.jsonl\n    verdicts: var/sv.jsonl\n    executor3:\n      address: \"0x00000000000000000000000000000000000000e3\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c3\"\n{more}")
+        format!("  sized:\n    mode: live\n    max_senders: 8\n    ledger: var/s.jsonl\n    verdicts: var/sv.jsonl\n    calibration:\n      file: var/apex/armed-sized-calibration.json\n    executor3:\n      address: \"0x00000000000000000000000000000000000000e3\"\n      code_hash: \"0x00000000000000000000000000000000000000000000000000000000000000c3\"\n{more}")
     };
     let tier = |least: &str, cap: &str, senders: usize| {
         format!("      - least_net_wei: {least}\n        bid_share_bps: 2500\n        max_priority_wei_per_gas: {cap}\n        senders: {senders}\n")
@@ -1287,4 +1485,18 @@ fn each_lane_is_judged_past_its_own_cursor() {
     assert_eq!(both.len(), 2);
     assert_eq!((both[1].ledger.to_str(), both[1].verdicts.to_str(), both[1].cursor), (Some("var/s.jsonl"), Some("var/sv.jsonl"), "armed-eval-sized.cursor"));
     assert_ne!(both[0].cursor, both[1].cursor);
+}
+
+/// P0-3: the validity floor's key is `armed.validity_floor_wei_per_gas`; a
+/// file written before the rename, with `eval_validity_floor_wei_per_gas`, is
+/// read the same, and one naming both is refused rather than guessed at.
+#[test]
+fn the_validity_floor_is_read_under_either_name() {
+    let var = "APEX_SECRET_SHADOW_TEST_FLOOR";
+    let with = |line: &str| yaml(var, "var/apex/shadow.journal").replace("  block_time_ms: 2000\n", &format!("  block_time_ms: 2000\n{line}"));
+    let floor = |text: String| ShadowConfig::from_yaml_str(&text, &env(var, SECRET)).map(|c| c.armed.validity_floor_wei_per_gas);
+    assert_eq!(floor(with("")).unwrap(), 0, "none set: no floor");
+    assert_eq!(floor(with("  validity_floor_wei_per_gas: 200000000\n")).unwrap(), 200_000_000);
+    assert_eq!(floor(with("  eval_validity_floor_wei_per_gas: 200000000\n")).unwrap(), 200_000_000, "the old name");
+    assert!(floor(with("  validity_floor_wei_per_gas: 1\n  eval_validity_floor_wei_per_gas: 2\n")).is_err(), "both names");
 }

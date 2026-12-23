@@ -1,0 +1,271 @@
+{
+  "_provenance": "P0-1. Written 2026-12-03 by an independent packer (Python int.to_bytes, big-endian, signed for tick_spacing) from the fields below, per the byte table in apex_exec::lean4 and LeanPlan4Codec (header: n 1, start 20, cap 16, deadline 5, rate 16, gas_overhead 4, swap_gas 4, hook_saving 4, l1_bound 8, min_net 8, max_steps 1; n hops of kind 1, pool or hooks 20, token_out 20, fee 3, tick_spacing 3, cross_gas 2). apex_exec::lean4 (crates/apex-exec/tests/lean4_plan.rs) and LeanPlan4Codec (test/lean/Lean4PlanFixture.t.sol) are both held to it and NEITHER writes it. Pools 0x1111... and 0x2222... are placeholders; spacing_sign exists only to pin int24's sign.",
+  "names": [
+    "weth_v3_then_hooked",
+    "usdc_native_v4_then_v3",
+    "weth_native_v4_twice",
+    "weth_aero_pancake_slipstream",
+    "cbbtc_four_hops",
+    "every_field_at_its_most",
+    "spacing_sign"
+  ],
+  "cases": {
+    "weth_v3_then_hooked": {
+      "start": "0x4200000000000000000000000000000000000006",
+      "cap": "5000000000000000000",
+      "deadline": "1796000000",
+      "rate": "0",
+      "gas_overhead": 40000,
+      "swap_gas": 420000,
+      "hook_saving": 137693,
+      "l1_bound": "3000000000",
+      "min_net": "1",
+      "max_steps": 16,
+      "hops": [
+        {
+          "kind": 0,
+          "pool": "0xd0b53D9277642d899DF5C87A3966A349A798F224",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 30000
+        },
+        {
+          "kind": 6,
+          "pool": "0x4A7af46bC8aBc00048c6c7920a1488DAF568366c",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 0,
+          "tick_spacing": 50,
+          "cross_gas": 45000
+        }
+      ],
+      "encoded": "0x02420000000000000000000000000000000000000600000000000000004563918244f40000006b0cc9000000000000000000000000000000000000009c40000668a0000219dd00000000b2d05e0000000000000000011000d0b53d9277642d899df5c87a3966a349a798f224833589fcd6edb6e08f4c7c32d4f71b54bda029130001f400000a7530064a7af46bc8abc00048c6c7920a1488daf568366c4200000000000000000000000000000000000006000000000032afc8"
+    },
+    "usdc_native_v4_then_v3": {
+      "start": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "cap": "12000000000",
+      "deadline": "1796000010",
+      "rate": "3150000000",
+      "gas_overhead": 40000,
+      "swap_gas": 300000,
+      "hook_saving": 0,
+      "l1_bound": "2500000000",
+      "min_net": "1",
+      "max_steps": 8,
+      "hops": [
+        {
+          "kind": 5,
+          "pool": "0x0000000000000000000000000000000000000000",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 25000
+        },
+        {
+          "kind": 0,
+          "pool": "0xd0b53D9277642d899DF5C87A3966A349A798F224",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 30000
+        }
+      ],
+      "encoded": "0x02833589fcd6edb6e08f4c7c32d4f71b54bda02913000000000000000000000002cb417800006b0cc90a000000000000000000000000bbc12f8000009c40000493e000000000000000009502f90000000000000000010805000000000000000000000000000000000000000042000000000000000000000000000000000000060001f400000a61a800d0b53d9277642d899df5c87a3966a349a798f224833589fcd6edb6e08f4c7c32d4f71b54bda029130001f400000a7530"
+    },
+    "weth_native_v4_twice": {
+      "start": "0x4200000000000000000000000000000000000006",
+      "cap": "3000000000000000000",
+      "deadline": "1796000020",
+      "rate": "0",
+      "gas_overhead": 38000,
+      "swap_gas": 220000,
+      "hook_saving": 0,
+      "l1_bound": "2000000000",
+      "min_net": "1",
+      "max_steps": 12,
+      "hops": [
+        {
+          "kind": 5,
+          "pool": "0x0000000000000000000000000000000000000000",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 25000
+        },
+        {
+          "kind": 5,
+          "pool": "0x0000000000000000000000000000000000000000",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 3000,
+          "tick_spacing": 60,
+          "cross_gas": 25000
+        }
+      ],
+      "encoded": "0x024200000000000000000000000000000000000006000000000000000029a2241af62c0000006b0cc914000000000000000000000000000000000000947000035b6000000000000000007735940000000000000000010c050000000000000000000000000000000000000000833589fcd6edb6e08f4c7c32d4f71b54bda029130001f400000a61a80500000000000000000000000000000000000000004200000000000000000000000000000000000006000bb800003c61a8"
+    },
+    "weth_aero_pancake_slipstream": {
+      "start": "0x4200000000000000000000000000000000000006",
+      "cap": "2000000000000000000",
+      "deadline": "1796000030",
+      "rate": "0",
+      "gas_overhead": 42000,
+      "swap_gas": 380000,
+      "hook_saving": 0,
+      "l1_bound": "3000000000",
+      "min_net": "5",
+      "max_steps": 8,
+      "hops": [
+        {
+          "kind": 2,
+          "pool": "0xcDAC0d6c6C59727a65F871236188350531885C43",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 3000,
+          "tick_spacing": 0,
+          "cross_gas": 0
+        },
+        {
+          "kind": 1,
+          "pool": "0x72AB388E2E2F6FaceF59E3C3FA2C4E29011c2D38",
+          "token_out": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+          "fee": 500,
+          "tick_spacing": 10,
+          "cross_gas": 30000
+        },
+        {
+          "kind": 4,
+          "pool": "0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 0,
+          "tick_spacing": 100,
+          "cross_gas": 40000
+        }
+      ],
+      "encoded": "0x03420000000000000000000000000000000000000600000000000000001bc16d674ec80000006b0cc91e000000000000000000000000000000000000a4100005cc600000000000000000b2d05e0000000000000000050802cdac0d6c6c59727a65f871236188350531885c43833589fcd6edb6e08f4c7c32d4f71b54bda02913000bb800000000000172ab388e2e2f6facef59e3c3fa2c4e29011c2d38cbb7c0000ab88b473b1f5afd9ef808440eed33bf0001f400000a753004b2cc224c1c9fee385f8ad6a55b4d94e92359dc5942000000000000000000000000000000000000060000000000649c40"
+    },
+    "cbbtc_four_hops": {
+      "start": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+      "cap": "50000000",
+      "deadline": "1796000040",
+      "rate": "2900000",
+      "gas_overhead": 45000,
+      "swap_gas": 640000,
+      "hook_saving": 137693,
+      "l1_bound": "4000000000",
+      "min_net": "100",
+      "max_steps": 16,
+      "hops": [
+        {
+          "kind": 3,
+          "pool": "0xB0b24B89dB0dafbE43C5b40226b63A179f592880",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 3000,
+          "tick_spacing": 60,
+          "cross_gas": 25000
+        },
+        {
+          "kind": 6,
+          "pool": "0x4A7af46bC8aBc00048c6c7920a1488DAF568366c",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 400,
+          "tick_spacing": 50,
+          "cross_gas": 45000
+        },
+        {
+          "kind": 1,
+          "pool": "0x1111111111111111111111111111111111111111",
+          "token_out": "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42",
+          "fee": 100,
+          "tick_spacing": 1,
+          "cross_gas": 30000
+        },
+        {
+          "kind": 2,
+          "pool": "0x2222222222222222222222222222222222222222",
+          "token_out": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+          "fee": 3000,
+          "tick_spacing": 0,
+          "cross_gas": 0
+        }
+      ],
+      "encoded": "0x04cbb7c0000ab88b473b1f5afd9ef808440eed33bf00000000000000000000000002faf080006b0cc928000000000000000000000000002c40200000afc80009c400000219dd00000000ee6b280000000000000000641003b0b24b89db0dafbe43c5b40226b63a179f5928804200000000000000000000000000000000000006000bb800003c61a8064a7af46bc8abc00048c6c7920a1488daf568366c833589fcd6edb6e08f4c7c32d4f71b54bda02913000190000032afc801111111111111111111111111111111111111111160a3e35cc302bfa44cb288bc5a4f316fdb1adb420000640000017530022222222222222222222222222222222222222222cbb7c0000ab88b473b1f5afd9ef808440eed33bf000bb80000000000"
+    },
+    "every_field_at_its_most": {
+      "start": "0xffffffffffffffffffffffffffffffffffffffff",
+      "cap": "340282366920938463463374607431768211455",
+      "deadline": "1099511627775",
+      "rate": "340282366920938463463374607431768211455",
+      "gas_overhead": 4294967295,
+      "swap_gas": 4294967295,
+      "hook_saving": 4294967295,
+      "l1_bound": "18446744073709551615",
+      "min_net": "18446744073709551615",
+      "max_steps": 16,
+      "hops": [
+        {
+          "kind": 6,
+          "pool": "0xffffffffffffffffffffffffffffffffffffffff",
+          "token_out": "0xfffffffffffffffffffffffffffffffffffffffe",
+          "fee": 16777215,
+          "tick_spacing": 8388607,
+          "cross_gas": 65535
+        },
+        {
+          "kind": 5,
+          "pool": "0xffffffffffffffffffffffffffffffffffffffff",
+          "token_out": "0xfffffffffffffffffffffffffffffffffffffffd",
+          "fee": 16777215,
+          "tick_spacing": 8388607,
+          "cross_gas": 65535
+        },
+        {
+          "kind": 3,
+          "pool": "0xffffffffffffffffffffffffffffffffffffffff",
+          "token_out": "0xfffffffffffffffffffffffffffffffffffffffc",
+          "fee": 16777215,
+          "tick_spacing": 8388607,
+          "cross_gas": 65535
+        },
+        {
+          "kind": 0,
+          "pool": "0xfffffffffffffffffffffffffffffffffffffffe",
+          "token_out": "0xffffffffffffffffffffffffffffffffffffffff",
+          "fee": 16777215,
+          "tick_spacing": 8388607,
+          "cross_gas": 65535
+        }
+      ],
+      "encoded": "0x04ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1006fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffff7fffffffff05fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdffffff7fffffffff03fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcffffff7fffffffff00fffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffff7fffffffff"
+    },
+    "spacing_sign": {
+      "start": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "cap": "1",
+      "deadline": "1",
+      "rate": "0",
+      "gas_overhead": 0,
+      "swap_gas": 0,
+      "hook_saving": 0,
+      "l1_bound": "0",
+      "min_net": "0",
+      "max_steps": 1,
+      "hops": [
+        {
+          "kind": 0,
+          "pool": "0xd0b53D9277642d899DF5C87A3966A349A798F224",
+          "token_out": "0x4200000000000000000000000000000000000006",
+          "fee": 0,
+          "tick_spacing": -1,
+          "cross_gas": 0
+        },
+        {
+          "kind": 1,
+          "pool": "0x72AB388E2E2F6FaceF59E3C3FA2C4E29011c2D38",
+          "token_out": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          "fee": 1,
+          "tick_spacing": -8388608,
+          "cross_gas": 1
+        }
+      ],
+      "encoded": "0x02833589fcd6edb6e08f4c7c32d4f71b54bda0291300000000000000000000000000000001000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100d0b53d9277642d899df5c87a3966a349a798f2244200000000000000000000000000000000000006000000ffffff00000172ab388e2e2f6facef59e3c3fa2c4e29011c2d38833589fcd6edb6e08f4c7c32d4f71b54bda029130000018000000001"
+    }
+  }
+}

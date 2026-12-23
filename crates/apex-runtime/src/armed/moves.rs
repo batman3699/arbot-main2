@@ -246,22 +246,113 @@ pub fn spread_key(trigger: Address, other: Address) -> Address {
     Address::from_slice(&keccak256(bytes)[12..])
 }
 
+/// P1-2: a gap the statistics keep: a weighted sum of pools' positions, under
+/// its own key. A two-leg cycle's is the spread of its trigger over the pool
+/// across ([`Gap::spread`]); a longer cycle's is its whole gap as one leg's
+/// trigger sees it ([`Gap::of_cycle`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gap {
+    pub key: Address,
+    pub terms: Vec<(Address, f64)>,
+}
+
+impl Gap {
+    /// `trigger`'s position over `other`'s, keyed [`spread_key`].
+    pub fn spread(trigger: Address, other: Address) -> Self {
+        Self { key: spread_key(trigger, other), terms: vec![(trigger, 1.0), (other, -1.0)] }
+    }
+
+    /// The gap of a cycle through `legs` (each pool, and whether the cycle
+    /// sells its token0 there), as the pool on `leg` sees it: each pool's
+    /// position signed as the cycle trades it, `+1` selling token0 (its price
+    /// is what the cycle gets), `-1` buying it, the sum times the trigger's own
+    /// sign. It rises as the cycle's round trip pays more, when the trigger's
+    /// is selling token0, and falls when it is buying: the direction the
+    /// trigger moves to open the gap (`threshold::trigger_up`). On two legs
+    /// across one pair it is [`Gap::spread`]; a longer cycle's is keyed by
+    /// [`gap_key`].
+    pub fn of_cycle(legs: &[(Address, bool)], leg: usize) -> Option<Self> {
+        let sign = |zero_for_one: bool| if zero_for_one { 1.0 } else { -1.0 };
+        let own = sign(legs.get(leg)?.1);
+        let terms: Vec<(Address, f64)> = legs.iter().map(|(pool, z)| (*pool, own * sign(*z))).collect();
+        let pools: Vec<Address> = legs.iter().map(|(p, _)| *p).collect();
+        let key = if legs.len() == 2 { spread_key(pools[leg], pools[1 - leg]) } else { gap_key(&pools, leg) };
+        Some(Self { key, terms })
+    }
+
+    /// The gap at `position`'s positions; `None` while a pool has none.
+    pub fn value(&self, position: impl Fn(Address) -> Option<f64>) -> Option<f64> {
+        self.terms.iter().map(|(pool, w)| position(*pool).map(|x| w * x)).sum()
+    }
+}
+
+/// P1-2: the gaps a seed observes for the route from `start` through `pools`,
+/// start-in first, as the engine observes its cycle's: on two pools, each
+/// one's spread over the other; on more, the cycle's gap as each of its pools
+/// sees it, the pools chained in trade order by `pair` (a pool's token0 and
+/// token1), as `frontier::route_through` chains them. Nothing for a longer
+/// route whose tokens do not chain.
+pub fn route_gaps(start: Address, pools: &[Address], pair: impl Fn(Address) -> Option<(Address, Address)>) -> Vec<Gap> {
+    if let [a, b] = pools {
+        return vec![Gap::spread(*a, *b), Gap::spread(*b, *a)];
+    }
+    let Some(legs) = chain_legs(start, pools, &pair) else { return Vec::new() };
+    (0..legs.len()).filter_map(|leg| Gap::of_cycle(&legs, leg)).collect()
+}
+
+/// The route's legs in trade order, each pool with whether it sells its
+/// token0: the first takes `start`, each next the one before's output, and
+/// the last returns `start`.
+fn chain_legs(start: Address, pools: &[Address], pair: &impl Fn(Address) -> Option<(Address, Address)>) -> Option<Vec<(Address, bool)>> {
+    let (first, rest) = pools.split_first()?;
+    let mut left = rest.to_vec();
+    let mut legs = Vec::with_capacity(pools.len());
+    let (mut pool, mut token_in) = (*first, start);
+    loop {
+        let (t0, t1) = pair(pool)?;
+        let zero_for_one = match token_in {
+            t if t == t0 => true,
+            t if t == t1 => false,
+            _ => return None,
+        };
+        legs.push((pool, zero_for_one));
+        token_in = if zero_for_one { t1 } else { t0 };
+        if left.is_empty() {
+            break;
+        }
+        let at = left.iter().position(|p| pair(*p).is_some_and(|(a, b)| a == token_in || b == token_in))?;
+        pool = left.remove(at);
+    }
+    (token_in == start).then_some(legs)
+}
+
+/// P1-2: the key of a longer cycle's gap as the pool on `leg` sees it: the
+/// trigger, then the other pools in trade order from the one after it. A
+/// cycle's rotations share it, its reverse does not.
+pub fn gap_key(pools: &[Address], leg: usize) -> Address {
+    let mut bytes = b"apex-gap".to_vec();
+    for i in 0..pools.len() {
+        bytes.extend_from_slice(pools[(leg + i) % pools.len()].as_slice());
+    }
+    Address::from_slice(&keccak256(bytes)[12..])
+}
+
 /// Statistics replayed from logs, as the engine would have learned them by
 /// watching: each pool observed at every `step_ns` (a block) from its first
 /// log to `until_ns`, holding its last position between logs, so a quiet
-/// window counts as one with no move. Each of `pairs` (trigger, other) is
-/// observed as its spread, after all the logs of a moment: one transaction
-/// moving both pools leaves no gap to fire on.
-pub fn seed(window_ns: u64, observations: &[Observation], pairs: &[(Address, Address)], step_ns: u64, until_ns: u64) -> MoveStats {
+/// window counts as one with no move. Each of `gaps` (a trigger over the pool
+/// across, or a longer cycle's whole gap) is observed after all the logs of a
+/// moment: one transaction moving every pool leaves no gap to fire on.
+pub fn seed(window_ns: u64, observations: &[Observation], gaps: &[Gap], step_ns: u64, until_ns: u64) -> MoveStats {
     let mut obs = observations.to_vec();
     obs.sort_by_key(|o| o.at_ns);
     let mut m = MoveStats::new(window_ns);
     let Some(first) = obs.first() else { return m };
     let mut last: BTreeMap<Address, f64> = BTreeMap::new();
     let spreads = |m: &mut MoveStats, last: &BTreeMap<Address, f64>, at: u64| {
-        for (a, b) in pairs {
-            if let (Some(x), Some(y)) = (last.get(a), last.get(b)) {
-                m.observe(spread_key(*a, *b), x - y, at);
+        for g in gaps {
+            if let Some(v) = g.value(|p| last.get(&p).copied()) {
+                m.observe(g.key, v, at);
             }
         }
     };
@@ -308,7 +399,7 @@ pub struct SeedRead {
 pub async fn seed_from_logs(
     rpc: &dyn RpcTransport,
     pools: &[Address],
-    pairs: &[(Address, Address)],
+    gaps: &[Gap],
     from: u64,
     to: u64,
     chunk: u64,
@@ -361,7 +452,7 @@ pub async fn seed_from_logs(
         lo = hi + 1;
         size = size.saturating_mul(2).min(chunk);
     }
-    let m = seed(window_ns, &obs, pairs, step_ns, until_ns);
+    let m = seed(window_ns, &obs, gaps, step_ns, until_ns);
     Ok((m, SeedRead { logs, observations: obs.len(), until_ns }))
 }
 

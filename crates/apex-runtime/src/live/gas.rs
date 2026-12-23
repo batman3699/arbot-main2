@@ -151,6 +151,29 @@ impl SizedGas {
         self.read.of(a) + self.read.of(b)
     }
 
+    /// P1-2: what a `NoTrade` on a route through `venues` uses: on two, the
+    /// pair's ([`Self::no_trade`]); on more, each venue's half, and the
+    /// search's evaluation at the spot, where it finds no gap. Each venue's
+    /// half carries half of `run`'s checks and of the two-hop walk, so three
+    /// hops count them half again: an over-count of a few thousand gas.
+    pub fn no_trade_route(&self, venues: &[Venue]) -> u64 {
+        if let [a, b] = venues {
+            return self.no_trade(*a, *b);
+        }
+        let reads: u64 = venues.iter().map(|v| self.read.of(*v)).sum();
+        reads.saturating_add(SEARCH4.spot(u32::try_from(venues.len()).unwrap_or(u32::MAX)))
+    }
+
+    /// P1-2: [`Self::no_trade_route`] on `hops` venues none of which is known:
+    /// the dearest venue's half on each.
+    pub fn no_trade_route_ceiling(&self, hops: usize) -> u64 {
+        if hops == 2 {
+            return self.no_trade_ceiling();
+        }
+        let n = u64::try_from(hops).unwrap_or(u64::MAX);
+        (self.no_trade_ceiling() / 2).saturating_mul(n).saturating_add(SEARCH4.spot(u32::try_from(hops).unwrap_or(u32::MAX)))
+    }
+
     /// R43: the most a `NoTrade` uses on any pair of venues: twice the
     /// dearest venue's half.
     pub const fn no_trade_ceiling(&self) -> u64 {
@@ -194,6 +217,165 @@ pub const SIZED: SizedGas = SizedGas {
     },
     step: 15_000,
     overhead: 110_000,
+};
+
+/// P0-1, P0-2: **`LeanExecutor4`'s model**, from
+/// `test/fork/LeanExecutor4Fork.t.sol` at block 58,230,400 with `LeanSizer4`:
+/// receipt gas, each call its own transaction, the refund already off. No
+/// lender, so no lender's extra gas.
+///
+/// `read` is each venue's half of a `NoTrade` (no gap) on its route: Uniswap
+/// with PancakeSwap 85,695 and 85,777, split as [`SIZED`] splits them (2,100
+/// apart); with Aerodrome v2 81,486, its fee in the plan (P0-1c); with the
+/// hooked Slipstream pool 92,410, its fee in the plan (P0-1d; 196,028 when
+/// `fee()` is read, which a plan from [`crate::armed::plan`] never asks for).
+/// The venues not measured through this executor load as `LeanExecutor3`
+/// loads them: [`SIZED`]'s, plus the 2,100 Uniswap's half grew by.
+///
+/// `overhead` is the plan's `gasOverhead`, what the executor's own floor
+/// cannot see: the intrinsic 21,000, about 2,800 of calldata for two hops and
+/// the `Traded` event after the last `gasleft()`, with room. `step` is each
+/// boundary past the first, beyond the pool's own crossing: 351k over seven
+/// on PancakeSwap's spacing-1 pool falling (50.1k each, 32.1k its crossing),
+/// 285k over five rising (56.9k each, 36.3k its crossing). The sizer's reads
+/// warm the slots the swap then crosses, so this is net of that.
+///
+/// [`LEAN4`]'s hops close each pair's trade, each pool's swap as the block's
+/// first on it (the dearer way: the trigger pool has swapped already).
+/// Uniswap's 92,000 anchors them; each other venue's is its trade with
+/// Uniswap less Uniswap's hop, the two reads and the overhead: PancakeSwap's
+/// 311,936 the dearer of its two orders (259,480 the other), Aerodrome's
+/// 326,189 (283,719), Slipstream's 373,049, the hooked pool's 501,958 first
+/// in its block. v4's is from `LeanExecutor4NativeForkTest` at block
+/// 63,570,000 (300,977 with Uniswap, less [`NATIVE_WRAP`]); the second
+/// Slipstream factory's is the first's plus [`LEAN`]'s difference.
+///
+/// Held to those trades, the model is exact on the dearer order of each pair
+/// and up to 20% over on the cheaper (Uniswap selling first into PancakeSwap
+/// costs 52k more than the reverse); on the six- and eight-boundary trades it
+/// is 0.3% and 12% over. [`SIZED`] with [`LEAN`] priced the same in-range
+/// trades 40-70% over. Its check against our own receipts is P0-5's.
+pub const SIZED4: SizedGas = SizedGas {
+    read: PerVenue {
+        uniswap_v3: 41_900,
+        slipstream: 64_100,
+        slipstream_v3: 72_100,
+        slipstream_hook: 50_600,
+        pancake_v3: 44_000,
+        aerodrome_v2: 39_600,
+        uniswap_v4: 47_100,
+    },
+    step: 21_000,
+    overhead: 32_000,
+};
+
+/// P0-1, P0-2: `LeanExecutor4`'s swaps, as [`SIZED4`] fits them. Crossings
+/// are the pools' own, [`MEASURED`]'s.
+pub const LEAN4: SettlementGas = SettlementGas {
+    hop: PerVenue {
+        uniswap_v3: 92_000,
+        slipstream: 143_000,
+        slipstream_v3: 166_500,
+        slipstream_hook: 285_500,
+        pancake_v3: 102_000,
+        aerodrome_v2: 120_700,
+        uniswap_v4: 83_000,
+    },
+    ..MEASURED
+};
+
+/// P0-7: what a hooked hop saves when its pool has already swapped this
+/// block, `hookSaving` in plan 4: R44's fork, 365,911 for the hooked pool's
+/// first swap of a block less 228,218 for its second. `LeanExecutor4Fork`
+/// measured 132,650 on a whole trade, within the 5% it is held to. The model
+/// prices a hooked trigger's hop with it
+/// ([`crate::armed::lines::Plan4::cached`]).
+pub const HOOK_SAVING4: u32 = 137_693;
+
+/// P1-2: what `LeanSizerN`'s search costs, by the work
+/// [`apex_math::walk::search::Work`] counts. Two hops keep [`SIZED4`]'s
+/// `step`; on three or four the search's evaluations are the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchGas {
+    /// Each evaluation's own: its call, the curve's margin and the next input.
+    pub eval: u64,
+    /// Each leg an evaluation walks: the walk's frame, the leg's constant
+    /// product and the composed curve.
+    pub leg: u64,
+    /// Each swap step a walk computes.
+    pub swap_step: u64,
+    /// Each boundary a leg finds, once a search: its bitmap word.
+    pub bound: u64,
+    /// Each initialized boundary a leg crosses, once a search: its liquidity
+    /// net.
+    pub net: u64,
+}
+
+impl SearchGas {
+    /// The gas of `work`.
+    pub fn of(&self, work: &apex_math::walk::search::Work) -> u64 {
+        self.eval
+            .saturating_mul(u64::from(work.evals))
+            .saturating_add(self.leg.saturating_mul(u64::from(work.legs)))
+            .saturating_add(self.swap_step.saturating_mul(u64::from(work.swap_steps)))
+            .saturating_add(self.bound.saturating_mul(u64::from(work.bounds)))
+            .saturating_add(self.net.saturating_mul(u64::from(work.nets)))
+    }
+
+    /// The search's first evaluation, at the spot, on `legs` hops: no leg
+    /// walks, so nothing is read; all a search costs that finds no gap.
+    pub fn spot(&self, legs: u32) -> u64 {
+        self.of(&apex_math::walk::search::Work { evals: 1, legs, ..Default::default() })
+    }
+
+    /// The most a search on `legs` hops held to `max_steps` can do: every
+    /// evaluation (the spot's and [`MAX_EVALS`](apex_math::walk::search::MAX_EVALS)
+    /// more) walking every leg, each crossing the whole budget and computing
+    /// one step more on each leg; and each leg finding, over the search, as
+    /// many boundaries as one evaluation may cross, and the one it stops at.
+    pub fn ceiling(&self, legs: u32, max_steps: u32) -> u64 {
+        let evals = apex_math::walk::search::MAX_EVALS + 1;
+        let crossings = max_steps.saturating_sub(1);
+        self.of(&apex_math::walk::search::Work {
+            evals,
+            legs: evals.saturating_mul(legs),
+            swap_steps: evals.saturating_mul(legs.saturating_add(crossings)),
+            bounds: legs.saturating_mul(crossings.saturating_add(1)),
+            nets: legs.saturating_mul(crossings),
+        })
+    }
+}
+
+/// P1-2: `LeanSizerN`'s search on the chain. The compute terms are
+/// `test/lean/LeanSizerN.t.sol`'s, which holds the contract under them, with
+/// the mocks' reads at 4,500 a boundary and 3,100 a net, on every case of
+/// `sizer_n_cases.json` (71 routes of three and four hops, 8k to 377k gas
+/// each). The terms are the least slack that holds every case as forge
+/// 1.10-1.11 with solc 0.8.24 measures it: the first fit (leg 3,600, swap
+/// step 1,800) was under 48 of the 71 cases by up to 10%. The mocks' reads are cheaper than the pools': a Uniswap or
+/// PancakeSwap `ticks()` returns four slots, Slipstream's more. So a boundary
+/// and its net are priced together at [`SIZED4`]'s `step`, the dearest a
+/// boundary has been measured at through this executor's reads, walk and
+/// quote together, of which a bitmap word is the lesser part.
+pub const SEARCH4: SearchGas = SearchGas { eval: 1_000, leg: 3_900, swap_step: 2_400, bound: 6_000, net: 15_000 };
+
+/// P1-2: the most gas limit a route of three or four hops may carry: the
+/// dearest pair's under `LeanExecutor4`, two hooked Slipstream pools walking
+/// the executor's 16 steps (`armed::plan::SizedTerms::gas_limit`; a test
+/// holds it to every pair of venues). A sender is held to its arm's limit
+/// times its fee (ARMED.md §6b), so a longer route never asks more of one
+/// than a pair the lane already arms. Its limit is the search's ceiling
+/// ([`SearchGas::ceiling`]), which grows by about 135k a step on three hops
+/// (169k with the limit's quarter): a route walks the most steps, up to its
+/// tier's own, whose limit stays within this (`armed::sized::steps_for`).
+/// Of the 343 triangles of the lane's seven venues, two hooked pools with a
+/// third Slipstream one get 3 steps, most 5 or 6, three Aerodrome v2 pools 8;
+/// four hooked pools would get none, and are not armed.
+pub const N_HOP_LIMIT: u64 = {
+    let pair = 2 * (SIZED4.read.slipstream_hook + LEAN4.hop.slipstream_hook)
+        + SIZED4.overhead
+        + 16 * (MEASURED.crossing_up.slipstream_hook + SIZED4.step);
+    (pair * 5).div_ceil(4)
 };
 
 /// A slot written from zero, 22,100 cold, over one already non-zero, 5,000.

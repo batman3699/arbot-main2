@@ -4,6 +4,7 @@
 //! chain.
 
 pub mod bid;
+pub mod calibration;
 pub mod engine;
 pub mod eval;
 pub mod keys;
@@ -14,6 +15,7 @@ pub mod live_ledger;
 pub mod moves;
 pub mod plan;
 pub mod predicate;
+pub mod rate;
 pub mod replay;
 pub mod run;
 pub mod sized;

@@ -90,6 +90,16 @@ armed:
   band_cap_bps: 5
   liquidity_floor_bps: 9800
   max_priority_wei_per_gas: 20000000000
+  # P0-3 (the audit of 2026-12-01): Base's validity pool has been full since
+  # 2026-11-13 and evicts the lowest bid without a word to the sender (R54).
+  # Both engines lift a bid under this to it, moving the threshold or band
+  # out to where its tip still pays, or arm nothing; the live worker skips
+  # anything still under it as `floor`. R39's measured winners bid 1-80 Mwei
+  # a gas, so most of R39's arms now go unarmed: before this, they were sent
+  # and evicted unseen, each holding its sender for its window. The value is
+  # the evaluator's (ops/shadow.base.yaml); measure it again before trusting
+  # a bid near it.
+  validity_floor_wei_per_gas: 200000000      # 0.2 gwei
   daily_loss_budget_wei: 10000000000000000   # 0.01 ETH: realized losses (wins do not offset them) plus everything pending
   max_size_wei: 5000000000000000000          # 5 WETH
   # R40.1 decision 3: the most any landing paid was 8.17e11 (the 10-29 L1
@@ -140,10 +150,37 @@ armed:
     executor3:
       address: "0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"
       code_hash: "0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"
+    # P0-1 (the operator's decisions, 2026-12-06 and 12-07): LeanExecutor4, as
+    # the owner deployed it at nonce 116 (ops/host/ARMED.md §5f). Every arm of
+    # this lane is plan 4's, priced with LeanExecutor4's gas model, and the
+    # evaluator simulates each fire against the chain's code here. The boot
+    # checks that code against code_hash: on a mismatch the lane arms nothing,
+    # with a warning, and R39 is untouched. executor3 stays required and
+    # nothing is sent to it. The lane stays in shadow: going live is
+    # setExecutors for the lane's senders, a funded tranche, then the lane's
+    # switch. Rollback: remove this block and restart.
+    executor4:
+      address: "0x874CfdbE5487051AA37c260b3b5540BA7928f8b2"
+      code_hash: "0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6"
     # R39 on chain, 2026-10-29 18:23 to 11-03 08:15 UTC: 1 revert in 325
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
+    # P0-5 (the audit of 2026-12-01): the file apex armed-eval writes with
+    # ops/shadow.base.yaml (the same path there), read at boot and by the
+    # live worker every minute (ops/host/ARMED.md §5g). Live, each tier group
+    # sends from one sender until its realised win rate is credibly at least
+    # half the predicted, and from none once it is credibly under; older
+    # than an hour (the evaluator has stopped), from one at most. The boot
+    # refuses a group given more than one sender its evidence has not
+    # earned: going live, tiers[0] below sends from one (senders: 1,
+    # max_senders: 1) until `apex armed-eval --calibration` shows it grown.
+    calibration:
+      file: var/apex/armed-sized-calibration.json
+    # P0-6: no trigger_liquidity_floor_bps. Each arm records its trigger
+    # pool's liquidity at the threshold, and apex armed-eval measures floors
+    # of 50 to 100% of it on the fires (ARMED.md §5h). Set one here, in bps,
+    # only once that sweep shows it saves more than it gives up.
     # R43: tiers for large moves. Live, the lane is its spike senders alone
     # (no ordinary slots). R57.1 (the operator, 2026-11-29): a tier tips 45%
     # of the net a fire there is expected to open (the trigger's move record,
@@ -196,6 +233,13 @@ armed:
     sequencer: https://mainnet-sequencer.base.org
     ledger: var/armed/armed-live.jsonl
     kill_file: var/armed/armed.disable
+    # P1-4: at most 10 sends to the sequencer in any second, both lanes
+    # together. It answered R39's bursts with 429 at a median 13 a second
+    # (R40.1's spec, "Facts"). The senders' windows are spread by slot, so
+    # 16 senders send about 1.6 a second and 64 sized ones about 6.4: the
+    # limit holds back only the bursts left, at boot and after a stall, and
+    # a send it holds waits for the next head, not dropped (ARMED.md §5j).
+    send_rate_per_s: 10
 
 executor:
   # R29: the lean executor, deployed 2026-10-19 by the owner with

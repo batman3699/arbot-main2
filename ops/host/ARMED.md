@@ -91,7 +91,8 @@ As root: `/etc/apex` is root's alone, and root reads the 0400 keys file.
 The environment file is sourced into the process, never printed.
 
 It prints one JSON line per case, each ending in `"pass": true` or `false`;
-the exit status is 0 only if all six pass. The cases:
+the exit status is 0 only if all nine pass. The cases, in the order they
+run (9 straight after 5):
 
 1. A predicate that can never hold expires.
 2. One already true lands within two blocks.
@@ -100,8 +101,40 @@ the exit status is 0 only if all six pass. The cases:
 4. The nonce is sent again after that bound has passed.
 5. An arm's eight predicates, all true, land.
 6. Five back-to-back bumps of an eighth each expire.
+7. `evicted` (P0-3, the audit of 2026-12-01): a never-true transaction at
+   1 wei a gas, far under the full pool's floor, its
+   `base_transactionStatus` asked every half second until its bound
+   (25 blocks). `status` lists each answer it gave, the head it was first
+   seen at and the milliseconds after the send.
+8. `kept`: the same at twice `armed.validity_floor_wei_per_gas` (at least
+   1 gwei), watched the same way: what a held transaction answers.
+9. `guard` (P0-1c, 2026-12-06): a plan 4 arm through an Aerodrome pool at
+   its most, all true, lands: seven predicates over three addresses, four
+   of them whole words with no mask, the fee guard exactly as
+   `armed::predicate::aerodrome_fee` builds it (§5f). 5's eight are masked
+   words of one address, so before 9 no run had sent a whole word or a
+   second address. If 9 fails while 5 passes, Base refuses the guard's
+   shape: every plan 4 arm through Aerodrome would be refused at its send.
+   Keep `executor4` off until 9 passes. It runs straight after 5, because
+   7 and 8 leave a tip far over the default at the nonce.
 
-It costs about two 21,000-gas transactions from sender 15.
+It costs about three 21,000-gas transactions from sender 15 (2, 5 and 9);
+1, 3, 4 and 6 to 8 never land.
+
+Since R39 went live (10-29), its ledger knows every key of `armed.keys`,
+sender 15 included. §5k step 3 runs the probe on `armed24.keys` 23 instead,
+a key no lane has sent from.
+
+**P0-3: reading 7 against 8.** Nothing in the repo yet says what an evicted
+validity transaction's status reads. If 7's answers turn to something 8's
+never show (`unknown`, an error) while 8's stay `pending`, that answer is
+the eviction signal. If 7 reads `unknown` from its first answer, "unknown"
+may also mean "not yet seen", and a sender is freed only after K such
+answers in a row. Until a run has said which, the live worker frees no
+sender on a status: an evicted arm holds its sender for its window, as
+today. The engines and the live worker already send nothing under
+`armed.validity_floor_wei_per_gas` (§5i), which stops most evictions
+before they happen.
 
 **The run on 2026-10-25** (sender 15, from the host) passed all six cases.
 The sequencer answered every send in 12–24 ms. Three findings for live:
@@ -171,7 +204,8 @@ That prints the report's `armed` section. `armed.live` carries:
   `days_left` at the last day's spend.
 
 `skipped.balance` means a sender cannot pay its worst case and keep its
-reserve: run Fund again. `skipped.size` counts arms over `max_size_wei`
+reserve: run Fund again. `skipped.rate`, `held`, `held_now` and
+`rate_refused` are the send rate's (§5j). `skipped.size` counts arms over `max_size_wei`
 (`max_size_usdc` for a USDC arm). Since R39 the engine ranks no rung over its
 cap, so this stays at 0: a count means the engine and the worker disagree.
 `armed.live_dropped` counts engine passes that found the send queue full.
@@ -252,6 +286,11 @@ the canary is not restarted into a live boot that would refuse it.
 - Why (2026-11-05): with $1 winners alone, the AXIS/USDC route's sample was
   the 10-29 spike's 3.2 gwei bids, so its cheap rungs ranked at about nothing
   and R39 stopped landing. Its cheap winners bid 1-80 Mwei a gas.
+- **Where we rank** (the audit's P3, 2026-12-06): from `scripts/data/`,
+  `python3 -m arb_census.report --ours <every executor we send to>` adds
+  the bots by net over the census window. A bot is the contract its keys
+  call, and ours are one row. It prints our rank. A rival behind several
+  contracts counts as several, so the rank can read better than it is.
 
 ### Denim (since 2026-11-05)
 
@@ -333,10 +372,13 @@ made 2026-10-29), then §3a–c.
 
 ### a. Deploy (the owner)
 
+Read the owner's nonce once, first. Type the number it prints for `<N>`:
+
 ```
+$ cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
 $ forge clean
 $ forge build script/DeployLeanExecutor2.s.sol
-$ forge script script/DeployLeanExecutor2.s.sol --sig "run(address,address)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+$ forge script script/DeployLeanExecutor2.s.sol --sig "run(address,address,uint64)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
 $ (the same, with --broadcast --interactive)
 ```
 
@@ -344,6 +386,22 @@ $ (the same, with --broadcast --interactive)
   `armed.executor2.address` and `.code_hash`.
 - The script refuses another chain. It checks the roles and Morpho's USDC
   approval before anything is broadcast.
+- **One copy (since 2026-12-07).** The script deploys from the owner at nonce
+  `<N>`, and refuses in simulation unless the owner's nonce is `<N>`:
+  - The dry run first prints "LeanExecutor2 deploys to `<address>` at the
+    owner's nonce `<N>`". The broadcast lands there or nowhere: set the
+    senders file's `executor` (§3b) to it before broadcasting.
+  - Once the broadcast is mined, the same command refuses and sends nothing:
+    "the owner's nonce is `<N+1>`, not `<N>`: code at `<address>` means this
+    deploy went out at nonce `<N>`; do not run it again".
+  - On a refusal, `cast code <address>` decides. Code there is this deploy,
+    done. None means another of the owner's transactions took `<N>`, perhaps
+    one sent between the dry run and the broadcast: read the nonce again and
+    dry-run again, to a new address.
+  - Type `<N>` by hand. `$(cast nonce …)` inside the command would read the
+    next nonce on a re-run, and deploy another copy.
+  - `--interactive` takes the owner's key: the script broadcasts from the
+    owner, and forge will not sign for it with another.
 - Build the script's own files first ("Compiling 18 files"). Under via_ir the
   bytecode depends on what is compiled together:
   - the 18 files give code hash `0xb67e…9c7e`, which the shadow simulated and
@@ -351,7 +409,8 @@ $ (the same, with --broadcast --interactive)
   - `forge script` straight after `forge clean` compiles 40 files, and a full
     build 83; both give `0x1de1…fd38`.
 - Compare the dry run's printed hash with `code_hash` before broadcasting.
-  Each broadcast deploys another copy, at the owner's next nonce.
+  Before the nonce check, each broadcast deployed another copy at the owner's
+  next nonce: the two below.
 - Done on 2026-10-29 (UTC): `0x443A997cF27Dac4BB32e007d4168492abC77ad6e`,
   owner nonce 89, block 53247811, code hash `0xb67e…9c7e`, 1,947,588 gas.
   Two other copies are unused and hold nothing; on each, the trader is still an
@@ -359,6 +418,9 @@ $ (the same, with --broadcast --interactive)
   - nonce 88, `0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6`, the 40-file build
     (`0x1de1…`);
   - nonce 90, `0x3F594BafD57aBc31F3db084713867bEb86d751Ed`, `0xb67e…`.
+
+  The trader's revoke on both, with two more unused copies of
+  `LeanExecutor3`, is §5k step 4.
 
 ### b. Authorize the 16 senders on it (the owner)
 
@@ -656,10 +718,15 @@ the walk: the mirror short of the chain), and `simulated` against
 
 ### c. Deploy, authorize, flip (the owner, then the host)
 
-1. Forge clean, `forge build script/DeployLeanExecutor3.s.sol`, a dry run, then
-   the owner broadcasts. The printed code hash becomes
+1. Read the owner's nonce once (`cast nonce <owner> --rpc-url
+   https://mainnet.base.org`). Forge clean, `forge build
+   script/DeployLeanExecutor3.s.sol`, a dry run with that number typed in
+   (`--sig "run(address,address,uint64)" <owner> <trader> <N>`), then the
+   owner broadcasts the same command. The dry run prints the address the
+   deploy lands at; a re-run after the broadcast refuses and sends nothing
+   (§3a, "One copy"). The printed code hash becomes
    `armed.sized.executor3.code_hash`, the address its `address`, and
-   `runtime_code` goes.
+   `runtime_code` goes. §6h step 1 has the full command.
 2. Authorize the senders in one transaction:
    `forge script script/AuthorizeArmedSenders.s.sol --sig "runBatch()"`, with
    `ops/armed-senders.json`'s `executor` set to the new address.
@@ -731,6 +798,588 @@ bytes, the lenders, kinds 0 to 4 and the storage layout are unchanged; a kind
   installs `dist/LeanExecutor3.runtime.hex` before the restart. Going live is
   §5c with this revision: R51's code was never deployed, so the owner's one
   deploy carries both.
+
+### f. P0-1: `LeanExecutor4` (shadow first)
+
+`LeanExecutor4` sizes as `LeanExecutor3` does, to the wei (`LeanSizer4`), and
+borrows from no lender: hop 0's pool pays its output first, the route runs in
+its callback, and hop 0 is paid from what the route returns. It reads an
+Aerodrome v2 pool's fee and a hooked Slipstream pool's first-swap fee from the
+plan, and the hook's block cache when the pool has already swapped
+(`hookSaving` then comes off its floor). Its plan is version 6, `87 + 49n`
+bytes (`crates/apex-exec/src/lean4.rs`). On the Base fork
+(`test/fork/LeanExecutor4Fork.t.sol`) an in-range Uniswap/PancakeSwap trade is
+259k or 312k gas by its order, and the hooked pair 379k when the hooked pool
+has swapped in the block, 502k when ours is its first swap.
+
+The runtime prices a plan 4 arm with its own model (`SIZED4`, `LEAN4`,
+`crates/apex-runtime/src/live/gas.rs`): no lender's gas, each pool's swap as
+its block's first, and 21,000 for each boundary past the first. A plan 3 arm
+keeps `SIZED` and `LEAN`, which priced the same in-range trades 40 to 70% over.
+P0-7: an arm whose trigger is a hooked pool is priced `HOOK_SAVING4` (137,693)
+less, since it fires behind the trigger's swap in the block and the executor
+takes that saving off its floor; its bid per gas rises by as much. Its plan's
+`swapGas` and its gas limit stay at the block's first swap's
+(`sized.plan4.cached` on the line says which arms expect it).
+
+- **Configure it** with `armed.sized.executor4` (`address`, `code_hash`, and
+  `runtime_code` before the deploy). Set, every arm of the lane is plan 4's,
+  sent to `executor4`, and the boot checks that code instead of
+  `executor3`'s; `executor3` stays required and is not sent to. Unset, nothing
+  changes. Its address may be neither `executor3`'s nor `armed.executor2`'s,
+  and live refuses its `runtime_code`.
+- **Shadow first**, as §5a: the placeholder address and `runtime_code`.
+  Both shipped configs named it from 2026-12-06 to the owner's deploy of
+  2026-12-07 (below). Since then they name the deployed address with no
+  `runtime_code`: the boot checks the chain's code, and `ops/host/deploy.sh`
+  packages no runtime code for it. §5k has the operator's steps. While a
+  revision carries `runtime_code`, `ops/host/deploy.sh` packages
+  `dist/LeanExecutor4.runtime.hex` and refuses unless its keccak is the
+  revision's `armed.sized.executor4.code_hash`:
+
+```
+# install -o apex -g apex -m 0644 /root/dist/LeanExecutor4.runtime.hex /opt/apex/var/armed/LeanExecutor4.runtime.hex
+```
+
+  The boot logs "the sized lane arms beside R39's" with `plan=4`; on a hash
+  mismatch, "the sized lane's executor is not the configured code: the sized
+  lane arms nothing". `apex armed-eval` simulates each fire against that code
+  and reads its `Traded` (no lender's fee: the gross is `out − amountIn`).
+- **Deploy and authorize** (the owner). Read the owner's nonce once and type
+  the number it prints for `<N>`. Then a clean build of the script alone, the
+  dry run, and the same command broadcast:
+
+  ```
+  $ cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
+  $ forge clean && forge build script/DeployLeanExecutor4.s.sol
+  $ forge script script/DeployLeanExecutor4.s.sol --sig "run(address,address,uint64)" 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
+  $ (the same, with --broadcast --interactive)
+  ```
+
+  - The dry run prints "LeanExecutor4 deploys to `<address>` at the owner's
+    nonce `<N>`", then the code hash. The hash must be `0x8b25…3be6`, the
+    shipped `code_hash`: the script's clean build (28 files) and `forge
+    inspect`'s full build give the same code (checked 2026-12-07). Set the
+    senders file's `executor` to the address before the broadcast.
+  - Once the broadcast is mined, the same command refuses and sends nothing.
+    So does the broadcast itself if the owner sends anything after the dry
+    run (§5k step 3a's funding, say). §3a's "One copy" says what to do on a
+    refusal.
+  - The printed hash and address go into `executor4`, and `runtime_code` goes.
+    Authorize the lane's senders in one transaction, `AuthorizeArmedSenders
+    --sig "runBatchFrom(string)"` with the senders file's `executor` set to the
+    new address (`LeanExecutor4` has `setExecutors`).
+  - **Deployed 2026-12-07 02:24:50 UTC** (the owner):
+    `0x874CfdbE5487051AA37c260b3b5540BA7928f8b2`, tx
+    `0x39f22a0f7f50432798be2ed14afe51fbe2f4e9e5fc4f646912409fab0921d71c`,
+    block 67,099,575, nonce 116, 5,162,187 gas, 0.0000311 ETH. On chain its
+    runtime is 23,293 bytes and hashes to `0x8b25…3be6`, the shipped
+    `code_hash`. `owner` and `profitRecipient` are the owner, the trader
+    `0xCB43…6595` is an executor, and the circuit is closed. Both shipped
+    configs name it, with `runtime_code` gone. Not done: the senders'
+    `setExecutors` (none of the lane's senders is funded), so its only
+    executor is the trader, which the evaluator simulates from.
+- **Switch with the lane stopped and its arms expired**: a pending arm is its
+  executor's, and the worker sends only to its configured executor. Stop
+  `apex-canary`, wait `armed.sized.window_s` past the last arm, change the
+  config, start it.
+- **Rollback**: remove `executor4`, restart. `LeanExecutor3` stays deployed
+  and authorized.
+- **Aerodrome's fee is held, not read** (P0-1c, since 2026-12-06). Plan 4
+  carries an Aerodrome v2 pool's fee as the book read it, and the pool
+  charges the factory's at execution: a fee raised past the plan's fails its
+  k check, and the transaction lands, reverts and pays its gas at its bid.
+  Each plan 4 arm through such a pool therefore carries two predicates on
+  the factory's words (`armed::predicate::aerodrome_fee`), read with the fee
+  each head (`customFee(pool)` beside `getFee`):
+  - on the volatile fee (the pool's `customFee` 0): the word stays 0, and
+    `volatileFee` (slot 2) at most the plan's fee;
+  - on a fee of its own: the word stays between 1 and the plan's fee;
+  - on no fee (420): the word stays 420.
+  A lower fee still holds; any other change keeps the arm out of the block
+  until it is made again, which the next head's read does (the fee words are
+  in the renew fingerprint, so a changed one is a new arm, never a renewal of
+  the old guard). The words were checked against the factory's getters on
+  chain: `customFee(pool)` is the mapping at slot 8, `keccak256(pool . 8)`.
+  The arm records the words as start words, so `apex armed-eval` judges the
+  guard as holding through the window; it does not see a fee change in the
+  window, which the book's head read catches. A pool whose `customFee` does
+  not read is not loaded. Plan 3 reads the fee at execution and carries no
+  such predicate. Not covered: the factory's pause (`isPaused`, the low byte
+  of slot 0), which reverts every Aerodrome swap, under either plan. Base
+  has not yet been shown to take the guard's shape (whole words, a third
+  address): the probe's case 9 (§1d) sends it. Run it before `executor4`
+  goes live.
+- A profit that nets in PoolManager (a route that starts on a v4 pool) is
+  taken straight to the recipient: its `Transfer` is from PoolManager, which
+  the receipt reader counts as paid. In our own transaction only our
+  executor's `take` can make it.
+- Three hops: §9 (P1-2). Not yet: four (the executor trades them; the
+  census targets none). A hooked pool that is not the trigger is priced as
+  its block's first swap: it may be. An arm that lands a block after its trigger
+  finds its hooked trigger uncached and pays up to 137,693 gas more than it
+  bid for; the executor's floor still charges the gas it used. The model's
+  check against our own receipts is P0-5's (§5g).
+
+### g. P0-5: the sized lane held to its realised numbers
+
+The audit of 2026-12-01 found the evaluator overstating live results 7 to 13
+times, twice. The sized lane's senders, and the `NoTrade` and revert rates its
+expected net is charged with, are now held to what the chain did. After each
+sized run `apex armed-eval` writes the lane's calibration,
+`var/apex/armed-sized-calibration.json` (`armed.sized.calibration.file`);
+`apex canary` reads it at boot, and its sized worker every minute
+(`crates/apex-runtime/src/armed/calibration.rs`).
+
+- **What it counts**, by tier group and the UTC day of the arm. The ordinary
+  tiers, 1 and 2, share the lane's first senders and are one group
+  (`ordinary`); each spike tier is its own (`tiers[k]`, which is
+  `armed.sized.tiers[k]`).
+  - *Judged*: every fire as the evaluator judged the arm's own bid. A win
+    lands in the next flashblock with the mirror trading there; a `NoTrade`
+    or a revert lands in the trigger's own.
+  - *Live*: every fire of an arm the worker sent, and every landing of one. A
+    win is a landing that traded (`Traded`, `Capped`, `Truncated`). A send is
+    matched to its arm by id, pools, time and block range: arm ids restart
+    at each boot.
+  - Each fire's `p_win`, floored at `P_WIN_FLOOR`: what the model predicted.
+- **The gate** reads the live counts over `days` UTC days (default 14). It
+  puts one-sided 90% Clopper–Pearson bounds on the realised win rate and
+  holds them against half the mean predicted:
+
+  | gate | when | senders |
+  |---|---|---|
+  | `no_evidence` | no live fire yet | 1 |
+  | `hold` | the bounds straddle half the predicted | 1 |
+  | `grow` | the lower bound is at least half | as configured |
+  | `stop` | the upper bound is under half | none |
+
+  A file older than `max_age_s` (default 3600, which means the evaluator has
+  stopped) allows one sender at most. No file, one that does not read, or one
+  whose live evidence is another ledger's allows one. A sender past what its
+  group allows skips the arm (reason `calibration` in the live ledger). The
+  journal says when a group's allowance changes:
+  `the calibration holds this tier group to these senders`,
+  `… allows this tier group every sender it is given`, and, as a warning,
+  `… stops this tier group`.
+- **How long it takes.** At a realised rate equal to the predicted, a group
+  grows after about four live wins: 35 fires at a predicted 0.1, 70 at 0.05,
+  175 at 0.02. With no win at all, it stops after 45 fires at 0.1, 91 at 0.05
+  and 230 at 0.02. Winning a quarter as often as predicted, it stops after
+  about 132 fires at 0.1. Until then a group sends from one sender. The gate
+  measures; it does not make the lane profitable.
+- **The boot** refuses a live sized lane that gives a group more than one
+  sender before its evidence has earned them. A group has earned them when
+  its gate reads `grow`, or did in the evidence still in the window. The
+  refusal names the group:
+  ``armed.sized.tiers[0] is given 3 senders, and its realised evidence allows it one: it has no live fire yet. Send from one until `apex armed-eval --calibration` shows it grown (P0-5)``.
+  A stopped group does not refuse the boot. The rest of the process keeps
+  running: R39's lane, the other groups, and the arms the evaluator goes on
+  judging. The worker holds the stopped group to no sender from its first
+  send. The boot logs each group's evidence:
+  `the sized lane's calibration at boot`.
+- **A funded pilot's bootstrap** (`armed.sized.calibration.bootstrap_fires`,
+  default 0, at most 1000). A group whose gate reads `no_evidence` or `hold`
+  on fewer live fires than this sends from every sender it is configured,
+  and the boot does not refuse it. Both the boot's check and the worker's
+  read it. `stop` still stops a group inside the bootstrap, and a stale
+  file still holds it to one sender. A missing or other-ledger file at the
+  worker also still means one. Past the bootstrap, the gate above decides.
+  Why: one sender a group, at spike tiers' few fires, leaves most of a funded
+  tranche idle for weeks. Set it with `reserve: worst_case`, so the day's
+  budget holds every pending arm's whole gas limit. 30 is the rates' own
+  `MIN_RATE_FIRES`.
+- **The rates the engine charges** are, for each group:
+  - with 30 live fires behind them, its live `NoTrade` and revert rates per
+    fire;
+  - else, with 30 judged fires, the judged rates;
+  - else `p_no_trade_ppm` and `p_revert_ppm`.
+
+  The engine reads them at boot
+  (`the sized lane charges the rates its calibration measured`), so the daily
+  restart picks up new ones. They are per fire, not per landing, because the
+  engine charges them on the chance of a fire. A lost contest seldom lands: the
+  rival's backrun moves the price back and the predicates fail. A rate over
+  landings would overcharge every fire.
+- **Reading it**: `ops/host/remote.sh calibration`, or on the host
+  `/opt/apex/bin/apex armed-eval --calibration` (`--file PATH` for another
+  file).
+  - `groups[]`: each group's `live` and `judged` evidence (`fires`, `wins`,
+    `realised`, `lower`, `upper`, `predicted`), its `gate` and
+    `allowed_senders` (null means as configured), the rates with
+    `rates_from` (`live`, `judged` or `prior`), and what its landings netted.
+  - `sender_days[]`: each sender's UTC day of landings, what they netted after
+    gas, and the worst cases counted spent at nonces of unknown outcome. This
+    is the realised P&L, sender by sender.
+  - `gas_fit[]`: by plan, venues and outcome, the gas used over the gas the
+    model priced (median, p10 and p90 of the newest 256). The pairs come from
+    simulations that did what the mirror did, and from receipts. A median far
+    from 1 is the model's error on that route: correct
+    `crates/apex-runtime/src/live/gas.rs` by hand, since nothing adjusts it.
+- **Going live** (§5c's flip; next, plan step 13 in §6h): live needs
+  `armed.sized.calibration`. Each group sends from one sender until its gate
+  reads `grow`. In the shipped canary's lane that means `max_senders: 1` and
+  `tiers[0].senders: 1`. Once `apex armed-eval --calibration` shows the group
+  `grow`, raise its senders and restart.
+- **The ledger.** The evaluator reads the live sends from the shadow
+  configuration's `calibration.live_ledger`. The shipped value,
+  `var/armed/armed-live-sized.jsonl`, is the file the canary's sized worker
+  writes while both lanes send. With the sized lane live alone (plan step
+  13, §6h), its worker writes `armed.live.ledger`
+  (`var/armed/armed-live.jsonl`) instead. In that same change, set the shadow
+  configuration's `live_ledger: var/armed/armed-live.jsonl`. If you don't,
+  the boot and the worker take the file as no evidence and log
+  `the calibration's evidence is another ledger's sends`. Every group then
+  sends from one sender and never grows. The records do not say which lane
+  sent them, so the evaluator cannot pick the ledger for itself. Pointing it
+  at `armed-live.jsonl` while R39 sends there could count R39's sends as the
+  sized lane's.
+- **Keep the evaluator running.** It rewrites the file every run, with or
+  without new arms. A stopped timer makes the file stale within the hour,
+  and every group then sends from one sender at most. The live ledger
+  compacts; the evaluator also reads its newest archive while that is under
+  a day old. An evaluator more than a day behind loses the sends a compaction
+  dropped, and their arms count as never sent.
+- **Reset** after changing the tiers. Evidence is kept by the group's index,
+  not by the tier's terms:
+
+```
+# systemctl stop apex-armed-eval.timer; while systemctl is-active -q apex-armed-eval.service; do sleep 5; done
+# rm /opt/apex/var/apex/armed-sized-calibration.json
+# systemctl start apex-armed-eval.timer
+```
+
+  Every group then starts again from one sender. The canary picks up the
+  gate within a minute, and the rates at its next restart.
+- **A stopped group** sends again from one sender once enough of its stop
+  has aged out of the window. Deleting the file after a fix makes it send
+  again at once.
+
+### h. P0-6: a floor on the trigger pool's liquidity (measured first)
+
+A sized arm's trigger predicate holds the trigger pool to its price alone
+(`predicate::trigger`). Base's LPs mint and burn around swaps: 7 to 13% of
+the applied swaps (README §9). The executor sizes at execution, so a fire on
+a trigger pool thinner than the one the arm was priced on trades less. It
+may also exit early (`NoTrade`) and pay its gas at the full bid. A floor
+makes the arm wait until the trigger pool holds at least a share of the
+liquidity the engine priced the threshold with. It also removes fires, so it
+is measured in shadow before anything enforces it.
+
+- **What each arm records.** Each sized arm's ledger line carries
+  `trigger_liquidity`: the trigger pool's in-range liquidity word (`address`,
+  `slot`), `threshold` (what the engine priced the threshold with) and
+  `floor_bps` (the floor enforced, if any). A reserves trigger has none,
+  because its predicates bound both reserves already. Neither do R39's
+  fixed-size arms.
+- **What the evaluator measures.** For each sized fire, `apex armed-eval`
+  rebuilds the word at the fire the way it rebuilds the predicates' words.
+  It then checks six floors: 50, 75, 90, 95, 98 and 100% of the threshold's
+  liquidity (`TRIGGER_FLOORS_BPS`). For each floor the fire falls under, it
+  finds where the arm would have fired instead: the first later transaction
+  in the window after which every predicate and the floor held, past the
+  rival if need be. It quotes that refire as the executor would size it
+  there, and nets it at the arm's own bid as if it landed. The verdict
+  carries all of this as `trigger_floor`.
+- **The summary.** `apex armed-eval --summary` reports
+  `sized.trigger_floor` by tier group (`ordinary`, `tiers[k]`), then by
+  floor in bps:
+
+  | field | meaning |
+  |---|---|
+  | `fires` | unshadowed fires with the word rebuilt |
+  | `removed` | fires under the floor |
+  | `removed_no_trades` | removed fires whose own bid landed and that would have exited early: the `NoTrade`s the floor prevents |
+  | `removed_trades` | removed fires whose own bid landed and that would have traded: the wins it gives up |
+  | `removed_net_usd_optimistic`, `_pessimistic` | what the removed fires netted where they landed. The floor gives this up; a negative value is what it saves |
+  | `refires`, `refire_net_usd_bound` | removed fires that fire again later, and what those refires would net were every one to land. This is an upper bound: their landing is not judged |
+
+  On the host, `ops/host/remote.sh armed-sized` prints it as
+  `sized_trigger_floor`.
+- **Choosing a floor.** A floor pays where both `removed_net_usd_*` are
+  negative: it prevents more `NoTrade` cost than it gives up in trades. Add
+  `refire_net_usd_bound` when it is negative, because those refires would
+  cost that much too. When it is positive, the refires can win back at most
+  that much. Wait for at least 30 removed fires that landed
+  (`removed_no_trades` + `removed_trades`), so that one fire does not decide
+  it. Then take the floor that saves the most, not the highest one that
+  pays: a higher floor removes every fire a lower one does, and the trades
+  in between can make it worse. The key holds the whole lane to one floor,
+  so judge it on the groups that send, summed: the shipped lane is
+  `tiers[0]` alone. The evaluator cannot see the fires that an enforced
+  floor removes, so once a floor is enforced, only the floors above it are
+  still measured.
+- **Enforcing it.** Set `armed.sized.trigger_liquidity_floor_bps: <bps>`
+  (1 to 10000) in `ops/canary.base.yaml`, the process that builds the arms.
+  Set the same value in `ops/shadow.base.yaml` to keep the two configs
+  alike. Then restart. Each new arm then carries the floor as a storage
+  predicate on the trigger pool's liquidity word (low 128 bits, `>=`), and
+  its line carries `floor_bps`. Neither shipped config sets the key: no floor
+  is enforced until the sweep has chosen one.
+- **A renewal keeps its floor.** The engine renews an arm whose tier, step,
+  other-pool edges and bid are unchanged, and the renewal keeps the arm's
+  predicates. A burn that leaves those four unchanged therefore holds an
+  enforced arm back until the pool's liquidity recovers or the arm is
+  rebuilt. The sweep measures this same behaviour, because the measured
+  arms renew the same way. The engine's expected net does not model the
+  floor. The `NoTrade` rates that P0-5 measures (§5g) take it in as the
+  live fires come.
+
+### i. P0-3: nothing under the validity pool's floor
+
+The audit of 2026-12-01 (P0-3) found the floor applied only in the
+evaluator: the live worker still sent bids the full pool evicts unseen,
+and each held its sender for its window. Since 2026-12-06 one key,
+`armed.validity_floor_wei_per_gas` (it was `eval_validity_floor_wei_per_gas`,
+which is still read), holds all three places to it:
+
+- **The evaluator** judges a bid under it as never landing, as R54 did.
+- **Both engines** lift a bid under it to it. R39's band then narrows to
+  where the floor's tip still pays at both edges. A sized point's threshold
+  moves out to where it still pays at the band's adverse edge. Where nothing
+  pays, nothing is armed. A lifted arm records `bid_model:
+  "validity_floor"`. The spike tiers are anchored on the ordinary points at
+  the rules' own bids, so a floor that moves or removes an ordinary point
+  moves no spike arm. A cap under the floor arms nothing, and the boot says
+  so for each such tier.
+- **The live worker** skips as `floor` any arm whose priority, after its
+  lane's cap, is still under the floor: an arm made before the floor rose,
+  or a cap under it.
+
+Both shipped configs set 0.2 gwei, the floor of 11-20..21. **R39 changes
+with it.** Its measured winners bid 1-80 Mwei a gas, so most of its arms
+now go unarmed, and the rest bid the floor on the gaps whose net pays it.
+Before, those arms were sent, evicted unseen, and held their senders.
+Expect R39's `arms` to fall, and the live ledger's `skipped` count with
+reason `floor` to stay near zero: the engines lift first. A run of `floor`
+skips means an arm made under a lower floor or a cap under it.
+
+**Measuring the floor.** The floor moves with the pool's load, so read
+it daily, from the sends that met "txpool is full", not once:
+
+```
+apex armed-eval --floor                      # both live ledgers
+apex armed-eval --floor --ledger PATH ...    # others
+```
+
+For each ledger and UTC day it prints the sends answered, those refused
+as full, the highest tip refused as full, the lowest tip accepted, and
+the floor: one wei over the highest refused. A day with no full answer
+has no floor; it only says the pool was not full at the tips sent.
+Raise the key when the floor rises past it; a bid under the real floor
+is evicted whatever the key says. Lower it only after a week of days
+whose floors all sit under the new value. An answer whose send was
+compacted out of the ledger is not counted.
+
+**Not yet built.** Freeing a sender whose arm was evicted waits on the
+probe's cases 7 and 8 (§1d), which have not been run.
+
+### j. P1-4: one send rate for both lanes
+
+The audit of 2026-12-01 (P1-4) asks for a send-rate limit before any
+sender count past 16. On 2026-11-02..03 the sequencer answered 1,038 of
+R39's 179,921 sends with `http 429 Too Many Requests`. In the second before
+a 429 there were a median 13 sends, against 3 in an ordinary second (R40.1's
+spec, "Facts"). Before P1-4 a 429 was a refusal, and its arm went unsent
+for its whole window.
+
+One key, `armed.live.send_rate_per_s`, holds both lanes together to at
+most that many sends in any second: both send from one host to one
+sequencer. 0, the default, is no limit, as before.
+`armed.sized.send_rate_per_s`, R40.1's place for it, takes only 0, and its
+refusal names this key. Set, the limit works like this:
+
+- **A send over the rate waits; it is not dropped.** Its slot is held, a
+  spike tier's ahead of the rest and otherwise in the order held. It goes
+  on the next head or batch the rate has room for (heads come every
+  200 ms), checked again as its arm then stands: its window, its calldata,
+  the newest base fee.
+- **Some held arms never go.** An arm whose window runs out while held, or
+  that another arm replaces on its slot, is skipped as `rate`.
+- **A 429 holds every send, both lanes, for a second**, and puts the refused
+  send back in line. With the key unset a 429 is a refusal, as before.
+- **The second slides.** No 1,000 ms ever holds more than the rate. A
+  bucket refilling at the rate would let twice the rate through in one
+  second.
+
+The report's `armed.live` adds:
+
+- `send_rate_per_s`;
+- `held`, the sends the rate has held since boot;
+- `held_now`;
+- `rate_refused`, the 429s held and sent again.
+
+`skipped.rate` counts the arms that never went.
+
+**The senders' windows are spread.** Both engines once ended every arm of
+a pass in one block, a window (50 blocks) later, and renewed them together
+for as long as they ran: R39's 16 in the same second every 10 s. At 10 a
+second, 6 of the 16 would have waited about a second of each window,
+about 4% of the lane's armed time, more than the 0.6-1.0% of sends the
+429s cost. So each sender's window now ends on its own phase: slot k of n
+on the block 50k/n past a multiple of 50.
+
+- **On its phase**, a sender renews at its window's end for a whole
+  window, as before.
+- **Off it** (a new arm on a sender that sat idle, a pass after a stall)
+  the window is cut back to the phase, never lengthened, so no
+  transaction outlasts the sequencer's 15 s validity window.
+- **In any second**, at most 2 of R39's 16 renew, at most 7 of 64 sized
+  senders, and at most 9 of both lanes together.
+
+The shipped canary sets 10. The limit holds back only what bursts remain:
+the first pass after a boot arms every sender at once, and so does the
+first pass after a stall. Expect `held` to rise by a few at each boot and
+`skipped.rate` to stay near zero. A steady climb in `held` means
+something sends in bursts again. A short window is renewed early, so a
+boot also adds about one renewal a sender.
+
+### k. 2026-12-06: `LeanExecutor4` in shadow, the probe, four revokes (the operator)
+
+The operator asked for these on 2026-12-06. The session that prepared them
+had no route to the host (its AWS credentials were refused) and holds no
+owner key, so every step below is the operator's. What it checked on Base
+that day:
+- **The shipped configs** name `LeanExecutor4` at the placeholder
+  `0x…0e3e04` with `runtime_code` (§5f). The code is `forge inspect`'s,
+  23,293 bytes, keccak
+  `0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6`.
+  - It has no immutables, so the inspected code is the code a deploy runs.
+  - Its storage layout is `LeanExecutor2`'s and `LeanExecutor3`'s: `owner`,
+    `executors` at slot 1, `profitRecipient` at slot 2. The evaluator's
+    pre-deploy override (`armed::run::simulate_request`) therefore makes
+    the trader an executor of the simulated code, as it did for theirs.
+- **Capital.** The eight spike senders (`armed24.keys` 16–23) held 0 ETH at
+  nonce 0: §6h's step 4 was never done. R39's 16 held 0.0012–0.0019 ETH
+  each, 0.0277 ETH in all, at nonces 29–76. The owner held 0.0018 ETH,
+  0.0042 WETH and 6.82 USDC.
+- **Two more unused executors.** The owner's nonces 113 and 114 (11-29,
+  05:28 and 05:29 UTC), four and five minutes after the deploy of §6h step 1
+  (block time 05:24 UTC), deployed two
+  more copies of the same `LeanExecutor3`: `0xcadF8A78E87786a4720019B8D6381c56B0eF63D2`
+  and `0x3182308084940C49Bc459f683E7c75300e33b958`. Each holds nothing, and
+  on each the trader is an executor, as on §3a's two.
+
+**2026-12-07: the owner deployed `LeanExecutor4`** (§5f:
+`0x874CfdbE5487051AA37c260b3b5540BA7928f8b2`, nonce 116, block 67,099,575),
+before the host had run its shadow. The revision that names it carries its
+address with no `runtime_code`, so steps 1 and 2 shrink:
+- `ops/host/deploy.sh` packages no `LeanExecutor4.runtime.hex`;
+- step 2 has no `install` of it;
+- the boot checks the chain's code, and "not the configured code" then
+  means the chain's code is not `code_hash`.
+
+Package that revision or a later one, not 18fc242 or ac7ebf6. The other
+steps stand.
+
+In this order:
+
+1. **Package and ship** (the operator's machine, README §7), from a clean
+   checkout of the revision:
+
+   ```
+   $ ops/host/ship.sh --dry-run <rev>   # deploy.sh, the S3 keys and the host's script; nothing is sent
+   $ ops/host/ship.sh <rev>             # step 2 on the host; restarts apex-canary only; prints the rollback
+   ```
+
+   `deploy.sh` runs first. For a revision that still carries `runtime_code`,
+   it packages `dist/LeanExecutor4.runtime.hex`, and refuses unless that
+   file's keccak is the hash above. A working tree with other `.sol` files
+   can compile to other code under via_ir (§3a): if it refuses there, run it
+   from a clean clone.
+2. **Install, with no archive** (the host). `ship.sh` does this step and
+   never archives. It installs the binary, `REVISION`, `ops/`, `scripts/` and
+   any `LeanExecutor4.runtime.hex` in the package, restarts the canary, and
+   prints the grep below from the restart on. By hand, after README §2's
+   transfer (the `LeanExecutor4.runtime.hex` line only for a revision that
+   still carries `runtime_code`; leave it out from 2026-12-07's on):
+
+   ```
+   # tar -xzmf /root/dist/apex-*.tar.gz -C /opt && chown -R apex:apex /opt/apex && chown root:root /opt/apex/bin
+   # sudo -u apex -H bash -c 'cd /opt/apex && ~/.cargo/bin/cargo build -j 4 --release --locked -p apex-runtime --bin apex'
+   # install -o root -g root -m 0755 /opt/apex/target/release/apex /opt/apex/bin/apex
+   # install -o root -g root -m 0644 /root/dist/REVISION /opt/apex/REVISION
+   # install -o apex -g apex -m 0644 /root/dist/LeanExecutor4.runtime.hex /opt/apex/var/armed/LeanExecutor4.runtime.hex
+   # systemctl restart apex-canary
+   # journalctl -u apex-canary --no-pager --since -5min | grep -E "sized lane arms beside|not the configured code|armed-live sends|ERROR"
+   ```
+
+   - Expect "the sized lane arms beside R39's" with `plan=4` and
+     `mode=Shadow`.
+   - R39 stays live on `LeanExecutor2`. The sized lane records plan 4 arms
+     and sends nothing.
+   - "not the configured code" means the file is missing or is another
+     build's; from 2026-12-07's revision on, that the chain's code at the
+     address is not `code_hash`. The sized lane then arms nothing, and R39
+     is untouched.
+   - A wrong boot: `ship.sh --rollback <short>`, the line `ship.sh` printed,
+     puts back the previous binary, `REVISION`, `ops/`, `scripts/` and
+     runtime hex, and restarts the canary.
+   - Do not archive `var/apex` here. An archive would:
+     - leave the contest sample unfit for four days (§4);
+     - put the census on block offsets for a day;
+     - clear the reactive canary's stop file (README §7).
+3. **The probe** (§1d), on a sender no ledger has seen.
+   - R39 has sent from all 16 of `armed.keys`; sender 15 was at nonce 76.
+     The probe refuses all of them.
+   - Use `armed24.keys` 23, the last of `armed-spike.keys`, which no tranche
+     uses.
+
+   a. The operator first checks that `ops/armed-senders-le3.json`'s
+      `senders[23]` is `0xa7F06256C5Dd09A61a4Ee55F364bc518347C9838`.
+      Then the owner funds it. The probe's sends need 25,000 gas at about
+      1 gwei, so 0.0002 ETH is ample:
+
+   ```
+   $ cast send 0xa7F06256C5Dd09A61a4Ee55F364bc518347C9838 --value 0.0002ether --rpc-url https://mainnet.base.org --interactive
+   ```
+
+   b. The host makes a copy of the canary's config for the probe alone, with
+      R39's lane in shadow (the probe refuses a live one) and the 24-key
+      file, then runs the probe:
+
+   ```
+   # sed -e 's/^  mode: live$/  mode: shadow/' -e 's#keys_file: var/armed/armed.keys #keys_file: var/armed/armed24.keys #' /opt/apex/ops/canary.base.yaml > /root/probe.yaml
+   # grep -nE "^  mode:|keys_file:" /root/probe.yaml
+   # bash -c 'set -a; . /etc/apex/shadow.env; set +a; cd /opt/apex && bin/apex validity-probe --config /root/probe.yaml --sender 23'
+   ```
+
+   - The `grep` shows `mode: shadow` and `armed24.keys`.
+   - The running canary keeps its own file, and R39 keeps sending from its
+     16.
+   - The probe still refuses a sender R39's ledger knows.
+   - The live boot compares nonces only for the senders its ledger names
+     (`armed::live`'s `begin`). When the sized lane goes live, sender 23
+     starts from where the probe left it.
+   - A pass is nine lines, each `"pass": true`, and exit 0. Case 9 is
+     P0-1c's guard: `executor4` stays out of live until it passes.
+4. **Revoke the trader on the four unused copies** (the owner): §3a's two
+   and the two above.
+   - Dry runs on 2026-12-06: from the owner each returned `0x` at 29,278
+     gas, and from the trader each reverted `NotOwner()`.
+
+   ```
+   $ T=0xCB436Ba3acb945b3fc8EE6345857262584356595
+   $ for A in 0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6 0x3F594BafD57aBc31F3db084713867bEb86d751Ed 0xcadF8A78E87786a4720019B8D6381c56B0eF63D2 0x3182308084940C49Bc459f683E7c75300e33b958; do cast send $A "setExecutor(address,bool)" $T false --rpc-url https://mainnet.base.org --interactive; done
+   $ for A in 0x29b92ef48A001a76b2E649Fe309356ABD8bf66f6 0x3F594BafD57aBc31F3db084713867bEb86d751Ed 0xcadF8A78E87786a4720019B8D6381c56B0eF63D2 0x3182308084940C49Bc459f683E7c75300e33b958; do cast call $A "executors(address)(bool)" $T --rpc-url https://mainnet.base.org; done
+   ```
+
+   - The second loop prints `false` four times.
+   - Keep the trader on `LeanExecutor2` (`0x443A…`) and on `LeanExecutor3`
+     (`0x840E…`). The evaluator simulates every fire on them from the
+     trader's address. Revoked there, every simulation would revert.
+5. **A day later, read the shadow.** `ops/host/remote.sh armed-sized`: the
+   sized lane's fires against `LeanExecutor4`'s code. `simulated` must equal
+   `sim_agreed`. Then add the census's triangles (§9b step 2) and measure
+   other start tokens by hand (§10b step 1), one change at a time: the
+   canary also carries R39's live lane.
+6. **Going live on `LeanExecutor4` is its own decision.** It needs:
+   - the owner's deploy (§5f): done 2026-12-07;
+   - `setExecutors` for the lane's senders;
+   - a funded tranche (none on 2026-12-06);
+   - the config's address and printed hash, with `runtime_code` gone: done
+     2026-12-07;
+   - then the lane's switch (§6h step 5).
 
 ## 6. R43: spike tiers on the sized lane
 
@@ -958,7 +1607,8 @@ fallback.
   is charged its route's `NoTrade` gas, not the trade's whole
   `gas_expected`. Each venue pair's gas is in `live::gas::SIZED.read`.
 - Every bid judged (`per_f`, `own`, `alt`, `base`) under
-  `armed.eval_validity_floor_wei_per_gas` lands nowhere: Base's validity
+  `armed.validity_floor_wei_per_gas` (P0-3's name for R54's
+  `eval_validity_floor_wei_per_gas`, §5i) lands nowhere: Base's validity
   pool is full and evicts the lowest bid first, unseen. The exception is a
   fire whose rival was our own landed send.
 - `ops/shadow.base.yaml` sets the floor to 0.2 gwei, the floor measured on
@@ -1089,25 +1739,31 @@ tranche of three. R39 is retired: its 16 senders move to the sized lane.
 In order, the owner (each `forge script` first as a dry run, then with
 `--broadcast --interactive`; the owner wallet needs about 1 ETH first):
 
-1. Deploy, from a clean build of the script alone:
+1. Deploy, from a clean build of the script alone, at the owner's nonce read
+   once beforehand: type the number `cast nonce` prints for `<N>` (§3a's "One
+   copy" has why, and what a refusal means):
    ```
+   cast nonce 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 --rpc-url https://mainnet.base.org
    forge clean && forge build script/DeployLeanExecutor3.s.sol
-   forge script script/DeployLeanExecutor3.s.sol --sig "run(address,address)" \
-     0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 \
+   forge script script/DeployLeanExecutor3.s.sol --sig "run(address,address,uint64)" \
+     0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3 0xCB436Ba3acb945b3fc8EE6345857262584356595 <N> \
      --rpc-url https://mainnet.base.org --sender 0x69D54e5fC0b9325D7250f0D0A11690327A3dd8A3
    ```
    It must print the code hash `0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995`,
-   the shipped `code_hash`. The dry run of 2026-11-29 deployed to
-   `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847` (the owner's next nonce);
-   both sender files name that address, and are corrected first if the
-   broadcast prints another. Like every real sender list they are the
-   operator's working tree's, not git's (`ops/armed-senders.example.json`
-   and `-tranche.example.json` have their shape).
+   the shipped `code_hash`. The dry run prints the address the broadcast
+   lands at, `<N>`'s; both sender files are set to it first. Like every real
+   sender list they are the operator's working tree's, not git's
+   (`ops/armed-senders.example.json` and `-tranche.example.json` have their
+   shape). Once the broadcast is mined, the same command refuses and sends
+   nothing.
    **Done 2026-11-29 05:23 UTC:** `0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847`,
    tx `0x8957ed259e52c7362eda30dc0f05bc68dedb148088cecd2ca93a3d523ea8b96d`,
    block 63,697,396 (nonce 112, 0.000025 ETH). On chain its runtime hashes to
    the code hash above, `owner` and `profitRecipient` are the owner, and the
-   trader `0xCB43…6595` is an executor.
+   trader `0xCB43…6595` is an executor. That was before the nonce check, with
+   `--sig "run(address,address)"`: two more broadcasts of the same creation
+   code, at 05:28 and 05:29 UTC, deployed the unused copies at nonces 113 and
+   114 (§5k).
 2. The host's config takes the address, with `runtime_code` gone (a deploy of
    that revision): the shadow then judges the chain's code. R62 is that
    revision; `ops/host/deploy.sh` then packages no `LeanExecutor3.runtime.hex`.
@@ -1120,6 +1776,10 @@ In order, the owner (each `forge script` first as a dry run, then with
 5. Going live is plan step 13, its own yes: `armed.mode: shadow` (R39 off),
    `armed.sized.mode: live`, a key file of exactly the three funded keys (the
    first three of `armed-spike.keys`), the kill file removed, and a restart.
+   P0-5 (§5g): the lane then sends from one sender (`max_senders: 1`,
+   `tiers[0].senders: 1`) until its evidence grows it, and
+   `ops/shadow.base.yaml`'s `armed.sized.calibration.live_ledger` becomes
+   `var/armed/armed-live.jsonl`, the ledger a sized lane live alone writes.
 
 Rollback: `armed.sized.mode: shadow` and a restart; the owner can revoke any
 sender with `setExecutors(..., false)` or trip the circuit.
@@ -1187,3 +1847,370 @@ nothing, and the next census drops its routes. If the tax module's
 parameters are ever set, the boot refuses the venue's pools by itself; what
 it cannot see is a parameter set between boots, so a "mev tax" refusal at a
 restart is the cue to leave the venue off until the book prices the tax.
+
+## 8. P1-1: the census at 500 routes
+
+The audit of 2026-12-01 (P1-1) asks for 500 census routes, not 50. The
+census's routes are all that both armed lanes arm, so this is the
+coverage it ranks first. R23 said where that value is (2026-10-08): "in
+Uniswap v4 and Aerodrome v2, and in pools on our own venues that the shadow
+does not hold". The code is ready. The step waits for the own node.
+
+### a. What is ready (2026-12-06)
+
+- **Both engines keep up at 500 routes.** `tests/armed_capacity_bench.rs`
+  measures 500 routes over 222 pools, 1,000 slots, three threads a lane.
+  - Ten swapped pools (136 stale slots) are repriced in about 50 ms, in
+    each lane.
+  - On Base the same day, the 222 busiest pools swapped 3.7 to a block on
+    average (p90 8, at most 40, in 1,200 blocks over five hours).
+  - A block in which 30 or more of them move leaves R39 a pass behind. Its
+    arms already out keep their predicates.
+  - The measurement ran on a 2.3 GHz four-core Xeon, not the host.
+- **The engines find a route by key**, not by scanning the routes for
+  every candidate of every pass.
+- **The census passes over a route the runtime would not load.** A route
+  through a v4 pool the runtime refuses gives its place to the next. The
+  runtime refuses a v4 pool that is missing from the v4 inventory, or that
+  has any of these:
+  - native ETH as `currency1`, or native ETH against WETH;
+  - a dynamic fee;
+  - a hook that returns a delta;
+  - a hook not in `ops/v4-hooks.base.json`.
+- **The census prints two lines, and `targets.json` keeps them** as
+  `skipped` and `eligible`:
+
+  ```
+  P1-1: <n> routes the runtime would not load passed over ($<usd>): {'<reason>': <n>, ...}
+  P1-1: <n> routes hold $<usd> of the $<usd> the census found on <n> eligible routes (<share>)
+  ```
+
+  A pool of our other venues that the inventories lack is not passed
+  over: `target_pools.py` still reads its record after the census.
+
+### b. Why it waits for the own node
+
+- More routes are more pools in the book.
+  - The audit counts about 100 pools today: the WETH pairs over $50k.
+  - 500 routes add their pools under the floor and their USDC pairs. That
+    is an estimated 200 to 400 more; the boot line below gives the count.
+- Every pool is read through `rpc.http[0]`, at boot and at each 30-minute
+  full reload.
+- Today that is BlockPI, which ran out of units on 2026-11-08 and returned
+  503 from 2026-11-26 (the audit, §1 item 5). Tripling the book there
+  invites a third outage.
+- So the own node goes first, as `rpc.http[0]` and `rpc.ws[0]` (the audit's
+  P0-4), with BlockPI and publicnode behind it.
+
+### c. The step (the host, once the node is first)
+
+1. **Read the share at 50 first:**
+   `journalctl -u apex-targets --since -2d | grep P1-1`. If 50 routes
+   already hold nearly all the eligible value, 500 buys little: stop there
+   and say so.
+2. **Install this revision's unit**, which passes `--data` and `--v4-hooks`.
+   Raise `--top` in steps of a day each: 150, then 300, then 500.
+
+   ```
+   # install -m 0644 /opt/apex/ops/host/apex-targets.service /etc/systemd/system/
+   # sed -i 's/ --top 50 / --top 150 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+   Each step's first run reads each new route's cheap winners (40 a day,
+   seven days back) over the public endpoints (R41.2). For 50 routes that
+   backfill took about 20 minutes. Ten times the routes may take hours,
+   against the unit's 6-hour `TimeoutStartSec`, which is why the steps are
+   small. Watch the run's length in `systemctl status apex-targets`.
+3. **Check, after each step's restart of the canary:**
+   - the boot line `the census's targets read`: its `routes`, its `pools`,
+     and `missing` at 0 (`target_pools.py` read every pool the inventories
+     lacked);
+   - the boot line `the arming engine arms the targeted routes' cycles`:
+     its `cycles` near `routes`. A route whose pools did not load, or whose
+     token does not move exactly, does not arm;
+   - the status line `armed pass` (README §9): the share priced at the book
+     as it stood stays high, and "left waiting a pass" stays near zero
+     outside bursts. If it does not, the pass is saturated: go back a step.
+4. **Back out:** set `--top` to the step before, then
+   `systemctl daemon-reload && systemctl start apex-targets`. The run
+   restarts the canary.
+
+Once 500 has held for a day, commit `--top 500` in
+`ops/host/apex-targets.service`.
+
+### d. What P1-1 did not build, and why
+
+- **`min_depth_usd` of $10k for targeted pools: already the case.** A
+  targeted pool passes the depth floor and the fee cap (R36, R47). The
+  floor governs only the parked reactive lane.
+- **Dropping the WETH-pair requirement: nothing to drop for two hops.** A
+  two-hop cycle starts in WETH or USDC, so its pair holds one of them, and
+  USDC pairs load when targeted (R37). A pair with neither needs three
+  hops (P1-2, §9).
+- **v4 dynamic-fee pools: 0.2-0.3% of the priced volume. Not built.** The
+  basis is two half-hour samples of v4 `Swap` logs, 2026-12-06, priced
+  where the pool's key was known.
+- **More v4 hooks, admitted on evidence: not built.**
+  - Hooks that return deltas carried 2.0% and 68.3% of the priced volume
+    in the two samples. A delta changes the amounts by design, so "admit
+    once simulated swaps match the quote" never admits one. Each would need
+    its own model.
+  - Hooks without delta flags, off the allowlist: 0.0-0.2% of the priced
+    volume (0.9-3.2% of the swaps, most of them unpriced). Review one by
+    hand into `ops/v4-hooks.base.json` when the census's P1-1 line passes
+    over value as "hook not allowlisted".
+  - Caveats: about 17% of the v4 swaps were on pools whose key the samples
+    could not read. Volume is not arbitrage value.
+- **New venues (Uniswap v2, SushiSwap v3, PancakeSwap v2, the Aerodrome
+  forks): deferred.**
+  - R23 (2026-10-01..08, all bots, before Denim) valued Uniswap v2 at
+    +$3.1k a week, the factory `0x36077d39…` at +$2.6k, and `cl_ade6` at
+    +$2.0k. It names neither SushiSwap v3 nor PancakeSwap v2.
+  - Each venue needs an executor hop, a book reader, event decoding,
+    predicates, a census venue and a gas model. That is weeks of work for
+    a share of those sums.
+  - They come after 500 routes and three hops (P1-2).
+
+## 9. P1-2: three-hop routes
+
+The audit (P1-2) asks for triangles through the hubs, pruned by the census's
+value rather than by enumeration. Built so: the census names the triangles
+that traded, through any tokens, and the sized lane arms them on
+`LeanExecutor4`, whose plan 4 searches a route of three or four hops on chain
+(`LeanSizerN`, at most 24 evaluations and the spot). Nothing changes until
+the operator asks for triangles, and the lane is on `LeanExecutor4` (§5f).
+
+### a. What is built (2026-12-06)
+
+- **The race census records each arbitrage's trade order.** For three
+  legs or more, `route` holds the pools in the order they traded, taken
+  from the legs' token flows (a flash swap's callback can log them out of
+  order). A split, a pool traded twice, or a leg of more than one token
+  each way has none (`null`). Only days computed from this revision carry
+  it: a cached day is not recomputed.
+- **`arb_census.targets --triangles N` (default 0)** adds the N most
+  valuable three-hop routes beside the `--top` pairs, ranked by the same
+  trigger-block value under the pairs' rules: our venues and v4, WETH or
+  USDC as the start and only gain, offset 0, and P1-1's loadable pools. A
+  triangle never takes a pair's place. A day cached before trade order was
+  recorded ranks no triangle of its own. The file's `triangles` block
+  (`top`, `routes`, `usd`, `eligible`, `unordered_days`) and two lines say
+  so:
+
+  ```
+  P1-2: <n> of them three-hop, holding $<usd> of the $<usd> the census found on <n> eligible triangles
+  P1-2: <n> days cached before the census recorded trade order rank no triangle of their own: <days>
+  ```
+
+  The cheap winners' receipts (R41.2) and the trigger pools (R49) are read
+  for the selected triangles as for the pairs, and `--share-out` compares
+  our landed triangles with their market.
+- **The runtime builds a triangle only for `LeanExecutor4`.** With
+  `armed.sized.executor4` set, each three-pool target becomes a cycle,
+  ordered by its tokens (`frontier::build_routes`). The boot logs "the sized
+  lane arms the census's longer routes on LeanExecutor4" with `routes` and
+  `cycles`, and warns with `missing` for a route whose pools did not all
+  load or do not chain. Without `executor4` the file's triangles are
+  ignored; R39 arms pairs only, either way.
+- **How a triangle arms.** Any of its three pools can trigger it. Its arm
+  carries predicates on all three pools: the trigger's as a pair's, and each
+  other pool inside its adverse band. The spike tiers split the route's value
+  by the census's trigger pool, in trade order. The engine's gap statistics
+  key a triangle on its whole cycle.
+- **Its gas stays within what a pair's sender is funded for.** A
+  triangle's arm walks the most tick crossings (at most its tier's
+  `max_steps`) whose gas limit is under `N_HOP_LIMIT`, 2,266,250 gas: the
+  dearest plan 4 pair (two hooked Slipstream pools at 16 steps). §6h's
+  senders are funded for a 2,597,500-gas plan 3 arm at 125 gwei, so a
+  triangle never makes a funded sender skip as `balance`. The cost is the
+  steps:
+  - 3 on Slipstream with two hooked Slipstream pools;
+  - 6 on Uniswap v3, PancakeSwap v3 and Slipstream;
+  - 8 on three Aerodrome v2 pools.
+
+  A route with no step under the limit is not armed. A pair keeps its
+  tier's steps. The search's gas is modelled (`SEARCH4`,
+  `crates/apex-runtime/src/live/gas.rs`); Foundry holds its compute terms
+  above the search's measured gas on 71 fixture cases
+  (`test/lean/LeanSizerN.t.sol`). A NoTrade costs the three pools' reads and
+  one evaluation at the spot.
+- **The evaluator judges a triangle's fires** against `LeanExecutor4`'s
+  code, as a pair's. `apex armed-replay` sizes pairs only and says so for a
+  triangle.
+- **The ledgers name three pools.** A triangle's arm line lists three
+  `pools` and `venues`, and its live ledger records three `pools`. A binary
+  from before this revision cannot open a live ledger holding one. To back
+  triangles out, set `--triangles 0` and let the next census run restart the
+  canary, or remove `executor4`. Do not roll back past this revision once one
+  has been sent.
+
+### b. The steps (the host)
+
+1. **Wait for seven days with trade order.** Each daily run computes one new
+   day. Until all seven carry `route`, the triangles rank on fewer days than
+   the pairs, and the second P1-2 line names the rest.
+2. **Ask for triangles during `LeanExecutor4`'s shadow (§5f)**, so that one
+   shadow day judges them with the pairs. There is no shadow beside a live
+   lane: `apex-shadow` and `apex-canary` share the trader key, and starting
+   one stops the other.
+
+   ```
+   # sed -i 's/ --top \([0-9]*\) / --top \1 --triangles 20 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+3. **Read the day's `apex armed-eval`** for the triangles' arms: their
+   verdicts, and their fires against `LeanExecutor4`'s code. Keep them for
+   the lane's live switch only if they net positive after gas; otherwise
+   set `--triangles 0` first.
+4. **If the lane is already live on `LeanExecutor4`**, the census's
+   triangles go live with its next run. Start with `--triangles 5` and read
+   the next day's `apex armed-eval` and P0-5's calibration (§5g) before
+   raising it. The lane's daily budget, P0-5's gate on each tier group, and
+   the executor's profit check on chain bound what they can lose.
+
+### c. What to expect, and what P1-2 did not build
+
+- **The value is small and spiky.** From 10-18 to 10-26, before Denim, the
+  census found $26.5k of trigger-block three-hop WETH value with v4 in 9
+  days, 69% of it one $18.3k trade. On our venues alone, three hops or more,
+  it found $15.1k (`docs/superpowers/specs/2026-10-28-v4-usdc-armed-lane-design.md`).
+  That is every winner's take, before our share. Ours is likely hundreds of
+  dollars a day, not thousands (an estimate). The census's `triangles` block
+  will say what the market is after Denim.
+- **The steps truncate the search.** At 2 to 7 crossings over three pools, a
+  triangle whose best size crosses more is sized short. The executor still
+  checks its profit on chain.
+- **Four hops: not targeted.** A route of four hooked pools has no step
+  under the limit, and the census's six-to-eight-hop BTC routes are out of
+  reach anyway.
+- **Start tokens: WETH and USDC, unless P1-3 is asked for.** cbBTC, cbETH
+  and EURC take part as a triangle's middle tokens wherever the census found
+  value. A triangle that starts in one is P1-3's (§10): it takes a place in
+  `--other-starts`, not `--triangles`.
+
+## 10. P1-3: any start token
+
+The audit (P1-3) asks for routes that start in any token: with callback
+chaining the start token needs no lender, so take the profit in the token the
+cycle closes in and convert it off chain. Built so: `LeanExecutor4` borrows
+nothing (hop 0's pool pays first), so the census may name a route that starts
+in, and gains, any token, and the sized lane arms it on `LeanExecutor4`, paid
+in that token. Nothing is armed until the operator asks for such routes and
+the lane is on `LeanExecutor4` (§5f).
+
+### a. What is built (2026-12-06)
+
+- **`arb_census.targets --other-starts N` (default 0)** adds the N most
+  valuable routes that start in, and gain only, one token other than WETH
+  and USDC: pairs, and triangles when `--triangles` asks for them. They fill
+  a cut of their own: none takes a WETH or USDC route's place, and a
+  triangle in another token counts here, not against `--triangles`. The
+  other rules are the pairs': our venues and v4, offset 0, P1-1's loadable
+  pools, and a known start-in pool (a day cached before R37 names none: its
+  routes in other tokens are skipped, never guessed). The file's
+  `other_starts` block (`top`, `routes`, `usd`, `eligible`, and `by_token`:
+  each token's routes, value, and how many were selected) and these lines
+  say what the census found, the second for the ten most valuable tokens:
+
+  ```
+  P1-3: <n> of them start in another token, holding $<usd> of the $<usd> the census found on <n> eligible routes in <n> tokens
+  P1-3: <token>: $<usd> on <n> routes, <n> selected
+  ```
+
+  With `--other-starts 0` the census does not look at other tokens at all.
+  `--share-out` keys a route by its pools and its start token (before P1-3 a
+  WETH and a USDC route through the same pools were one row) and names the
+  start token of a row that is not WETH's.
+- **The runtime builds such a route only for `LeanExecutor4`.** With
+  `armed.sized.executor4` set, each one becomes a cycle through its pools
+  from its token (`frontier::build_routes`: the frontier enumerates no cycle
+  from one). The boot logs "the sized lane arms the census's routes in other
+  start tokens on LeanExecutor4" with `routes`, `cycles` and `tokens`; warns
+  with `missing` for a route whose pools did not all load or do not chain;
+  and warns, per token, "no loaded pool pairs this start token with WETH or
+  USDC: its routes are never priced". Without `executor4` they are ignored.
+  R39 and plan 3 never take one: their executors start in WETH and USDC
+  alone.
+- **Its price in wei is the book's.** Each pass the engine reads each such
+  token's rate, its units a wei, from the loaded pool pairing it with WETH,
+  or with USDC at the book's USDC rate, that the inventory holds deepest
+  (`depth_usd`, then the most liquidity in range): a concentrated pool's
+  price now, or a volatile Aerodrome pool's reserves. A route whose token has
+  no rate is not priced. The rate:
+  - converts what the plan's floor charges for gas, with 5% added
+    (`RATE_CUSHION_PERCENT`), as for USDC;
+  - converts the size caps: `max_size_wei`, and each tier's, at the rate, so
+    a route in cbBTC sizes up to the same value in ETH as a WETH route. The
+    live worker holds the plan to that cap at the arm's own rate, and sends
+    no arm in another token that carries none;
+  - values the bid's surplus, the evaluator's fires (`start_per_eth` on the
+    arm and the verdict) and a landing's `net_wei`, as decision 4 values
+    USDC's.
+- **Gas: the recipient's balance written from zero.** The recipient may
+  hold none of a new token, and converting its profit off chain may empty it
+  again, so a route in another token is priced 17,100 gas more
+  (`ZERO_SLOT_PREMIUM`), every time. The executor's floor measures the real
+  gas either way.
+- **A token that does not move exactly is never armed.** R37's transfer
+  check at boot leaves out the pools of a token with a fee on transfer, or a
+  failing transfer, start token or not.
+- **No plan 4 without a rate.** At rate 0 the executor charges its gas 1:1,
+  as wei; a plan from any start token but WETH that carries none is never
+  built.
+- **The profit stays in that token.** `LeanExecutor4` pays it to its
+  `profitRecipient` in the start token. The live report's `paid_by_start`
+  sums what landings paid in each such token, in its own units: what the
+  recipient holds until the operator converts it. Converting it is not
+  built: it is the operator's, off chain.
+
+### b. The steps (the host)
+
+1. **Measure, before anything is armed.** Once the day's `apex-targets` run
+   has cached every day, run the census once by hand to a file of its own:
+   the canary's targets and its book are untouched.
+
+   ```
+   # cd /opt/apex/scripts/data && runuser -u apex -- nice -n 19 python3 -m arb_census.targets --race /opt/apex/var/census --days 7 --top 50 --other-starts 50 --out /opt/apex/var/census/targets-p1-3.json --meta /opt/apex/var/census/meta.json --live-ledger /opt/apex/var/armed/armed-live.jsonl --data /opt/apex/data/base --v4-hooks /opt/apex/ops/v4-hooks.base.json
+   ```
+
+   Read the P1-3 lines against the pairs' value (`eligible`). This is every
+   winner's take on the trigger block, not ours.
+2. **Ask for them during `LeanExecutor4`'s shadow (§5f)**, and only if step
+   1 found value worth the risks below, so that one shadow day judges them
+   with the WETH and USDC routes:
+
+   ```
+   # sed -i 's/ --top \([0-9]*\) / --top \1 --other-starts 10 /' /etc/systemd/system/apex-targets.service
+   # systemctl daemon-reload && systemctl start apex-targets
+   ```
+
+   Each route adds its pools to the canary's book, read through the first
+   endpoint like P1-1's (§8b): keep N small until the own node is first.
+3. **Read the day's `apex armed-eval`** for their arms and fires, valued at
+   their arms' rates. Keep them for the live switch only if they net
+   positive after gas; otherwise set `--other-starts 0` first.
+4. **Live: convert the profit.** Read `paid_by_start` in the live report,
+   and convert what the recipient holds on a schedule of the operator's
+   choosing: until then it carries the token's price risk.
+
+### c. What to expect, and the risks
+
+- **The value is unmeasured here.** R37 left other tokens out with USDT's
+  gain value at $6.6k in 9 days before Denim
+  (`docs/superpowers/specs/2026-10-28-v4-usdc-armed-lane-design.md`), the
+  market's, before our share. The census's `other_starts` block (step 1) is
+  the first measurement after Denim. Expect it to be smaller than the WETH
+  and USDC routes', and concentrated in a few tokens.
+- **The rate is a price read off the book.** A pool's price can move between
+  the arm and the fire. Within the 5% cushion, the floor still covers the
+  gas; beyond it (a stale or manipulated rate pool), a landed trade can net
+  less in ETH than the floor meant. The deepest pool is chosen to make that
+  hard; a thin token's deepest pool may still be thin.
+- **The profit carries the token's price** until it is converted, and
+  converting costs a swap's fee and slippage. A small-cap token's profit can
+  lose more on the way out than the trade made. Prefer tokens with deep
+  pools against WETH or USDC.
+- **Each landing writes a fresh balance slot** when the recipient holds none
+  of the token: 17,100 gas more, priced in.

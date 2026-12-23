@@ -51,9 +51,10 @@ pub struct Arm {
     pub trigger_leg: u8,
     pub rung: u8,
     pub step: u32,
-    /// The cycle's two pools, in leg order, lowercase 0x.
-    pub pools: [String; 2],
-    pub venues: [String; 2],
+    /// The cycle's pools, in leg order, lowercase 0x: two, or P1-2's three
+    /// or four on a `LeanExecutor4` arm.
+    pub pools: Vec<String>,
+    pub venues: Vec<String>,
     pub predicates: Vec<Predicate>,
     /// Every watched word's value when armed: the evaluator's starting state.
     pub start_words: Vec<Word>,
@@ -87,8 +88,9 @@ pub struct Arm {
     /// Folded in by `merge_renewals`; never written with the arm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renewals: Vec<Renewal>,
-    /// R37: the cycle's start token when it is not WETH (USDC): its size,
-    /// mid, output, surplus and cost are in that token's units. Absent: WETH.
+    /// R37: the cycle's start token when it is not WETH (USDC; P1-3, on
+    /// `LeanExecutor4`, any other): its size, mid, output, surplus and cost
+    /// are in that token's units. Absent: WETH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<alloy_primitives::Address>,
     /// R37: the executor the arm was built for, and the only one it is sent
@@ -98,6 +100,9 @@ pub struct Arm {
     /// Decision 4 (2026-10-29): a USDC arm's rate, the book's USDC units a
     /// wei as `[num, den]` in decimal, which its costs were converted at and
     /// its landing is valued at. Absent for WETH, and before decision 4.
+    /// P1-3: another start token's, the same way: its units a wei, from the
+    /// pool pairing it with WETH or USDC that the book holds deepest
+    /// ([`super::threshold::start_rate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_per_eth: Option<[String; 2]>,
     /// R38: the rule the bid came from: `best_bid`, `best_share`, or
@@ -123,6 +128,29 @@ pub struct Arm {
     /// fixed-size arm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<SizedLine>,
+    /// P0-6: a sized arm's concentrated trigger: its liquidity word and what
+    /// the engine priced the threshold with, which a floor holds it to.
+    /// Absent for a reserves trigger, a fixed-size arm, and before P0-6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_liquidity: Option<TriggerLiquidity>,
+}
+
+/// P0-6: the trigger pool's in-range liquidity word, the liquidity the engine
+/// priced the arm's threshold with, and the floor its predicates hold the
+/// word to, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerLiquidity {
+    /// Whose storage the word is, lowercase 0x: the pool's, or PoolManager's
+    /// for a v4 pool.
+    pub address: String,
+    pub slot: String,
+    /// Decimal.
+    pub threshold: String,
+    /// `armed.sized.trigger_liquidity_floor_bps` when the arm was built: its
+    /// predicates hold the word to that share of `threshold`. Absent: the
+    /// floor is measured, not enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_bps: Option<u32>,
 }
 
 /// R40.1: a sized arm's plan terms, decimal strings for the amounts.
@@ -138,6 +166,29 @@ pub struct SizedLine {
     pub l1_bound: u64,
     pub min_net: u64,
     pub max_steps: u8,
+    /// P0-1: what a plan 4 (`LeanExecutor4`) arm carries beyond plan 3's
+    /// terms. Absent: a plan 3 arm, priced with [`crate::live::gas::SIZED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan4: Option<Plan4>,
+}
+
+/// P0-1: a plan 4 arm's own terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan4 {
+    /// P0-7: the plan's `hookSaving`, what a hooked hop saves when its pool
+    /// has already swapped in the block.
+    pub hook_saving: u32,
+    /// P0-2: the model's gas for each boundary the walk reaches past the
+    /// first, beyond the pool's own crossing ([`crate::live::gas::SIZED4`]).
+    pub step_gas: u64,
+    /// P0-7: the hooked hops the model expects the hook to have cached by
+    /// execution: the trigger's, when its pool is under the hook, since a
+    /// backrun follows its trigger in the block. Each is priced
+    /// `hook_saving` less in the model (the bid, the net, the mirror's
+    /// floor), as the executor's floor prices it then; the plan's `swapGas`
+    /// and the gas limit stay at the block's first swap's.
+    #[serde(default)]
+    pub cached: u8,
 }
 
 /// R41: a pool's start point: its newest applied log, `(block, log_index)`,
@@ -171,12 +222,19 @@ impl Arm {
     }
 
     /// R44: what a `NoTrade` on this arm's route uses, by the venues its line
-    /// names; a venue this build does not know, the dearest pair's.
+    /// names; a venue this build does not know, the dearest pair's. P0-1: by
+    /// the executor's own model, a plan 4 arm's [`crate::live::gas::SIZED4`].
     pub fn no_trade_gas(&self) -> u64 {
-        use crate::live::{gas::SIZED, inventory::Venue};
-        match (Venue::named(&self.venues[0]), Venue::named(&self.venues[1])) {
-            (Some(a), Some(b)) => SIZED.no_trade(a, b),
-            _ => SIZED.no_trade_ceiling(),
+        use crate::live::{gas::{SIZED, SIZED4}, inventory::Venue};
+        let model = if self.plan4().is_some() { SIZED4 } else { SIZED };
+        match self.venues.iter().map(|v| Venue::named(v)).collect::<Option<Vec<Venue>>>() {
+            Some(venues) => model.no_trade_route(&venues),
+            None => model.no_trade_route_ceiling(self.venues.len()),
         }
+    }
+
+    /// P0-1: a plan 4 arm's own terms; `None` for any other arm.
+    pub fn plan4(&self) -> Option<Plan4> {
+        self.sized.as_ref().and_then(|s| s.plan4)
     }
 }

@@ -16,6 +16,7 @@ use apex_runtime::armed::live::{ArmedLive, LiveChain, LivePolicy, Stops, Validit
 use apex_runtime::armed::live_chain::{check_executors, executors_call};
 use apex_runtime::armed::live_ledger::{Halt, LiveLedger, LiveRecord};
 use apex_runtime::armed::predicate::{expiry, Op, Predicate};
+use apex_runtime::armed::rate::SendLimiter;
 use apex_runtime::armed::sized::{Reserve, Senders};
 use apex_runtime::armed::threshold::{SpikeTier, SPIKE_TIER_BASE};
 use apex_runtime::live::gas::SIZED;
@@ -161,8 +162,8 @@ fn arm(arm_id: u64, slot: u16, bid: u128, gas_limit: u64) -> Arm {
         trigger_leg: 0,
         rung: 1,
         step: 3,
-        pools: [format!("{:#x}", Address::repeat_byte(0xa1)), format!("{:#x}", Address::repeat_byte(0xb2))],
-        venues: ["UniswapV3".into(), "Slipstream".into()],
+        pools: vec![format!("{:#x}", Address::repeat_byte(0xa1)), format!("{:#x}", Address::repeat_byte(0xb2))],
+        venues: vec!["UniswapV3".into(), "Slipstream".into()],
         predicates: vec![
             Predicate::Storage { address: "0xa1".into(), slot: "0x0".into(), mask: None, op: Op::AtLeast, value: "0x1".into() },
             expiry(104),
@@ -195,6 +196,7 @@ fn arm(arm_id: u64, slot: u16, bid: u128, gas_limit: u64) -> Arm {
         model_version: None,
         start_at: Vec::new(),
         sized: None,
+        trigger_liquidity: None,
     }
 }
 
@@ -214,6 +216,9 @@ fn policy(budget_wei: u128, cap: u128) -> LivePolicy {
         head_reads_every_ms: 0,
         senders: Senders::default(),
         reserve: Reserve::WorstCase,
+        calibration: None,
+        validity_floor_wei_per_gas: 0,
+        send_rate: Arc::new(SendLimiter::unlimited()),
     }
 }
 
@@ -327,7 +332,7 @@ fn receipt_in(weth: Address, tx: B256, success: bool, gas_used: u64, price: u128
 fn open_submission(sender: Address, nonce: u64, tx: B256, to_block: u64) -> LiveRecord {
     LiveRecord::Submitting {
         arm_id: 9,
-        pools: [Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)],
+        pools: vec![Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)],
         sender,
         nonce,
         tx,
@@ -552,6 +557,28 @@ async fn an_arm_over_the_size_cap_is_skipped() {
     assert_eq!(skipped(&f.ledger), vec!["size".to_string()]);
 }
 
+/// P0-3: an arm whose priority is under the validity pool's floor is skipped
+/// as `floor`: the pool would evict it unseen. One at the floor is sent, and
+/// so is one whose bid is over it but capped under it by the lane: the
+/// priority sent is what is held to the floor.
+#[tokio::test]
+async fn an_arm_under_the_validity_floor_is_skipped() {
+    let floor = 200_000_000u128;
+    let f = fixture(LivePolicy { validity_floor_wei_per_gas: floor, ..policy(ETH, u128::MAX) }, vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 0, floor - 1, 600_000)))], 0, NOW).await;
+    assert!(f.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&f.ledger), vec!["floor".to_string()]);
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(arm(2, 1, floor, 600_000)))], 0, NOW).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "at the floor, sent");
+
+    let capped = fixture(LivePolicy { validity_floor_wei_per_gas: floor, ..policy(ETH, floor - 1) }, vec![], vec![]);
+    start(&capped).await;
+    capped.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 0, 10 * floor, 600_000)))], 0, NOW).await;
+    assert!(capped.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&capped.ledger), vec!["floor".to_string()], "capped under the floor");
+}
+
 /// 700k gas at 1 gwei: 0.0007 ETH at worst, which the sender pays and still
 /// keeps its reserve.
 #[tokio::test]
@@ -635,10 +662,11 @@ async fn a_landing_is_accounted_from_its_receipt() {
     f.chain.receipts.lock().unwrap().insert(sent, landed);
     f.live.on_head(105, NOW + 10_000, None, NOW + 10_000).await;
     let landed: Vec<_> = records(&f.ledger).into_iter().filter(|r| matches!(r, LiveRecord::Landed { .. })).collect();
-    let [LiveRecord::Landed { arm_id, pools, sender, nonce, tx, gross_wei, paid_wei, cost_wei, net_wei, .. }] = &landed[..] else {
+    let [LiveRecord::Landed { arm_id, pools, sender, nonce, tx, gross_wei, paid_wei, cost_wei, net_wei, gas_used, .. }] = &landed[..] else {
         panic!("{landed:?}")
     };
     assert_eq!((*arm_id, *sender, *nonce, *tx), (1, key(1).address(), 7, sent));
+    assert_eq!(*gas_used, Some(300_000), "P0-5: the receipt's gas, which the model is held to");
     assert_eq!(*pools, [Address::repeat_byte(0xa1), Address::repeat_byte(0xb2)]);
     assert_eq!((*gross_wei, *paid_wei, *cost_wei), (2_100_000_000_000_000, 2_000_000_000_000_000, 350_000_000_000_000));
     assert_eq!(*net_wei, 1_650_000_000_000_000, "paid less cost");
@@ -1058,6 +1086,61 @@ async fn a_usdc_landing_counts_only_its_gas_against_the_budget() {
     assert_eq!((*start, paid_start.as_deref()), (Some(usdc), Some("151259004")), "the USDC paid, apart");
 }
 
+const CBBTC: &str = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf";
+
+/// P1-3: cbBTC's units a wei at about $2,690 an ether and $100,000 a bitcoin.
+fn cbbtc_rate() -> Option<[String; 2]> {
+    Some(["269".into(), "100000000000000".into()])
+}
+
+/// P1-3: an arm in another start token is held to the wei cap at its own
+/// rate, as the engine capped it (10 ETH: 26,900,000 cbBTC units), and is not
+/// sent without one: nothing would hold it.
+#[tokio::test]
+async fn an_arm_in_another_start_token_is_held_to_the_wei_cap_at_its_rate() {
+    let cb: Address = CBBTC.parse().unwrap();
+    let f = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&f).await;
+    let over = Arm { size_wei: "26900001".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(1, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(over))], 0, NOW).await;
+    let unpriced = Arm { size_wei: "1".into(), start: Some(cb), ..arm(2, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(unpriced))], 0, NOW).await;
+    assert!(f.script.sent.lock().unwrap().is_empty());
+    assert_eq!(skipped(&f.ledger), vec!["size".to_string(), "size".to_string()], "over its cap; with no rate, no cap");
+    let at = Arm { size_wei: "26900000".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(3, 0, 1_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(at))], 0, NOW).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "at the cap: sent");
+}
+
+/// P1-3: a landing in another start token is valued in wei at its arm's
+/// rate, as a USDC one is (decision 4): 26,900 cbBTC units are 0.01 ETH, less
+/// 0.00035 ETH of gas. The report counts what landings paid in each such
+/// token: the profit the recipient holds in it until it is converted.
+#[tokio::test]
+async fn a_landing_in_another_start_token_is_valued_at_its_arms_rate() {
+    let cb: Address = CBBTC.parse().unwrap();
+    let f = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&f).await;
+    let a = Arm { size_wei: "2690000".into(), start: Some(cb), start_per_eth: cbbtc_rate(), ..arm(1, 0, 1_000_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(a))], 0, NOW).await;
+    let sent = keccak256(&f.script.sent.lock().unwrap()[0].0);
+    f.chain.nonces.lock().unwrap().insert(key(1).address(), 8);
+    let landed = receipt_in(cb, sent, true, 300_000, 1_000_000_000, 50_000_000_000_000, 26_900, 26_900);
+    f.chain.receipts.lock().unwrap().insert(sent, landed);
+    f.live.on_head(105, NOW + 10_000, None, NOW + 10_000).await;
+    let landed: Vec<_> = records(&f.ledger).into_iter().filter(|r| matches!(r, LiveRecord::Landed { .. })).collect();
+    let [LiveRecord::Landed { gross_wei, paid_wei, cost_wei, net_wei, start, paid_start, .. }] = &landed[..] else { panic!("{landed:?}") };
+    assert_eq!((*gross_wei, *paid_wei, *cost_wei), (0, 0, 350_000_000_000_000), "no wei paid; the gas spent");
+    assert_eq!(*net_wei, 9_650_000_000_000_000, "the cbBTC paid at the arm's rate, less the gas");
+    assert_eq!((*start, paid_start.as_deref()), (Some(cb), Some("26900")));
+    let r = f.live.report(NOW + 10_000);
+    assert_eq!((r.landed, r.won, r.loss_today_wei.as_str()), (1, 1, "0"), "a win is no loss");
+    assert_eq!(r.paid_by_start, BTreeMap::from([(CBBTC.to_string(), "26900".to_string())]));
+    let empty = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    let json = serde_json::to_value(empty.live.report(NOW)).unwrap();
+    assert!(json.get("paid_by_start").is_none(), "absent until a landing pays in another token");
+}
+
 
 // ------------------------------------------------------------------ R41: Denim
 
@@ -1200,6 +1283,7 @@ fn sized_arm(arm_id: u64, slot: u16, tier: u8, bid: u128, cap: u128) -> Arm {
         l1_bound: 1,
         min_net: 1,
         max_steps: 8,
+        plan4: None,
     };
     Arm { rung: tier, sized: Some(sized), ..arm(arm_id, slot, bid, SIZED_LIMIT) }
 }
@@ -1311,7 +1395,7 @@ async fn a_worst_case_reserve_holds_the_arm_s_own_gas_limit() {
 /// holds the dearest pair's.
 #[tokio::test]
 async fn a_no_trade_reserve_is_the_routes_own_venues() {
-    let through = |a: &str, b: &str| Arm { venues: [a.into(), b.into()], ..sized_arm(1, 8, SPIKE_TIER_BASE, GWEI, ETH) };
+    let through = |a: &str, b: &str| Arm { venues: vec![a.into(), b.into()], ..sized_arm(1, 8, SPIKE_TIER_BASE, GWEI, ETH) };
     for (arm, gas) in [
         (through("UniswapV3", "SlipstreamHook"), 190_700u128),
         (through("UniswapV3", "PancakeV3"), 81_700),
@@ -1359,4 +1443,317 @@ async fn a_fixed_arm_holds_its_worst_case_under_either_reserve() {
     start(&f).await;
     f.live.on_lines(&send(arm(1, 0, GWEI, 600_000)), 0, NOW).await;
     assert_eq!(f.live.state(NOW).reserved_wei, 600_000 * GWEI);
+}
+
+// ------------------------------------------------------- P0-5: the calibration
+
+/// A calibration file in `dir`, derived at `at_ms` from each group's live
+/// fires and wins (each fire predicting a half), of armed-live's own ledger.
+fn calibration_file(dir: &Path, at_ms: u64, groups: &[(apex_runtime::armed::calibration::TierGroup, u64, u64)], ledger: &Path) -> PathBuf {
+    use apex_runtime::armed::calibration::{Calibration, DayCounts};
+    let mut c = Calibration::default();
+    for (group, fires, wins) in groups {
+        let counts = DayCounts { live_fires: *fires, live_predicted: 0.5 * *fires as f64, live_wins: *wins, ..DayCounts::default() };
+        c.days.entry("2026-10-25".into()).or_default().insert(group.key(), counts);
+    }
+    c.live_ledger = Some(ledger.to_path_buf());
+    c.derive(at_ms, 14, &[]);
+    let file = dir.join("armed-sized-calibration.json");
+    c.save(&file).unwrap();
+    file
+}
+
+fn gated_policy(file: &Path, ledger: &Path) -> LivePolicy {
+    use apex_runtime::armed::live::CalibrationGate;
+    LivePolicy {
+        calibration: Some(CalibrationGate { file: file.to_path_buf(), max_age_ms: 3_600_000, ledger: ledger.to_path_buf(), bootstrap_fires: 0 }),
+        ..spike_policy(100 * ETH, Reserve::WorstCase)
+    }
+}
+
+/// Each group's first two senders, by tier: the ordinary tiers' slots 0 and
+/// 1, the first spike tier's 8 and 9, the second's 14 and 15.
+async fn two_a_group(f: &Fixture, first_id: u64, at_ms: u64) {
+    for (i, (slot, tier)) in [(0, 1), (1, 2), (8, SPIKE_TIER_BASE), (9, SPIKE_TIER_BASE), (14, SPIKE_TIER_BASE + 1), (15, SPIKE_TIER_BASE + 1)].into_iter().enumerate() {
+        f.live.on_lines(&send(sized_arm(first_id + i as u64, slot, tier, GWEI, ETH)), 0, at_ms).await;
+    }
+}
+
+/// Who signed each send, in order: slot `i`'s sender is `key(i + 1)`.
+fn sent_slots(f: &Fixture) -> Vec<Address> {
+    f.script.sent.lock().unwrap().iter().map(|(raw, _)| decoded(raw).1).collect()
+}
+
+/// P0-5: with no evidence, a sized arm goes out only from its group's first
+/// sender; the rest are skipped as `calibration`. R39's lane has no gate.
+#[tokio::test]
+async fn a_group_without_evidence_sends_from_its_first_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture(gated_policy(&dir.path().join("none.json"), Path::new("var/armed/armed-live-sized.jsonl")), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(15).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(skipped(&f.ledger), vec!["calibration".to_string(); 3]);
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), Some(1)),
+        ("tiers[0]".to_string(), Some(1)),
+        ("tiers[1]".to_string(), Some(1)),
+    ]);
+
+    let ungated = fixture(policy(ETH, u128::MAX), vec![], vec![]);
+    start(&ungated).await;
+    ungated.live.on_lines(&[ArmedLine::Arm(Box::new(arm(1, 1, 1_000_000, 600_000)))], 0, NOW).await;
+    assert_eq!(ungated.script.sent.lock().unwrap().len(), 1, "{:?}", skipped(&ungated.ledger));
+    assert!(ungated.live.report(NOW).calibration.is_empty());
+}
+
+/// P0-5: a group that has grown sends from every sender it is given; one
+/// that is stopped from none; one that holds from one. A stale file allows
+/// at most one, and a file of another ledger's sends is no evidence.
+#[tokio::test]
+async fn each_group_sends_from_the_senders_its_evidence_allows() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let groups = [(TierGroup::Ordinary, 10, 5), (TierGroup::Spike(0), 15, 0), (TierGroup::Spike(1), 10, 4)];
+    let file = calibration_file(dir.path(), NOW, &groups, ledger);
+    let f = fixture(gated_policy(&file, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(2).address(), key(15).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), None),
+        ("tiers[0]".to_string(), Some(0)),
+        ("tiers[1]".to_string(), Some(1)),
+    ]);
+
+    let stale = calibration_file(dir.path(), NOW - 3_600_001, &groups, ledger);
+    let f = fixture(gated_policy(&stale, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(15).address()], "the evaluator has stopped: one sender, none for a stop");
+
+    let other = calibration_file(dir.path(), NOW, &groups, Path::new("var/armed/armed-live.jsonl"));
+    let f = fixture(gated_policy(&other, ledger), vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(15).address()], "another ledger's evidence is none");
+}
+
+/// A pilot's bootstrap: under `bootstrap_fires` live fires a holding group
+/// sends from every sender; a stopped one from none; a grown one, as before.
+#[tokio::test]
+async fn a_bootstrapping_group_sends_from_every_sender() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let groups = [(TierGroup::Ordinary, 10, 5), (TierGroup::Spike(0), 15, 0), (TierGroup::Spike(1), 10, 4)];
+    let file = calibration_file(dir.path(), NOW, &groups, ledger);
+    let mut p = gated_policy(&file, ledger);
+    if let Some(g) = p.calibration.as_mut() {
+        g.bootstrap_fires = 30;
+    }
+    let f = fixture(p, vec![], vec![]);
+    start(&f).await;
+    two_a_group(&f, 1, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(2).address(), key(15).address(), key(16).address()], "{:?}", skipped(&f.ledger));
+    assert_eq!(f.live.report(NOW).calibration.into_iter().collect::<Vec<_>>(), [
+        ("ordinary".to_string(), None),
+        ("tiers[0]".to_string(), Some(0)),
+        ("tiers[1]".to_string(), None),
+    ]);
+}
+
+/// P0-5: the file is read at most once a minute: what it says after a read
+/// holds until the next.
+#[tokio::test]
+async fn the_calibration_is_read_again_after_a_minute() {
+    use apex_runtime::armed::calibration::TierGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Path::new("var/armed/armed-live-sized.jsonl");
+    let file = calibration_file(dir.path(), NOW, &[(TierGroup::Ordinary, 10, 5)], ledger);
+    let f = fixture(gated_policy(&file, ledger), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&send(sized_arm(1, 1, 1, GWEI, ETH)), 0, NOW).await;
+    assert_eq!(sent_slots(&f), [key(2).address()], "grown: its second sender sends");
+    calibration_file(dir.path(), NOW + 1_000, &[(TierGroup::Ordinary, 15, 0)], ledger);
+    // The same head again: the owner's stops are read afresh, as each send needs.
+    f.live.on_head(100, NOW + 59_000, None, NOW + 59_000).await;
+    f.live.on_lines(&send(sized_arm(2, 2, 1, GWEI, ETH)), 0, NOW + 59_000).await;
+    assert_eq!(sent_slots(&f).len(), 2, "within the minute, as read: {:?}", skipped(&f.ledger));
+    f.live.on_head(100, NOW + 60_000, None, NOW + 60_000).await;
+    f.live.on_lines(&send(sized_arm(3, 3, 1, GWEI, ETH)), 0, NOW + 60_000).await;
+    f.live.on_lines(&send(sized_arm(4, 0, 1, GWEI, ETH)), 0, NOW + 60_000).await;
+    assert_eq!(sent_slots(&f).len(), 2, "read again: stopped, even its first sender");
+    assert_eq!(skipped(&f.ledger), vec!["calibration".to_string(); 2]);
+}
+
+// ---- P1-4: the send rate ----
+
+/// P1-4: R39's policy, held to `per_s` sends a second.
+fn rated(per_s: u32) -> LivePolicy {
+    LivePolicy { send_rate: Arc::new(SendLimiter::new(per_s)), ..policy(ETH, u128::MAX) }
+}
+
+/// One arm a slot, each its own, windows to block 120.
+fn arms_on(slots: std::ops::Range<u16>) -> Vec<ArmedLine> {
+    slots.map(|s| ArmedLine::Arm(Box::new(Arm { to_block: 120, ..arm(u64::from(s) + 1, s, 1_000_000, 600_000) }))).collect()
+}
+
+/// P1-4: sixteen at once, as an engine renews the arms of one pass, at ten
+/// a second: ten go now, and six on the first head once the ten have left
+/// the second. None is dropped, and none goes over the rate.
+#[tokio::test]
+async fn a_batch_past_the_rate_waits_for_a_later_head() {
+    let f = fixture(rated(10), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..16), 0, NOW).await;
+    assert_eq!(sent_slots(&f), (1..=10).map(|n| key(n).address()).collect::<Vec<_>>());
+    let r = f.live.report(NOW);
+    assert_eq!((r.send_rate_per_s, r.held, r.held_now), (10, 6, 6));
+    assert!(skipped(&f.ledger).is_empty());
+
+    f.live.on_head(101, NOW + 500, None, NOW + 500).await;
+    assert_eq!(sent_slots(&f).len(), 10, "the ten are still inside the second");
+    f.live.on_head(102, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&f), (1..=16).map(|n| key(n).address()).collect::<Vec<_>>(), "in the order held");
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent[15].1[1], serde_json::to_value(expiry(107)).unwrap(), "bounded from the head it went on: 102 + 5");
+    assert_eq!(f.live.report(NOW + 2_000).held_now, 0);
+    assert!(skipped(&f.ledger).is_empty());
+}
+
+/// P1-4: a held arm goes as its slot then carries it: a renewal while it
+/// waits keeps its place in line, and the renewal's calldata and window are
+/// what go.
+#[tokio::test]
+async fn a_held_arm_goes_as_it_then_stands() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 0, NOW).await;
+    assert_eq!(sent_slots(&f), [key(1).address()]);
+    let renew = ArmedLine::Renew { arm_id: 2, to_block: 130, at_ns: 0, deadline: Some(2), calldata: Some("0xbeef".into()) };
+    f.live.on_lines(&[renew], 0, NOW + 100).await;
+    let r = f.live.report(NOW + 100);
+    assert_eq!((r.held, r.held_now), (1, 1), "one slot, held once");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    let (tx, from) = decoded(&sent[1].0);
+    assert_eq!(from, key(2).address());
+    assert_eq!(tx.data().map(|d| d.to_vec()), Some(vec![0xbe, 0xef]));
+    assert_eq!(sent[1].1[1], serde_json::to_value(expiry(106)).unwrap(), "101 + 5, inside the renewal's 130");
+}
+
+/// P1-4: an arm whose window runs out while it waits never went: skipped as
+/// `rate`, so the ledger says why.
+#[tokio::test]
+async fn a_held_arm_whose_window_runs_out_is_skipped_as_rate() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    let lines = [Arm { to_block: 120, ..arm(1, 0, 1_000_000, 600_000) }, Arm { to_block: 102, ..arm(2, 1, 1_000_000, 600_000) }]
+        .map(|a| ArmedLine::Arm(Box::new(a)));
+    f.live.on_lines(&lines, 0, NOW).await;
+    f.live.on_head(102, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&f), [key(1).address()]);
+    assert_eq!(skipped(&f.ledger), vec!["rate".to_string()]);
+    assert_eq!(f.live.report(NOW + 2_000).held_now, 0);
+}
+
+/// P1-4: an arm another replaces on its slot while it waits never went:
+/// skipped as `rate`, and the new one takes its place in line.
+#[tokio::test]
+async fn an_arm_replaced_while_held_is_skipped_as_rate() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 0, NOW).await;
+    let replacement = Arm { to_block: 120, ..arm(3, 1, 2_000_000, 600_000) };
+    f.live.on_lines(&[ArmedLine::Arm(Box::new(replacement))], 0, NOW + 100).await;
+    assert_eq!(skipped(&f.ledger), vec!["rate".to_string()], "arm 2 never went");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((decoded(&sent[1].0).1, fees(&sent[1].0).0), (key(2).address(), 2_000_000), "arm 3, on slot 1");
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.held, r.held_now, r.skipped.get("rate").copied()), (2, 0, Some(1)));
+}
+
+/// P1-4: a 429 sent nothing. Every send then waits a second, and the
+/// refused one goes again once it has passed, at the same nonce, ahead of
+/// what queued behind it.
+#[tokio::test]
+async fn a_429_waits_a_second_and_sends_again() {
+    let f = fixture(rated(10), vec![SendAnswer::Refused("http 429 Too Many Requests".into())], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..1), 0, NOW).await;
+    let r = f.live.report(NOW);
+    assert_eq!((r.submitted, r.refused, r.rate_refused, r.held_now), (1, 1, 1, 1));
+    f.live.on_lines(&arms_on(1..2), 0, NOW + 300).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1, "nothing inside the second after a 429");
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(sent_slots(&f), [key(1).address(), key(1).address(), key(2).address()], "the refused one again, then the one behind it");
+    assert_eq!(fees(&sent[1].0).2, 7, "the same nonce: nothing went");
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.accepted, r.held_now), (2, 0));
+    assert_eq!(f.live.state(NOW + 2_000).pending.len(), 2);
+}
+
+/// P1-4: with no rate set, a 429 is a refusal as it was: nothing is held,
+/// and nothing goes again.
+#[tokio::test]
+async fn without_a_rate_a_429_is_a_refusal_as_before() {
+    let f = fixture(policy(ETH, u128::MAX), vec![SendAnswer::Refused("http 429 Too Many Requests".into())], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..1), 0, NOW).await;
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(f.script.sent.lock().unwrap().len(), 1);
+    let r = f.live.report(NOW + 2_000);
+    assert_eq!((r.refused, r.rate_refused, r.held, r.held_now, r.send_rate_per_s), (1, 0, 0, 0, 0));
+}
+
+/// P1-4: both lanes send to one sequencer from one host, so they share one
+/// rate: eight from one worker leave two for the other in that second.
+#[tokio::test]
+async fn both_lanes_share_one_rate() {
+    let rate = Arc::new(SendLimiter::new(10));
+    let shared = || LivePolicy { send_rate: Arc::clone(&rate), ..policy(ETH, u128::MAX) };
+    let (r39, sized) = (fixture(shared(), vec![], vec![]), fixture(shared(), vec![], vec![]));
+    start(&r39).await;
+    start(&sized).await;
+    r39.live.on_lines(&arms_on(0..8), 0, NOW).await;
+    sized.live.on_lines(&arms_on(0..5), 0, NOW).await;
+    assert_eq!((sent_slots(&r39).len(), sent_slots(&sized).len()), (8, 2));
+    assert_eq!(sized.live.report(NOW).held_now, 3);
+    sized.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    assert_eq!(sent_slots(&sized).len(), 5);
+}
+
+/// P1-4: a held spike arm goes ahead of ordinary arms held before it: it
+/// stands for the moves that carry the value (R43).
+#[tokio::test]
+async fn a_held_spike_arm_goes_ahead_of_ordinary_ones() {
+    let f = fixture(LivePolicy { send_rate: Arc::new(SendLimiter::new(1)), ..spike_policy(100 * ETH, Reserve::WorstCase) }, vec![], vec![]);
+    start(&f).await;
+    let ordinary = [sized_arm(1, 0, 1, GWEI, ETH), sized_arm(2, 1, 1, GWEI, ETH)].map(|a| ArmedLine::Arm(Box::new(a)));
+    f.live.on_lines(&ordinary, 0, NOW).await;
+    f.live.on_lines(&send(sized_arm(3, 8, SPIKE_TIER_BASE, GWEI, ETH)), 0, NOW + 100).await;
+    f.live.on_head(101, NOW + 1_500, None, NOW + 1_500).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address()], "the spike arm, ahead of the ordinary one held before it");
+    f.live.on_head(102, NOW + 3_000, None, NOW + 3_000).await;
+    assert_eq!(sent_slots(&f), [key(1).address(), key(9).address(), key(2).address()]);
+}
+
+/// P1-4: a held send goes at the newest head's base fee, not its batch's:
+/// a send that waited would otherwise carry a fee the chain has left.
+#[tokio::test]
+async fn a_held_send_goes_at_the_newest_base_fee() {
+    let f = fixture(rated(1), vec![], vec![]);
+    start(&f).await;
+    f.live.on_lines(&arms_on(0..2), 5_000_000, NOW).await;
+    f.live.note_base_fee(9_000_000);
+    f.live.on_head(101, NOW + 2_000, None, NOW + 2_000).await;
+    let sent = f.script.sent.lock().unwrap().clone();
+    assert_eq!(fees(&sent[0].0).1, 2 * 5_000_000 + 1_000_000);
+    assert_eq!(fees(&sent[1].0).1, 2 * 9_000_000 + 1_000_000);
 }

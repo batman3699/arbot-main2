@@ -10,6 +10,11 @@ import {TickMath} from "../../contracts/libraries/TickMath.sol";
 /// ticks with v3's swap loop, and an Aerodrome pool pays `getAmountOut`. So the
 /// sizer's answer can be checked against what a swap actually returns.
 
+/// Aerodrome v2's `IPoolCallee`.
+interface IAeroHook3 {
+    function hook(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external;
+}
+
 interface IV3Callback3 {
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external;
     function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external;
@@ -214,7 +219,9 @@ contract MockCl3Pool is MockClEngine {
         }
     }
 
-    function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 limit, bytes calldata)
+    /// The callback gets `data` back, as the venues pass it (P0-1: the fourth
+    /// executor flash-swaps through it; the third passes none).
+    function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 limit, bytes calldata data)
         external
         returns (int256 amount0, int256 amount1)
     {
@@ -227,9 +234,9 @@ contract MockCl3Pool is MockClEngine {
         if (skipCallback) return (amount0, amount1);
         uint256 before = LeanToken(tokenIn).balanceOf(address(this));
         if (shape == PANCAKE) {
-            IV3Callback3(msg.sender).pancakeV3SwapCallback(amount0, amount1, "");
+            IV3Callback3(msg.sender).pancakeV3SwapCallback(amount0, amount1, data);
         } else {
-            IV3Callback3(msg.sender).uniswapV3SwapCallback(amount0, amount1, "");
+            IV3Callback3(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
         }
         require(LeanToken(tokenIn).balanceOf(address(this)) >= before + used, "IIA");
     }
@@ -256,6 +263,7 @@ contract MockAero3Pool {
     address public immutable factory;
     uint256 public reserve0;
     uint256 public reserve1;
+    uint256 public swaps;
 
     constructor(address a, address b, MockAeroFactory3 factory_, uint256 r0, uint256 r1) {
         (token0, token1) = a < b ? (a, b) : (b, a);
@@ -274,10 +282,15 @@ contract MockAero3Pool {
         return amountIn * rOut / (rIn + amountIn);
     }
 
-    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external {
+    /// `Pool.swap`: pays out first, then, with `data`, calls `hook` on `to`
+    /// (P0-1: the fourth executor's Aerodrome hop 0), then checks its product.
+    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external {
         require(amount0Out == 0 || amount1Out == 0, "one side out");
+        require(amount0Out < reserve0 && amount1Out < reserve1, "InsufficientLiquidity");
+        swaps++;
         if (amount0Out > 0) pay(token0, to, amount0Out);
         if (amount1Out > 0) pay(token1, to, amount1Out);
+        if (data.length > 0) IAeroHook3(to).hook(msg.sender, amount0Out, amount1Out, data);
         uint256 b0 = LeanToken(token0).balanceOf(address(this));
         uint256 b1 = LeanToken(token1).balanceOf(address(this));
         uint256 in0 = b0 > reserve0 - amount0Out ? b0 - (reserve0 - amount0Out) : 0;

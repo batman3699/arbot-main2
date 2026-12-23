@@ -99,10 +99,36 @@ armed:
     executor3:
       address: "0x840EcdbD177Ae5F38D7A5d6F26cF1a1C2e08E847"
       code_hash: "0x0eba3073041537a18b901498fc565feadc09969ef723c6ed5dd25424e05ef995"
+    # P0-1 (2026-12-07): LeanExecutor4, as the owner deployed it at nonce 116
+    # and the canary's sized lane names it (ops/host/ARMED.md §5f): the
+    # evaluator simulates each plan 4 fire against the chain's code here.
+    executor4:
+      address: "0x874CfdbE5487051AA37c260b3b5540BA7928f8b2"
+      code_hash: "0x8b25897a700e2cef39a6ce5bd5346347c1755f095864886dc0ff320bb6563be6"
     # R39 on chain, 2026-10-29 18:23 to 11-03 08:15 UTC: 1 revert in 325
     # sends (16 senders, at most 2 landings a block); the send-rate limit
     # waits for the 32-sender ramp.
     p_revert_ppm: 3100
+    # P0-5 (the audit of 2026-12-01): the realised evidence the sized lane is
+    # held to (ops/host/ARMED.md §5g). This evaluator writes it after each
+    # sized run: each tier group's fires as judged, and the canary's live
+    # sends, landings and their gas, read from the canary's sized ledger
+    # (armed.sized.live_ledger there, which its worker writes while both
+    # lanes send). The canary reads the same file: live, a tier group sends
+    # from one sender until its realised win rate is credibly at least half
+    # the predicted (90% one-sided), and from none once it is credibly
+    # under; both engines charge the NoTrade and revert rates it measures
+    # (from 30 fires) in place of the priors above. With the sized lane live
+    # alone (plan step 13, R39 off), its worker writes armed.live.ledger
+    # instead: live_ledger becomes var/armed/armed-live.jsonl in the same
+    # change, or the canary takes this file as no evidence and every group
+    # stays at one sender.
+    calibration:
+      file: var/apex/armed-sized-calibration.json
+      live_ledger: var/armed/armed-live-sized.jsonl
+    # P0-6: this evaluator measures floors on each sized fire's trigger
+    # liquidity (ARMED.md §5h); the arms carry none until the canary's
+    # armed.sized.trigger_liquidity_floor_bps is set, here alike.
     # R43: tiers for large moves, in shadow: they arm and record, and nothing
     # is sent. Eight spike senders beside the ordinary sixteen (shadow needs
     # no keys), so gate C's lane is as it was: slots 16-21 wait for a net of
@@ -153,8 +179,11 @@ armed:
   # lowest bid first, without a word to the sender. The least tip R39's sends
   # never met "txpool is full" at rose from 0.07 gwei (11-13..16) to 0.1
   # (11-17..19) and 0.2 (11-20..21). A bid under this is judged never to
-  # land. Measure it again before trusting a verdict near it.
-  eval_validity_floor_wei_per_gas: 200000000   # 0.2 gwei
+  # land. Measure it again before trusting a verdict near it. P0-3: renamed
+  # from eval_validity_floor_wei_per_gas (still read): both engines now lift
+  # a bid under it to it, or arm nothing, and the live worker sends nothing
+  # under it (ops/canary.base.yaml).
+  validity_floor_wei_per_gas: 200000000   # 0.2 gwei
 
 executor:
   # R29: the lean executor, deployed 2026-10-19 by the owner with

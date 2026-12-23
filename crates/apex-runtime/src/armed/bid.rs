@@ -161,6 +161,9 @@ pub enum BidChoice {
     Fallback(&'static str),
     /// R43: a spike tier's share of its net, which no measured bid exceeded.
     TierShare,
+    /// P0-3: the rule's bid was under the validity pool's floor (R54), which
+    /// evicts it unseen: the floor was sent instead.
+    Floor,
 }
 
 impl BidChoice {
@@ -171,8 +174,26 @@ impl BidChoice {
             Self::BestShare => "best_share".into(),
             Self::Fallback(why) => format!("best_bid (fallback: {why})"),
             Self::TierShare => "tier_share".into(),
+            Self::Floor => "validity_floor".into(),
         }
     }
+}
+
+/// P0-3: `bid`, or the validity pool's `floor` (R54) when `bid` is under it,
+/// its chance of winning read off `winners` as a tier share's is. A bid under
+/// the floor is evicted without a word to the sender, so it never lands and
+/// is never the better one. None when `cap` is under the floor: no bid the
+/// arm may send is held. The caller then moves its threshold or band out to
+/// where the floor's tip still pays, or arms nothing. A `floor` of 0 changes
+/// nothing.
+pub fn lift_to_floor(bid: ArmBid, winners: &[u128], floor: u128, cap: u128) -> Option<ArmBid> {
+    if bid.sent.per_gas >= floor {
+        return Some(bid);
+    }
+    if floor > cap {
+        return None;
+    }
+    Some(ArmBid { sent: Bid { per_gas: floor, p_win: share_below(winners, floor) }, alt: bid.alt, choice: BidChoice::Floor })
 }
 
 /// R38: an arm's bid, and the other rule's, judged beside it on every fire.

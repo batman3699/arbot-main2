@@ -69,6 +69,7 @@ fn pool(n: u8, venue: Venue, tick: i32, fee_ppm: u32, ticks: usize) -> PoolSnaps
         dynamic_fee: None,
         seq: 1,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -120,7 +121,7 @@ fn where_a_sized_pass_spends_its_time() {
         let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
         let c = cycles.values().next().unwrap().clone();
         let pair = [Arc::clone(&snap[&c.legs[0].pool]), Arc::clone(&snap[&c.legs[1].pool])];
-        let terms = SizedTerms { cap: U256::exp10(18) * 5, rate: None, overhead: 110_000, swap_gas: 450_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 100_000 };
+        let terms = SizedTerms { cap: U256::exp10(18) * 5, rate: None, overhead: 110_000, swap_gas: 450_000, l1_bound: 3_000_000_000, min_net: 1, max_steps: 8, read_gas: 100_000, plan4: None };
         let big = SizedTerms { cap: U256::exp10(18) * 18, ..terms };
         timed("pool clone", 2_000, || (*pair[0]).clone());
         for step in [10u32, 100, 1_000, 2_000] {
@@ -156,8 +157,10 @@ fn where_a_sized_pass_spends_its_time() {
                 block_time_ms: 200,
                 band_cap_bps: 20,
                 liquidity_floor_bps: 9_800,
+                trigger_liquidity_floor_bps: None,
                 tier2_multiple: 10,
                 executor3: Address::repeat_byte(0xe3),
+                executor4: None,
                 chain_id: 8453,
                 max_size_wei: 5 * 10u128.pow(18),
                 max_size_usdc: 12_000_000_000,
@@ -166,6 +169,7 @@ fn where_a_sized_pass_spends_its_time() {
                 max_steps: 8,
                 p_no_trade_ppm: 20_000,
                 p_revert_ppm: 3_100,
+                measured: std::collections::BTreeMap::new(),
                 reprice_for: Duration::MAX,
                 workers: 1,
                 l1_fee_bound_wei: 1_000_000_000_000,
@@ -222,8 +226,10 @@ fn where_a_pass_spends_its_time_when_routes_share_triggers() {
             block_time_ms: 200,
             band_cap_bps: 20,
             liquidity_floor_bps: 9_800,
+            trigger_liquidity_floor_bps: None,
             tier2_multiple: 10,
             executor3: Address::repeat_byte(0xe3),
+            executor4: None,
             chain_id: 8453,
             max_size_wei: 5 * 10u128.pow(18),
             max_size_usdc: 12_000_000_000,
@@ -232,6 +238,7 @@ fn where_a_pass_spends_its_time_when_routes_share_triggers() {
             max_steps: 8,
             p_no_trade_ppm: 20_000,
             p_revert_ppm: 3_100,
+            measured: std::collections::BTreeMap::new(),
             reprice_for: Duration::MAX,
             workers: 1,
             l1_fee_bound_wei: 1_000_000_000_000,

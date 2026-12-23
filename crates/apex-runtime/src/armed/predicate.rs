@@ -2,6 +2,7 @@
 //! `base_sendRawTransactionValidity` takes them: raw storage words, masked
 //! and compared, and a block bound. Layouts verified on chain, 2026-10-12.
 
+use crate::armed::lines::Word;
 use crate::live::book::PoolSnapshot;
 use crate::live::inventory::Venue;
 use alloy_primitives::Address;
@@ -104,6 +105,65 @@ fn storage(address: Address, slot: U256, mask: Option<U256>, op: Op, value: U256
     Predicate::Storage { address: format!("{address:#x}"), slot: hex(slot), mask: mask.map(hex), op, value: hex(value) }
 }
 
+/// Aerodrome v2's pool factory (R24): `volatileFee`'s word, and the mapping
+/// `customFee` is at. Checked against the factory's getters on chain,
+/// 2026-12-06: `stableFee` slot 1, `volatileFee` slot 2 and `customFee(pool)`
+/// at `keccak256(pool . 8)`, on pools with and without a fee of their own.
+pub const AERODROME_VOLATILE_FEE_SLOT: u64 = 2;
+const AERODROME_CUSTOM_FEE_MAPPING: u8 = 8;
+/// The `customFee` that has a pool pay no fee (`ZERO_FEE_INDICATOR`).
+pub const AERODROME_NO_FEE: u64 = 420;
+
+/// The word holding `pool`'s entry in Aerodrome v2's `customFee` mapping.
+pub fn aerodrome_custom_fee_slot(pool: Address) -> U256 {
+    let mut key = [0u8; 64];
+    key[12..32].copy_from_slice(pool.as_slice());
+    key[63] = AERODROME_CUSTOM_FEE_MAPPING;
+    U256::from_big_endian(alloy_primitives::keccak256(key).as_slice())
+}
+
+/// P0-1c: plan 4 carries an Aerodrome v2 pool's fee, `plan_fee_ppm`, where
+/// plan 3 read it at execution, and the pool charges the factory's
+/// (`getFee`: its `customFee` word, none at 420, `volatileFee` at 0). A fee
+/// raised past the plan's fails the pool's k check: the transaction lands,
+/// reverts, and pays its gas at its bid. These predicates hold while the
+/// factory charges the pool at most the plan's fee, by the word it held when
+/// the arm was made, `custom_fee`:
+///
+/// - 420: the word stays 420.
+/// - 0: the word stays 0, and `volatileFee` at most the plan's fee.
+/// - its own fee: the word stays between 1 and the plan's fee.
+///
+/// A fee lowered under the plan's holds: the pool pays what the plan asks and
+/// keeps the rest. Any other change turns the arm false until it is made again
+/// at the new fee. With them, the words they read as they stood when the arm
+/// was made, so the evaluator starts from them: `volatileFee` is what `getFee`
+/// answered, as it does while the word is 0.
+pub fn aerodrome_fee(pool: Address, custom_fee: u64, plan_fee_ppm: u32) -> (Vec<Predicate>, Vec<Word>) {
+    let factory = Venue::AerodromeV2.factory();
+    let slot = aerodrome_custom_fee_slot(pool);
+    let plan_bps = U256::from(plan_fee_ppm / 100);
+    let word = |slot: U256, value: U256| Word { address: format!("{factory:#x}"), slot: hex(slot), value: hex(value) };
+    let custom = U256::from(custom_fee);
+    match custom_fee {
+        AERODROME_NO_FEE => (
+            vec![storage(factory, slot, None, Op::AtLeast, custom), storage(factory, slot, None, Op::AtMost, custom)],
+            vec![word(slot, custom)],
+        ),
+        0 => {
+            let volatile = U256::from(AERODROME_VOLATILE_FEE_SLOT);
+            (
+                vec![storage(factory, slot, None, Op::AtMost, U256::zero()), storage(factory, volatile, None, Op::AtMost, plan_bps)],
+                vec![word(slot, custom), word(volatile, plan_bps)],
+            )
+        }
+        _ => (
+            vec![storage(factory, slot, None, Op::AtLeast, U256::one()), storage(factory, slot, None, Op::AtMost, plan_bps)],
+            vec![word(slot, custom)],
+        ),
+    }
+}
+
 /// The trigger past its threshold: `at` is the trigger pool at the threshold.
 /// A constant-product pool needs both reserves bounded, so a mint (both rise)
 /// cannot fire it.
@@ -148,7 +208,7 @@ pub fn band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], floor_bps: u32) -> Opti
             ])
         }
         (None, _, Some(price), Some(liquidity)) => {
-            let floor = U256::from(p.state.liquidity) * U256::from(floor_bps) / U256::from(10_000u32);
+            let floor = liquidity_floor(p.state.liquidity, floor_bps);
             Some(vec![
                 storage(pool, price, Some(price_mask()), Op::AtLeast, lo.state.sqrt_price_x96),
                 storage(pool, price, Some(price_mask()), Op::AtMost, hi.state.sqrt_price_x96),
@@ -181,7 +241,7 @@ pub fn adverse_band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], adverse_up: boo
             ])
         }
         (None, _, Some(price), Some(liquidity)) => {
-            let floor = U256::from(p.state.liquidity) * U256::from(floor_bps) / U256::from(10_000u32);
+            let floor = liquidity_floor(p.state.liquidity, floor_bps);
             let op = if adverse_up { Op::AtMost } else { Op::AtLeast };
             Some(vec![
                 storage(pool, price, Some(price_mask()), op, edge.state.sqrt_price_x96),
@@ -190,6 +250,32 @@ pub fn adverse_band(p: &PoolSnapshot, edges: &[PoolSnapshot; 2], adverse_up: boo
         }
         _ => None,
     }
+}
+
+/// `floor_bps` of `liquidity`, as a liquidity predicate compares the word to.
+pub fn liquidity_floor(liquidity: u128, floor_bps: u32) -> U256 {
+    U256::from(liquidity) * U256::from(floor_bps) / U256::from(10_000u32)
+}
+
+/// P0-6: a concentrated trigger pool's in-range liquidity word (whose
+/// address, slot), and what the pool holds there at `at`, its threshold. None
+/// for a reserves pool, whose trigger bounds both reserves already, and for a
+/// v4 pool without its key.
+pub fn trigger_liquidity(p: &PoolSnapshot, at: &PoolSnapshot) -> Option<(Address, U256, u128)> {
+    let l = layout_of(p);
+    match (&p.reserves, l.liquidity_slot) {
+        (None, Some(slot)) => Some((l.address, slot, at.state.liquidity)),
+        _ => None,
+    }
+}
+
+/// P0-6: the trigger pool's in-range liquidity at least `floor_bps` of
+/// `threshold`, what it holds at the threshold ([`trigger_liquidity`]).
+/// [`trigger`] holds the trigger to its price alone, and a sized arm sizes at
+/// execution: on a pool its LPs have thinned it trades less, or exits early
+/// and pays its gas at the full bid.
+pub fn trigger_floor(address: Address, slot: U256, threshold: u128, floor_bps: u32) -> Predicate {
+    storage(address, slot, Some(liquidity_mask()), Op::AtLeast, liquidity_floor(threshold, floor_bps))
 }
 
 /// No later than `to_block`.

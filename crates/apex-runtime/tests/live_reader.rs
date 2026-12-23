@@ -137,6 +137,7 @@ fn pool(addr: Address, venue: Venue, tick: i32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 

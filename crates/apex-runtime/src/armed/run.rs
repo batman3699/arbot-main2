@@ -21,7 +21,10 @@
 //! The lean executor sells all hop 1 returns, so a fire leaves no intermediate
 //! residue: `residue` is absent from verdicts since R36's lean quote.
 
-use super::eval::{self, bid_wei_per_gas, judge_or_stale, land_held, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE};
+use super::eval::{
+    self, bid_wei_per_gas, judge_or_stale, land_held, merge_renewals, net_wei, Landing, Logged, Placement, Point, TxEffect, Write, F_PERMILLE,
+    TRIGGER_FLOORS_BPS,
+};
 use super::lines::{Arm, ArmedLine};
 use super::predicate::{layout, price_mask};
 use crate::live::book::{LiquidityWrite, PoolBook, StateWrite, SwapApplied, SwapWrite, SyncWrite};
@@ -289,7 +292,7 @@ pub struct SimCheck {
 pub const EVAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A fire or rival position: block, transaction index, hash, flashblock.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub block: u64,
     pub tx_index: u64,
@@ -363,6 +366,10 @@ pub struct Verdict {
     /// R37: the gross in USD: USDC at 1:1, WETH at the run's price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gross_usd: Option<f64>,
+    /// P1-3: a fire in a start token other than WETH and USDC: its arm's
+    /// rate, the token's units a wei, which values its amounts in wei.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_per_eth: Option<[String; 2]>,
     /// R40.1: a sized arm's fire, as `LeanExecutor3` would size it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<SizedVerdict>,
@@ -370,6 +377,44 @@ pub struct Verdict {
     /// book and is not judged (`fired` false, `trigger_met` absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_start: Option<Position>,
+    /// P0-6: a sized fire's trigger liquidity, against what the engine priced
+    /// the threshold with, and the swept floors it fell under. Absent for an
+    /// unfired arm, a reserves trigger, and before P0-6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_floor: Option<TriggerFloorVerdict>,
+}
+
+/// P0-6: what floors on the trigger pool's liquidity would have done to a fire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerFloorVerdict {
+    /// Decimal liquidity: what the engine priced the threshold with, and what
+    /// the trigger pool held after the fire.
+    pub threshold: String,
+    pub at_fire: String,
+    /// The floor the arm carried, in bps: its fires were held to it already,
+    /// and no floor at or under it can fall on them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_bps: Option<u32>,
+    /// Each floor of [`TRIGGER_FLOORS_BPS`] the fire fell under: the arm would
+    /// not have fired there. A floor not listed held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedFire>,
+}
+
+/// P0-6: a fire one floor holds back, and where the arm fires instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedFire {
+    pub floor_bps: u32,
+    /// The first later transaction in the window after which every predicate
+    /// and the floor held. Absent: the arm would not have fired at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire: Option<Position>,
+    /// The refire as the executor would size it there, and its net in wei at
+    /// the arm's own bid as if it landed: its landing is not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refire_net_wei: Option<String>,
 }
 
 /// R40.1: what the executor would do at a sized arm's fire, by the mirror.
@@ -386,14 +431,21 @@ pub struct SizedVerdict {
     pub steps: u32,
     /// The book's ladder ended before the walk: the mirror is short of the chain.
     pub ladder_end: bool,
+    /// P0-5: the gas the model prices what the mirror did at: the trade's
+    /// ([`super::plan::SizedTerms::trade_gas`] of its walk), or the route's
+    /// `NoTrade` ([`Arm::no_trade_gas`]). Absent before P0-5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_gas: Option<u64>,
 }
 
-/// R40.1: the plan terms a sized arm carries, and the reads its venues cost.
-/// None for a fixed-size arm, or a line that does not read.
+/// R40.1: the plan terms a sized arm carries, and the reads its venues cost:
+/// by its executor's model, [`crate::live::gas::SIZED4`] for a plan 4 arm
+/// (P0-1). None for a fixed-size arm, or a line that does not read.
 pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerms> {
     let s = arm.sized.as_ref()?;
+    let model = if s.plan4.is_some() { crate::live::gas::SIZED4 } else { crate::live::gas::SIZED };
     let rate = match &arm.start_per_eth {
-        Some([num, den]) => Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?)),
+        Some(_) => Some(arm_rate(arm)?),
         None => None,
     };
     Some(super::plan::SizedTerms {
@@ -404,7 +456,8 @@ pub fn sized_terms_of(arm: &Arm, cycle: &Cycle) -> Option<super::plan::SizedTerm
         l1_bound: s.l1_bound,
         min_net: s.min_net,
         max_steps: s.max_steps,
-        read_gas: crate::live::gas::SIZED.read.of(cycle.legs[0].venue) + crate::live::gas::SIZED.read.of(cycle.legs[1].venue),
+        read_gas: cycle.legs.iter().map(|l| model.read.of(l.venue)).sum(),
+        plan4: s.plan4,
     })
 }
 
@@ -422,6 +475,7 @@ pub fn sized_verdict(outcome: super::plan::SizedOutcome) -> (U256, SizedVerdict)
                 beyond_steps: beyond_steps.to_string(),
                 steps: walked.steps,
                 ladder_end: walked.ladder_end,
+                model_gas: None,
             })
         }
         SizedOutcome::NoTrade(reason) => (U256::zero(), SizedVerdict {
@@ -432,7 +486,17 @@ pub fn sized_verdict(outcome: super::plan::SizedOutcome) -> (U256, SizedVerdict)
             beyond_steps: "0".into(),
             steps: 0,
             ladder_end: false,
+            model_gas: None,
         }),
+    }
+}
+
+/// P0-5: the gas the model prices `outcome` at: a trade's walk by `terms`,
+/// or the route's `NoTrade`.
+pub fn model_gas(arm: &Arm, terms: &super::plan::SizedTerms, outcome: &super::plan::SizedOutcome) -> u64 {
+    match outcome {
+        super::plan::SizedOutcome::Trade { walked, .. } => terms.trade_gas(walked),
+        super::plan::SizedOutcome::NoTrade(_) => arm.no_trade_gas(),
     }
 }
 
@@ -448,12 +512,25 @@ pub fn fire_gas(arm: &Arm, sized: Option<&SizedVerdict>) -> u64 {
 
 /// The arm's surplus in wei, which its bids per gas are swept on: a USDC
 /// arm's USDC units at the run's WETH price (R37), and nothing without one.
+/// P1-3: another start token's at its arm's rate.
 pub fn surplus_in_wei(arm: &Arm, weth_usd: f64) -> U256 {
     let surplus = U256::from_dec_str(&arm.surplus_wei).unwrap_or_default();
     match arm.start {
         None => surplus,
-        Some(_) => fire_gross(arm.start, surplus, weth_usd).wei.unwrap_or_default(),
+        Some(_) => fire_gross(arm.start, arm_rate(arm), surplus, weth_usd).wei.unwrap_or_default(),
     }
+}
+
+/// P1-3: whether `start` is a start token other than WETH and USDC.
+pub fn other_start(start: Option<Address>) -> bool {
+    start.is_some_and(|t| t != WETH && t != apex_exec::lean2::USDC)
+}
+
+/// The arm's rate, its start token's units a wei as the book stood when it
+/// was armed (R37's decision 4); None for WETH, or a line without one.
+pub fn arm_rate(arm: &Arm) -> Option<(U256, U256)> {
+    let [num, den] = arm.start_per_eth.as_ref()?;
+    Some((U256::from_dec_str(num).ok()?, U256::from_dec_str(den).ok()?))
 }
 
 /// A fire's gross, in its start token's units, in wei, and in USD (R37).
@@ -467,18 +544,26 @@ pub struct FireGross {
 }
 
 /// `gross` of the start token `start` (None: WETH) valued: USDC at a dollar,
-/// and in ETH at `weth_usd`; WETH at `weth_usd`. Reporting only: no arm is
-/// sized or sent on it.
-pub fn fire_gross(start: Option<Address>, gross: U256, weth_usd: f64) -> FireGross {
+/// and in ETH at `weth_usd`; WETH at `weth_usd`. P1-3: another start token in
+/// wei at `rate`, its arm's, and in USD from that at `weth_usd`; at nothing
+/// without a rate. Before P1-3 every token but WETH was valued as USDC: six
+/// decimals at a dollar. Reporting only: no arm is sized or sent on it.
+pub fn fire_gross(start: Option<Address>, rate: Option<(U256, U256)>, gross: U256, weth_usd: f64) -> FireGross {
     let priced = weth_usd.is_finite() && weth_usd > 0.0;
     let units = gross.low_u128() as f64;
     match start {
         None => FireGross { start_units: None, wei: Some(gross), usd: priced.then(|| units * weth_usd / 1e18) },
-        Some(_) => FireGross {
+        Some(t) if t == WETH => FireGross { start_units: None, wei: Some(gross), usd: priced.then(|| units * weth_usd / 1e18) },
+        Some(t) if t == apex_exec::lean2::USDC => FireGross {
             start_units: Some(gross),
             wei: priced.then(|| U256::from((units * 1e12 / weth_usd) as u128)),
             usd: Some(units / 1e6),
         },
+        Some(_) => {
+            let wei = rate.map(|r| super::threshold::to_wei(gross, r));
+            let usd = wei.filter(|_| priced).map(|w| w.low_u128() as f64 * weth_usd / 1e18);
+            FireGross { start_units: Some(gross), wei, usd }
+        }
     }
 }
 
@@ -539,18 +624,52 @@ fn read_lines<T: serde::de::DeserializeOwned>(base: &Path, now: u64, days: u64) 
     out
 }
 
-/// Judge every arm closed since the last run.
+/// Judge every arm closed since the last run. P0-5: then hold the sized
+/// lane's calibration to what was judged and what armed-live did.
 pub async fn run(config: &ShadowConfig) -> Result<RunReport, String> {
     let mut lanes = eval_lanes(config).into_iter();
     let first = lanes.next().ok_or("no lane to judge")?;
-    let mut report = run_lane(config, &first).await?;
+    let (mut report, _) = run_lane(config, &first).await?;
     if let Some(sized) = lanes.next() {
-        report.sized = Some(Box::new(run_lane(config, &sized).await?));
+        let (sized_report, judged) = run_lane(config, &sized).await?;
+        if let Some(c) = config.armed.sized.as_ref().and_then(|sz| sz.calibration.as_ref()) {
+            calibrate(c, config.evidence_ledger(), &judged, sized_report.cursor, now_ns() / 1_000_000)?;
+        }
+        report.sized = Some(Box::new(sized_report));
     }
     Ok(report)
 }
 
-async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, String> {
+/// P0-5: count a sized run's judged arms into the calibration file, once
+/// (its cursor past the file's), with what armed-live's ledger says it did
+/// with each, then derive and write it. It is written on every run, judged
+/// arms or none, so that its age says whether the evaluator runs.
+pub fn calibrate(
+    c: &crate::shadow::config::CalibrationConfig,
+    evidence: Option<&Path>,
+    judged: &[(Arm, Verdict)],
+    cursor: u64,
+    now_ms: u64,
+) -> Result<(), String> {
+    use super::calibration::{Calibration, Judged, LiveRead};
+    let what = |e: std::io::Error| format!("armed.sized.calibration {}: {e}", c.file.display());
+    let mut cal = Calibration::load(&c.file).map_err(what)?.unwrap_or_default();
+    let live = match evidence {
+        Some(path) => LiveRead::of(path, now_ms).map_err(|e| format!("armed.sized.calibration's live ledger {}: {e}", path.display()))?,
+        None => LiveRead { current: Vec::new(), archived: Vec::new() },
+    };
+    if cursor > cal.through_cursor {
+        let view = live.view();
+        let rows: Vec<Judged<'_>> = judged.iter().map(|(arm, verdict)| Judged { arm, verdict, live: view.of_arm(arm) }).collect();
+        cal.count(&rows, now_ms);
+        cal.through_cursor = cursor;
+    }
+    cal.live_ledger = evidence.map(Path::to_path_buf);
+    cal.derive(now_ms, c.days, &live.current);
+    cal.save(&c.file).map_err(what)
+}
+
+async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<(RunReport, Vec<(Arm, Verdict)>), String> {
     let urls: Vec<String> = config.rpc_http.iter().map(|u| u.expose().clone()).collect();
     let rpc: Arc<dyn RpcTransport> = Arc::new(
         FailoverTransport::connect(
@@ -580,13 +699,13 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
     let (span, lookback) = run_span_blocks(config.armed.block_time_ms);
     let (check, slack) = stale_blocks(config.armed.block_time_ms);
     let Some(Batch { arms: due, from, to, cursor: new_cursor, skipped }) = batch(due, span, lookback, check) else {
-        return Ok(report);
+        return Ok((report, Vec::new()));
     };
     report.skipped = skipped;
     if due.is_empty() {
         report.cursor = new_cursor;
         std::fs::write(&cursor_path, report.cursor.to_string()).map_err(|e| e.to_string())?;
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
     let pools: BTreeSet<Address> = due.iter().flat_map(|a| a.pools.iter().filter_map(|p| p.parse().ok())).collect();
     // R36: an armed pool may sit below the floor (a census target): every pool
@@ -644,14 +763,16 @@ async fn run_lane(config: &ShadowConfig, lane: &EvalLane) -> Result<RunReport, S
     let keys: Vec<(u64, String)> = fired.iter().map(|(_, k)| k.clone()).collect();
     let simulate: BTreeSet<usize> =
         sample_for_simulation(&keys, config.armed.eval_simulations_per_run).into_iter().map(|k| fired[k].0).collect();
+    let mut verdicts = Vec::with_capacity(judged.len());
     for (i, (arm, j)) in judged.iter().enumerate() {
         report.judged += 1;
         let v = verdict(&ctx, arm, j, shadowed[i], simulate.contains(&i), &mut report).await;
         ledger::append_line(&lane.verdicts, now, &v).map_err(|e| e.to_string())?;
+        verdicts.push(v);
     }
     report.cursor = new_cursor;
     std::fs::write(&cursor_path, report.cursor.to_string()).map_err(|e| e.to_string())?;
-    Ok(report)
+    Ok((report, judged.into_iter().map(|(arm, _)| arm).zip(verdicts).collect()))
 }
 
 struct Ctx<'a> {
@@ -709,8 +830,10 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         start: arm.start,
         gross_start: None,
         gross_usd: None,
+        start_per_eth: arm.start_per_eth.clone().filter(|_| other_start(arm.start)),
         sized: None,
         stale_start: j.stale.as_ref().map(|p| Position { block: p.block, tx_index: p.tx_index, tx: p.tx.clone(), flashblock: None }),
+        trigger_floor: None,
     };
     let Some(fire) = &j.fire else { return v };
     report.fired += 1;
@@ -725,7 +848,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
         Ok((gross, sized)) => {
             report.quoted += 1;
             v.sized = sized;
-            let g = fire_gross(arm.start, gross, ctx.weth_usd);
+            let g = fire_gross(arm.start, arm_rate(arm), gross, ctx.weth_usd);
             v.gross_wei = g.wei.map(|w| w.to_string());
             v.gross_start = g.start_units.map(|u| u.to_string());
             v.gross_usd = g.usd;
@@ -792,7 +915,7 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
     };
     let ours = v.ours;
     // R54: a bid under the validity pool's floor is not held.
-    let floor = ctx.config.armed.eval_validity_floor_wei_per_gas;
+    let floor = ctx.config.armed.validity_floor_wei_per_gas;
     let judge_bid = |bid: u128| land_held(&placement, ours, bid, rival_bid, floor);
     let surplus = surplus_in_wei(arm, ctx.weth_usd);
     let gross = v.gross_wei.as_deref().and_then(|g| U256::from_dec_str(g).ok());
@@ -807,7 +930,57 @@ async fn verdict(ctx: &Ctx<'_>, arm: &Arm, j: &eval::Judged, shadowed: bool, sim
     v.own = arm.bid_wei_per_gas.parse::<u128>().ok().map(judged);
     v.alt = arm.alt_bid_wei_per_gas.as_deref().and_then(|b| b.parse::<u128>().ok()).map(judged);
     v.base = Some(judged(1));
+    // P0-6: the trigger's liquidity at the fire, and each floor it fell under.
+    if let Some(floors) = &j.floors {
+        let bid = arm.bid_wei_per_gas.parse::<u128>().unwrap_or(0);
+        v.trigger_floor = Some(trigger_floor(ctx, arm, fire, floors, base_fee, bid).await);
+    }
     v
+}
+
+/// P0-6: a fire's trigger liquidity, and each swept floor it fell under, with
+/// where the arm would have fired instead: that refire quoted at the arm's
+/// own bid, as if it landed. A refire several floors share is quoted once.
+async fn trigger_floor(ctx: &Ctx<'_>, arm: &Arm, fire: &Point, floors: &eval::TriggerFloors, base_fee: u128, bid: u128) -> TriggerFloorVerdict {
+    let mut valued: BTreeMap<(u64, u64), (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut removed = Vec::new();
+    for (floor_bps, at) in floors.removed(fire) {
+        let (refire_outcome, refire_net_wei) = match at {
+            Some(r) => match valued.get(&(r.block, r.tx_index)) {
+                Some(known) => known.clone(),
+                None => {
+                    let value = refire_value(ctx, arm, r, (fire.block, base_fee), bid).await;
+                    valued.insert((r.block, r.tx_index), value.clone());
+                    value
+                }
+            },
+            None => (None, None),
+        };
+        let refire = at.map(|r| Position { block: r.block, tx_index: r.tx_index, tx: r.tx.clone(), flashblock: locate(ctx.flashblocks, r.block, r.tx_index) });
+        removed.push(RemovedFire { floor_bps, refire, refire_outcome, refire_net_wei });
+    }
+    TriggerFloorVerdict {
+        threshold: floors.threshold.to_string(),
+        at_fire: floors.at_fire.to_string(),
+        enforced_bps: arm.trigger_liquidity.as_ref().and_then(|t| t.floor_bps),
+        removed,
+    }
+}
+
+/// P0-6: a refire as the executor would size it there, and what it nets in
+/// wei at `bid` if it lands: its outcome, and its net. The fire's base fee
+/// stands for its own block's.
+async fn refire_value(ctx: &Ctx<'_>, arm: &Arm, at: &Point, (fire_block, fire_base_fee): (u64, u128), bid: u128) -> (Option<String>, Option<String>) {
+    let Ok((gross, sized)) = quote_at_fire(ctx.reads, ctx.specs, ctx.hooks, arm, at, ctx.logs).await else { return (None, None) };
+    let base_fee = if at.block == fire_block {
+        fire_base_fee
+    } else {
+        block_object(ctx.rpc, at.block, false).await.and_then(|b| hex_u128(b.get("baseFeePerGas")?)).unwrap_or(fire_base_fee)
+    };
+    let other: u128 = arm.other_wei.parse().unwrap_or(0);
+    let gas = fire_gas(arm, sized.as_ref());
+    let net = fire_gross(arm.start, arm_rate(arm), gross, ctx.weth_usd).wei.map(|g| net_wei(g, gas, base_fee, bid, other).to_string());
+    (sized.map(|z| z.outcome), net)
 }
 
 /// The book of `pools` as it stood after transaction `tx_index` of `block`: the
@@ -926,26 +1099,44 @@ async fn quote_at_fire(
 ) -> Result<(U256, Option<SizedVerdict>), String> {
     let pools: Vec<Address> = arm.pools.iter().filter_map(|p| p.parse().ok()).collect();
     let snap = book_after(reads, specs, hooks, &pools, fire.block, fire.tx_index, logs).await?;
-    let (_, cycles) = frontier::build_starts(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &snap);
-    let cycle = cycle_through(&cycles, &arm.pools).ok_or("the route is not in the reloaded pools")?;
+    let cycles = arm_cycles(arm, &snap)?;
+    let cycle = cycle_through(&cycles, arm.start.unwrap_or(WETH), &arm.pools).ok_or("the route is not in the reloaded pools")?;
     let wei = |s: &str| U256::from_dec_str(s).map_err(|e| e.to_string());
     // R40.1: a sized arm is judged at the size the executor would compute
     // there, at its own gas price: base fee and bid.
     if arm.sized.is_some() {
         let terms = sized_terms_of(arm, cycle).ok_or("the sized arm's terms do not read")?;
         let price = wei(&arm.base_fee_wei)?.saturating_add(wei(&arm.bid_wei_per_gas).unwrap_or_default());
-        let (gross, verdict) = sized_verdict(super::plan::sized_outcome(cycle, &snap, &terms, price, &crate::live::gas::LEAN));
+        let outcome = super::plan::sized_outcome(cycle, &snap, &terms, price, &crate::live::gas::LEAN);
+        let gas = model_gas(arm, &terms, &outcome);
+        let (gross, mut verdict) = sized_verdict(outcome);
+        verdict.model_gas = Some(gas);
         return Ok((gross, Some(verdict)));
     }
     Ok((super::plan::armed_gross(cycle, &snap, wei(&arm.size_wei)?, wei(&arm.mid)?, wei(&arm.output_wei)?)?, None))
 }
 
-/// The cycle through `pools` in leg order. Not by route hash: that carries
-/// each pool's fee, and a Slipstream fee moves with the tick, while the armed
-/// plan names only the pools.
-pub fn cycle_through<'a>(cycles: &'a BTreeMap<RouteId, Cycle>, pools: &[String; 2]) -> Option<&'a Cycle> {
+/// The cycle from `start` through `pools` in leg order. Not by route hash:
+/// that carries each pool's fee, and a Slipstream fee moves with the tick,
+/// while the armed plan names only the pools. By its start too (R37): WETH
+/// into a WETH/USDC pool, then out of another, and USDC into the first, then
+/// out of the second, pass the same pools in the same order, and are opposite
+/// trades.
+pub fn cycle_through<'a>(cycles: &'a BTreeMap<RouteId, Cycle>, start: Address, pools: &[String]) -> Option<&'a Cycle> {
     let pools: Vec<Address> = pools.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    cycles.values().find(|c| c.legs[0].pool == pools[0] && c.legs[1].pool == pools[1])
+    cycles.values().find(|c| c.start == start && c.legs.iter().map(|l| l.pool).eq(pools.iter().copied()))
+}
+
+/// The cycles an arm's route can be on `snap`, its pools reloaded: every
+/// two-pool cycle from WETH or USDC, and P1-2's route through the arm's
+/// pools when it names more than two. P1-3: and the route through them from
+/// its start token when that is another token: no two-pool cycle is
+/// enumerated from one.
+pub fn arm_cycles(arm: &Arm, snap: &BTreeMap<Address, Arc<crate::live::book::PoolSnapshot>>) -> Result<BTreeMap<RouteId, Cycle>, String> {
+    let pools: Vec<Address> = arm.pools.iter().map(|p| p.parse().map_err(|_| format!("the arm's pool {p} does not read"))).collect::<Result<_, _>>()?;
+    let named = pools.len() > 2 || other_start(arm.start);
+    let routes: Vec<(Address, Vec<Address>)> = if named { vec![(arm.start.unwrap_or(WETH), pools)] } else { Vec::new() };
+    Ok(frontier::build_routes(ChainId::BASE, &[WETH, apex_exec::lean2::USDC], &routes, snap).1)
 }
 
 /// The armed call simulated where it would have run: the fire block's earlier
@@ -1050,8 +1241,10 @@ async fn simulate(
     // R37: the executor the arm was built for; LeanExecutor2 before its
     // deploy runs its configured code. Code that does not read is no check.
     let executor = arm.executor.unwrap_or(config.executor.address);
-    // R40.1: `LeanExecutor3` before its deploy runs its configured code too.
-    let deployments = [config.armed.executor2.as_ref(), config.armed.sized.as_ref().map(|s| &s.executor3)];
+    // R40.1: `LeanExecutor3` before its deploy runs its configured code too,
+    // and P0-1's `LeanExecutor4`.
+    let sized = config.armed.sized.as_ref();
+    let deployments = [config.armed.executor2.as_ref(), sized.map(|s| &s.executor3), sized.and_then(|s| s.executor4.as_ref())];
     let pre = match deployments.into_iter().flatten().find(|e| e.address == executor) {
         Some(e) => match &e.runtime_code {
             Some(path) => Some(PreDeploy { code: format!("0x{}", std::fs::read_to_string(path).ok()?.trim().trim_start_matches("0x")) }),
@@ -1073,11 +1266,12 @@ async fn simulate(
 }
 
 /// The gross a simulated call's executor reported: the lean executor's
-/// `Profit(uint256 gross)` (R29), or R40.1's `Traded`'s `out − amountIn −
-/// lenderFee`.
+/// `Profit(uint256 gross)` (R29), R40.1's `Traded`'s `out − amountIn −
+/// lenderFee`, or P0-1's `out − amountIn`: `LeanExecutor4` borrows nothing.
 pub fn simulated_gross(call: &Value) -> Option<U256> {
     let profit = keccak256(b"Profit(uint256)");
     let traded: B256 = crate::canary::chain::TRADED.parse().ok()?;
+    let traded4: B256 = crate::canary::chain::TRADED4.parse().ok()?;
     call.get("logs").and_then(Value::as_array).and_then(|logs| {
         logs.iter().find_map(|l| {
             let t0: B256 = l.get("topics")?.get(0)?.as_str()?.parse().ok()?;
@@ -1087,6 +1281,8 @@ pub fn simulated_gross(call: &Value) -> Option<U256> {
                 word(0)
             } else if t0 == traded {
                 word(2)?.checked_sub(word(1)?)?.checked_sub(word(3)?)
+            } else if t0 == traded4 {
+                word(2)?.checked_sub(word(1)?)
             } else {
                 None
             }
@@ -1327,6 +1523,34 @@ pub struct Summary {
     /// R40.1: the sized lane's verdicts, summarised on their own (gate C).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sized: Option<Box<Summary>>,
+    /// P0-6: by tier group (`ordinary`, `tiers[k]`), then floor in bps of the
+    /// trigger's liquidity at the threshold: what the floor would have done
+    /// to the fires, at the arms' own bids. Empty but in the sized lane's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_floor: BTreeMap<String, BTreeMap<u32, FloorTally>>,
+}
+
+/// P0-6: one floor on one tier group's fires.
+#[derive(Debug, Default, Serialize)]
+pub struct FloorTally {
+    /// Unshadowed fires whose trigger liquidity was rebuilt.
+    pub fires: u64,
+    /// Fires under the floor: the arm would not have fired there.
+    pub removed: u64,
+    /// Removed fires whose own bid landed (optimistic), priced: ones that
+    /// would have exited early, the `NoTrade`s the floor prevents, and ones
+    /// that would have traded, the wins it gives up.
+    pub removed_no_trades: u64,
+    pub removed_trades: u64,
+    /// What the removed fires netted where their own bid landed, in USD: the
+    /// floor gives this up. Negative: it saves that much.
+    pub removed_net_usd_optimistic: f64,
+    pub removed_net_usd_pessimistic: f64,
+    /// Removed fires that would have fired again later in their window, and
+    /// those refires' net at the own bid were they all to land: an upper
+    /// bound, their landing not judged.
+    pub refires: u64,
+    pub refire_net_usd_bound: f64,
 }
 
 /// R40.1: one UTC day of the sized lane's fires.
@@ -1352,6 +1576,31 @@ pub fn summary(dir: &Path) -> Result<Summary, String> {
     let sized = summary_of(dir, "armed-sized-verdicts-")?;
     s.sized = (sized.arms_judged > 0).then(|| Box::new(sized));
     Ok(s)
+}
+
+/// P0-6: one fire, `v`, counted into its tier group's floors.
+fn floor_tally(by_floor: &mut BTreeMap<u32, FloorTally>, v: &Verdict, tf: &TriggerFloorVerdict, usd_of: &dyn Fn(&Option<String>) -> f64) {
+    let outcome = v.sized.as_ref().map(|z| z.outcome.starts_with("early_exit"));
+    for bps in TRIGGER_FLOORS_BPS {
+        let t = by_floor.entry(bps).or_default();
+        t.fires += 1;
+        let Some(r) = tf.removed.iter().find(|r| r.floor_bps == bps) else { continue };
+        t.removed += 1;
+        if let Some(own) = &v.own {
+            if own.landing.optimistic {
+                t.removed_no_trades += u64::from(outcome == Some(true));
+                t.removed_trades += u64::from(outcome == Some(false));
+                t.removed_net_usd_optimistic += usd_of(&own.net_wei);
+            }
+            if own.landing.pessimistic {
+                t.removed_net_usd_pessimistic += usd_of(&own.net_wei);
+            }
+        }
+        if r.refire.is_some() {
+            t.refires += 1;
+            t.refire_net_usd_bound += usd_of(&r.refire_net_wei);
+        }
+    }
 }
 
 /// One lane's verdict files in `dir`, by their name's prefix.
@@ -1388,7 +1637,13 @@ fn summary_of(dir: &Path, prefix: &str) -> Result<Summary, String> {
             s.ours += u64::from(v.ours);
             if let Some(z) = &v.sized {
                 // In the start token's units.
+                // P1-3: another start token's at its arm's rate.
+                let rate = v.start_per_eth.as_ref().and_then(|[n, d]| Some((U256::from_dec_str(n).ok()?, U256::from_dec_str(d).ok()?)));
                 let usd = |units: &str| {
+                    if other_start(v.start) {
+                        let wei = U256::from_dec_str(units).ok().zip(rate).map(|(u, r)| super::threshold::to_wei(u, r));
+                        return wei.map_or(0.0, |w| w.low_u128() as f64 / 1e18 * v.weth_usd);
+                    }
                     let units = units.parse::<f64>().unwrap_or(0.0);
                     if v.start == Some(apex_exec::lean2::USDC) { units / 1e6 } else { units / 1e18 * v.weth_usd }
                 };
@@ -1402,6 +1657,9 @@ fn summary_of(dir: &Path, prefix: &str) -> Result<Summary, String> {
                     d.simulated += 1;
                     d.sim_agreed += u64::from(sim.agrees);
                 }
+            }
+            if let Some(tf) = &v.trigger_floor {
+                floor_tally(s.trigger_floor.entry(super::calibration::TierGroup::of(v.rung).key()).or_default(), &v, tf, &usd_of);
             }
             for (judged, by_day) in [(&v.own, &mut s.own), (&v.alt, &mut s.alt), (&v.base, &mut s.base)] {
                 let Some(o) = judged else { continue };

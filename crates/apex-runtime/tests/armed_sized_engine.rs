@@ -184,6 +184,7 @@ fn pool(addr: Address, venue: Venue, tick: i32, fee_ppm: u32) -> PoolSnapshot {
         dynamic_fee: None,
         seq: 1,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -211,8 +212,10 @@ fn sized_settings(max_senders: usize, tiers: Vec<SpikeTier>, reserve: Reserve) -
         block_time_ms: 200,
         band_cap_bps: 20,
         liquidity_floor_bps: 9_800,
+        trigger_liquidity_floor_bps: None,
         tier2_multiple: 10,
         executor3: EXECUTOR3,
+        executor4: None,
         chain_id: 8453,
         max_size_wei: 5 * 10u128.pow(18),
         max_size_usdc: 12_000_000_000,
@@ -221,6 +224,7 @@ fn sized_settings(max_senders: usize, tiers: Vec<SpikeTier>, reserve: Reserve) -
         max_steps: 8,
         p_no_trade_ppm: 20_000,
         p_revert_ppm: 0,
+        measured: std::collections::BTreeMap::new(),
         reprice_for: Duration::MAX,
         workers: 1,
         l1_fee_bound_wei: 1_000_000_000_000,
@@ -340,14 +344,14 @@ fn a_spike_sender_waits_on_the_deeper_pool() {
 fn a_spike_legs_rank_follows_the_census_trigger_split() {
     assert_eq!(spike_rank(1_000.0, None, 0, true), 1_000.0, "without a split, R48's");
     assert_eq!(spike_rank(1_000.0, None, 1, false), 1_000.0 * LAGGARD_RANK);
-    assert_eq!(spike_rank(1_000.0, Some([0.0, 0.0]), 1, false), 1_000.0 * LAGGARD_RANK, "an empty split says nothing");
+    assert_eq!(spike_rank(1_000.0, Some(&[0.0, 0.0]), 1, false), 1_000.0 * LAGGARD_RANK, "an empty split says nothing");
     // Route #2 on 2026-11-20: its $2,169 trade began on the shallower pool.
-    let deep = spike_rank(2_224.0, Some([0.0, 2_169.0]), 0, true);
-    let shallow = spike_rank(2_224.0, Some([0.0, 2_169.0]), 1, false);
+    let deep = spike_rank(2_224.0, Some(&[0.0, 2_169.0]), 0, true);
+    let shallow = spike_rank(2_224.0, Some(&[0.0, 2_169.0]), 1, false);
     assert!(shallow > 10.0 * deep, "{shallow} against {deep}");
     assert!(shallow <= 2_224.0, "never more than the route's value");
-    let leader = spike_rank(1_000.0, Some([20.0, 0.0]), 1, true);
-    let one_trade = spike_rank(1_000.0, Some([20.0, 0.0]), 0, false);
+    let leader = spike_rank(1_000.0, Some(&[20.0, 0.0]), 1, true);
+    let one_trade = spike_rank(1_000.0, Some(&[20.0, 0.0]), 0, false);
     assert!(leader > one_trade, "$20 of trades does not outweigh depth: {leader} against {one_trade}");
 }
 
@@ -362,7 +366,7 @@ fn a_spike_sender_waits_where_the_census_saw_the_trades_start() {
     snap.insert(UNI, Arc::new(p));
     let e = e
         .with_rank(Arc::new(|c| if c.legs[0].pool == CAKE { 7.0 } else { 0.0 }))
-        .with_trigger_usd(Arc::new(|c| (c.legs[0].pool == CAKE).then_some([500.0, 0.0])));
+        .with_trigger_usd(Arc::new(|c| (c.legs[0].pool == CAKE).then(|| vec![500.0, 0.0])));
     let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
     let spikes: Vec<_> = arms(&lines).into_iter().filter(|a| a.rung >= SPIKE_TIER_BASE).collect();
     assert_eq!(spikes.len(), 1);
@@ -502,6 +506,28 @@ fn an_unchanged_arm_renews_and_a_size_change_alone_does_not_rearm() {
     assert!(arms(&after).is_empty(), "the executor sizes: a deeper pool is the same arm");
 }
 
+/// P1-4: each sender's window ends on its own phase, slot k of 16 at 50k/16
+/// blocks past a multiple of 50, and a renewal at its end takes a whole
+/// window: the lane's senders renew a few at a time, not in one block.
+#[test]
+fn each_sender_s_window_ends_on_its_own_phase() {
+    let (e, snap) = engine(16);
+    let first = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+    let ends: BTreeMap<u16, u64> = arms(&first).iter().map(|a| (a.sender_slot, a.to_block)).collect();
+    assert_eq!(ends, BTreeMap::from([(0, 1_050), (1, 1_003), (2, 1_006), (3, 1_009)]));
+    let slot_of: BTreeMap<u64, u16> = arms(&first).iter().map(|a| (a.arm_id, a.sender_slot)).collect();
+    for head in [1_003, 1_006, 1_009, 1_050] {
+        let lines = e.tick(&snap, head, 300_000, &px(), (head - 999) * 200_000_000, 10_000_000_000_000_000, 1_500_000_000);
+        let renewed: Vec<(u16, u64)> = lines
+            .iter()
+            .filter_map(|l| if let ArmedLine::Renew { arm_id, to_block, .. } = l { Some((slot_of[arm_id], *to_block)) } else { None })
+            .collect();
+        assert_eq!(renewed.len(), 1, "head {head}: the one window ending there: {renewed:?}");
+        assert_eq!(renewed[0], (*ends.iter().find(|(_, end)| **end == head).unwrap().0, head + 50), "head {head}");
+        assert!(arms(&lines).is_empty(), "head {head}: renewed, not re-armed");
+    }
+}
+
 #[test]
 fn a_moved_price_rearms_once_its_sender_is_free() {
     let (e, snap) = engine(16);
@@ -511,7 +537,9 @@ fn a_moved_price_rearms_once_its_sender_is_free() {
     let mut p = snap[&UNI].moved(Move::Tick(-197_330)).unwrap();
     p.seq = 2;
     moved.insert(UNI, Arc::new(p));
-    let busy = e.tick(&moved, 1_010, 300_000, &px(), 2_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
+    // P1-4: the four senders' windows end on their phases, 1,050, 1,003,
+    // 1,006 and 1,009: at 1,002 every one is still pending.
+    let busy = e.tick(&moved, 1_002, 300_000, &px(), 2_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
     assert!(arms(&busy).is_empty(), "changed, but its sender is pending");
     let freed = e.tick(&moved, 1_000 + 51, 300_000, &px(), 11_000_000_000, 10_000_000_000_000_000, 1_500_000_000);
     let new: Vec<_> = arms(&freed).into_iter().filter(|a| !ids.contains(&a.arm_id)).collect();
@@ -664,6 +692,52 @@ fn a_sized_arm_bounds_its_other_pool_on_the_adverse_side_alone() {
         assert_eq!(other.len(), 2, "one price bound and the floor: {other:?}");
         assert_eq!(trigger.len(), 1, "{trigger:?}");
         assert_ne!(other[0]["params"]["op"], trigger[0]["params"]["op"], "arm {}: {other:?} against {trigger:?}", a.arm_id);
+    }
+}
+
+/// P0-6: every sized arm on a concentrated trigger records the trigger's
+/// liquidity word and what the engine priced its threshold with, among the
+/// words the evaluator starts from. Unset, the floor is only measured: the
+/// trigger's price is its one predicate. Set, the arm holds the word to the
+/// floor's share of the threshold's liquidity.
+#[test]
+fn a_sized_arm_records_its_trigger_s_liquidity_and_holds_it_to_a_floor_when_set() {
+    for floor in [None, Some(9_000u32)] {
+        let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
+            [(UNI, pool(UNI, Venue::UniswapV3, -197_350, 500)), (CAKE, pool(CAKE, Venue::PancakeV3, -197_350, 100))]
+                .into_iter()
+                .map(|(a, p)| (a, Arc::new(p)))
+                .collect();
+        let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+        let settings = SizedSettings { trigger_liquidity_floor_bps: floor, ..sized_settings(16, Vec::new(), Reserve::NoTrade) };
+        let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+        let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+        let armed = arms(&lines);
+        assert_eq!(armed.len(), 4, "{floor:?}: a floor changes no arm's choice");
+        for a in &armed {
+            let pool = &a.pools[usize::from(a.trigger_leg)];
+            let t = a.trigger_liquidity.as_ref().expect("a concentrated trigger's liquidity");
+            assert_eq!(&t.address, pool, "the pool's own storage");
+            assert_eq!(t.slot, if *pool == format!("{UNI:#x}") { "0x4" } else { "0x5" });
+            assert_eq!(t.threshold, L.to_string(), "the threshold sits in the pool's one range");
+            assert_eq!(t.floor_bps, floor);
+            assert!(a.start_words.iter().any(|w| w.address == t.address && w.slot == t.slot), "the evaluator rebuilds the word");
+            let v = serde_json::to_value(&a.predicates).unwrap();
+            let on_trigger: Vec<&serde_json::Value> = v.as_array().unwrap().iter().filter(|p| p["params"]["address"].as_str() == Some(pool.as_str())).collect();
+            match floor {
+                None => assert_eq!(on_trigger.len(), 1, "the trigger's price alone: {on_trigger:?}"),
+                Some(bps) => {
+                    assert_eq!(on_trigger.len(), 2, "the price and the floor: {on_trigger:?}");
+                    let f = on_trigger[1];
+                    assert_eq!(f["params"]["slot"], t.slot.as_str());
+                    assert_eq!(f["params"]["mask"], "0xffffffffffffffffffffffffffffffff");
+                    assert_eq!(f["params"]["op"], ">=");
+                    assert_eq!(f["params"]["value"], format!("{:#x}", U256::from(L) * U256::from(bps) / U256::from(10_000)));
+                }
+            }
+            let back: apex_runtime::armed::lines::ArmedLine = serde_json::from_str(&serde_json::to_string(&ArmedLine::Arm(Box::new((*a).clone()))).unwrap()).unwrap();
+            assert_eq!(back, ArmedLine::Arm(Box::new((*a).clone())), "the line reads back");
+        }
     }
 }
 
@@ -940,8 +1014,8 @@ fn the_sized_engine_asks_each_cycle_s_winners_in_its_start_token() {
     let settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
     let asked: Arc<std::sync::Mutex<BTreeSet<(Address, Address, Address)>>> = Arc::default();
     let seen = Arc::clone(&asked);
-    let e = SizedEngine::new(cycles.clone(), settings, BTreeSet::new()).with_bids(Arc::new(move |start, a, b| {
-        seen.lock().unwrap().insert((start, a, b));
+    let e = SizedEngine::new(cycles.clone(), settings, BTreeSet::new()).with_bids(Arc::new(move |start, pools: &[Address]| {
+        seen.lock().unwrap().insert((start, pools[0], pools[1]));
         apex_runtime::armed::targets::RouteWinners::unbanded(vec![0])
     }));
     let px = Pricing { start_per_eth: apex_runtime::armed::threshold::start_per_eth(&snap), ..px() };
@@ -951,4 +1025,234 @@ fn the_sized_engine_asks_each_cycle_s_winners_in_its_start_token() {
     assert!(asked.iter().any(|(s, _, _)| *s == WETH), "a WETH cycle asked in WETH: {asked:?}");
     let routes: BTreeSet<_> = cycles.values().map(|c| (c.start, c.legs[0].pool, c.legs[1].pool)).collect();
     assert!(asked.is_subset(&routes), "only cycles' own (start, pools): {asked:?}");
+}
+
+// ------------------------------------------------- P0-1: LeanExecutor4
+
+const EXECUTOR4: Address = address!("00000000000000000000000000000000000e3e04");
+
+/// P0-1, P0-2: the same pair's limit under `LeanExecutor4`'s model: no
+/// lender's extra, its reads, hops and overhead, and its own walk step.
+const fn limit4() -> u64 {
+    use apex_runtime::live::gas::{LEAN4, SIZED4};
+    let most = SIZED4.read.uniswap_v3
+        + SIZED4.read.pancake_v3
+        + LEAN4.hop.uniswap_v3
+        + LEAN4.hop.pancake_v3
+        + SIZED4.overhead
+        + 8 * (LEAN.crossing_up.pancake_v3 + SIZED4.step);
+    (most * 5).div_ceil(4)
+}
+
+/// P0-1: with `LeanExecutor4` configured every arm is plan 4's: sent to it,
+/// borrowing nothing, so sized to the whole cap whatever a lender holds, and
+/// priced, limited and reserved by its own model.
+#[test]
+fn with_lean_executor4_every_arm_is_plan4s() {
+    use apex_runtime::armed::lines::Plan4;
+    use apex_runtime::live::gas::{HOOK_SAVING4, LEAN4, SIZED4};
+    let (_, snap) = engine(16);
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+    settings.executor4 = Some(EXECUTOR4);
+    assert_eq!(settings.executor(), EXECUTOR4);
+    let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+    // Balancer holds 1 WETH: plan 3 would size to it; plan 4 borrows nothing.
+    let mut p = px();
+    p.lenders = Some(apex_runtime::live::lenders::Lenders { balancer: U256::exp10(18), morpho: None });
+    let lines = e.tick(&snap, 1_000, 300_000, &p, 1, 10_000_000_000_000_000, 1_500_000_000);
+    let armed = arms(&lines);
+    assert_eq!(armed.len(), 4, "two cycles, a trigger leg each way, tier 1 each");
+    for a in &armed {
+        let sized = a.sized.as_ref().expect("a sized arm");
+        assert_eq!(a.executor, Some(EXECUTOR4));
+        assert_eq!(a.lender, "none");
+        assert_eq!(sized.plan4, Some(Plan4 { hook_saving: HOOK_SAVING4, step_gas: SIZED4.step, cached: 0 }), "no hooked pool");
+        assert_eq!(sized.cap, (5 * 10u128.pow(18)).to_string(), "the size cap, not the lender's holding");
+        assert_eq!(u64::from(sized.gas_overhead), SIZED4.overhead);
+        assert_eq!(u64::from(sized.swap_gas), LEAN4.hop.uniswap_v3 + LEAN4.hop.pancake_v3);
+        assert_eq!(a.no_trade_gas(), SIZED4.read.uniswap_v3 + SIZED4.read.pancake_v3);
+        assert_eq!(a.gas_limit, limit4(), "the route's own limit, by plan 4's model");
+        assert!(a.calldata.starts_with("0x3a276523"), "run(bytes)");
+        let data = alloy_primitives::hex::decode(&a.calldata[2..]).unwrap();
+        assert_eq!(data.len(), 68 + 192, "a 185-byte plan");
+        assert_eq!(data[68], 2, "two hops");
+        assert_eq!(&data[69..89], WETH.as_slice(), "from WETH");
+    }
+    // The same pair under plan 3 sizes to what Balancer holds.
+    let (e3, _) = engine(16);
+    let three = e3.tick(&snap, 1_000, 300_000, &p, 1, 10_000_000_000_000_000, 1_500_000_000);
+    assert!(arms(&three).iter().all(|a| a.executor == Some(EXECUTOR3) && a.sized.as_ref().unwrap().cap == 10u128.pow(18).to_string()));
+}
+
+/// P0-7: on a pair with a hooked pool, an arm whose trigger is the hooked
+/// pool expects the hook's fee cached when it fires, behind the trigger's
+/// swap in the block: its model prices that hop `hookSaving` less, so its bid
+/// is that much higher a gas. Its plan's swap gas and its limit stay at the
+/// block's first swap's, as every other arm's on the pair.
+#[test]
+fn a_hooked_trigger_is_priced_cached_and_its_plan_and_limit_are_not() {
+    use apex_runtime::live::gas::{HOOK_SAVING4, LEAN4};
+    const HOOKED: Address = address!("00000000000000000000000000000000000000a4");
+    let snap: BTreeMap<Address, Arc<PoolSnapshot>> =
+        [pool(UNI, Venue::UniswapV3, -197_350, 500), pool(HOOKED, Venue::SlipstreamHook, -197_350, 100)]
+            .into_iter()
+            .map(|p| (p.spec.pool, Arc::new(p)))
+            .collect();
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+    settings.executor4 = Some(EXECUTOR4);
+    let e = SizedEngine::new(cycles, settings, BTreeSet::new());
+    let lines = e.tick(&snap, 1_000, 300_000, &px(), 1, 10_000_000_000_000_000, 1_500_000_000);
+    let armed = arms(&lines);
+    assert_eq!(armed.len(), 4, "both cycles, both triggers");
+    let swap = u32::try_from(LEAN4.hop.uniswap_v3 + LEAN4.hop.slipstream_hook).unwrap();
+    let mut by_trigger = BTreeMap::new();
+    for a in &armed {
+        let sized = a.sized.as_ref().unwrap();
+        let p4 = sized.plan4.expect("a plan 4 arm");
+        let hooked = a.venues[usize::from(a.trigger_leg)] == "SlipstreamHook";
+        assert_eq!(p4.cached, u8::from(hooked), "{:?} triggered on leg {}", a.venues, a.trigger_leg);
+        assert_eq!((p4.hook_saving, sized.swap_gas), (HOOK_SAVING4, swap), "the plan prices the first swap");
+        by_trigger.entry(hooked).or_insert_with(Vec::new).push(a.gas_limit);
+    }
+    assert_eq!(by_trigger.len(), 2, "arms on both triggers");
+    let limits: BTreeSet<u64> = by_trigger.values().flatten().copied().collect();
+    assert_eq!(limits.len(), 1, "one limit for the pair, whichever pool triggers: {limits:?}");
+}
+
+// ------------------------------------------------------------- P0-3: the validity floor
+
+/// P0-3: the validity floor lifts the ordinary arms' bids to it and leaves
+/// the spike arms where they were. The spike tiers are anchored on the
+/// ordinary points at the rules' own bids, so even an ordinary cap under the
+/// floor, which leaves no ordinary arm, moves no spike arm.
+#[test]
+fn the_validity_floor_lifts_ordinary_bids_and_moves_no_spike_arm() {
+    let floor = 1_000_000u128;
+    let spikes = |v: &[&apex_runtime::armed::lines::Arm]| {
+        v.iter().filter(|a| a.rung >= SPIKE_TIER_BASE).map(|a| (a.route_hash.clone(), a.trigger_leg, a.step, a.bid_wei_per_gas.clone())).collect::<BTreeSet<_>>()
+    };
+    let (bare, snap) = engine_with(6, vec![tier(2)], Reserve::WorstCase);
+    let bare_lines = bare.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let before = arms(&bare_lines);
+    assert!(before.iter().any(|a| a.rung < SPIKE_TIER_BASE && a.bid_wei_per_gas == "0"), "no winners: ordinary arms bid nothing");
+    assert_eq!(spikes(&before).len(), 2);
+
+    let (floored, _) = engine_with(6, vec![tier(2)], Reserve::WorstCase);
+    let floored_lines = floored.with_validity_floor(floor).tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let after = arms(&floored_lines);
+    assert_eq!(spikes(&after), spikes(&before), "the spike arms are unmoved");
+    let ordinary: Vec<_> = after.iter().filter(|a| a.rung < SPIKE_TIER_BASE).collect();
+    assert!(!ordinary.is_empty(), "the fixture pays the floor's tip");
+    for a in &ordinary {
+        assert_eq!(a.bid_wei_per_gas, floor.to_string());
+        assert_eq!(a.bid_model.as_deref(), Some("validity_floor"));
+    }
+
+    let (_, cycles) = frontier::build(ChainId(8453), WETH, &snap);
+    let mut s = sized_settings(6, vec![tier(2)], Reserve::WorstCase);
+    s.max_priority_wei_per_gas = floor - 1;
+    let capped = SizedEngine::new(cycles, s, BTreeSet::new()).with_validity_floor(floor);
+    let capped_lines = capped.tick(&snap, 1_000, 300_000, &px(), 1, BUDGET, 1_500_000_000);
+    let capped_arms = arms(&capped_lines);
+    assert!(capped_arms.iter().all(|a| a.rung >= SPIKE_TIER_BASE), "an ordinary cap under the floor: no ordinary arm");
+    assert_eq!(spikes(&capped_arms), spikes(&before), "and the same spike arms");
+}
+
+// ------------------------------------------------------------- P0-1c: Aerodrome's fee in plan 4
+
+mod aerodrome_fee {
+    use super::*;
+    use apex_runtime::armed::lines::Word;
+    use apex_runtime::armed::predicate::{aerodrome_custom_fee_slot, Op, Predicate};
+    use apex_runtime::live::cp::{self, Loaded, Reserves};
+
+    const AERO: Address = address!("cDAC0d6c6C59727a65F871236188350531885C43");
+    const FUNDS: u128 = 10_000_000_000_000_000;
+
+    /// WETH/USDC on Uniswap v3 and Aerodrome v2 at one price, Aerodrome at
+    /// 0.3%: its `customFee` word as given, `None` for not read.
+    fn aero_book(custom_fee: Option<u64>, seq: u64) -> BTreeMap<Address, Arc<PoolSnapshot>> {
+        let spec = PoolSpec { pool: AERO, venue: Venue::AerodromeV2, token0: WETH, token1: USDC, fee_ppm: 3_000, depth_usd: 4.9e6, v4: None };
+        // Uniswap's price at tick −197,350.
+        let reserves = Reserves { reserve0: U256::from(1_823_383_892_520_317_644_689u128), reserve1: U256::from(4_903_486_964_987u128) };
+        let loaded = Loaded { reserves, fee_ppm: 3_000, decimals: (18, 6), factory: Venue::AerodromeV2.factory(), custom_fee: custom_fee.unwrap_or(0) };
+        let mut aero = cp::snapshot(&spec, loaded, Default::default(), 100);
+        (aero.custom_fee, aero.seq) = (custom_fee, seq);
+        [pool(UNI, Venue::UniswapV3, -197_350, 500), aero].into_iter().map(|p| (p.spec.pool, Arc::new(p))).collect()
+    }
+
+    fn engine(snap: &BTreeMap<Address, Arc<PoolSnapshot>>, executor4: bool) -> SizedEngine {
+        let (_, cycles) = frontier::build(ChainId(8453), WETH, snap);
+        let mut settings = sized_settings(16, Vec::new(), Reserve::WorstCase);
+        settings.executor4 = executor4.then_some(EXECUTOR4);
+        SizedEngine::new(cycles, settings, BTreeSet::new())
+    }
+
+    fn on_factory(a: &apex_runtime::armed::lines::Arm) -> Vec<Predicate> {
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        a.predicates.iter().filter(|p| matches!(p, Predicate::Storage { address, .. } if *address == factory)).cloned().collect()
+    }
+
+    /// P0-1c: a plan 4 arm through an Aerodrome v2 pool carries the pool's
+    /// fee and is held to it, by the factory's words as they stood, which it
+    /// records as start words for the evaluator. Plan 3, which reads the fee
+    /// at execution, carries no such predicate; and under plan 4 a pool whose
+    /// word was not read is not armed.
+    #[test]
+    fn a_plan4_arm_through_aerodrome_is_held_to_the_fee_it_carries() {
+        let factory = format!("{:#x}", Venue::AerodromeV2.factory());
+        let slot = format!("{:#x}", aerodrome_custom_fee_slot(AERO));
+        let zero = format!("{:#x}", U256::zero());
+        let snap = aero_book(Some(0), 1);
+        let armed = engine(&snap, true).tick(&snap, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let armed = arms(&armed);
+        assert!(!armed.is_empty(), "the pair arms");
+        for a in &armed {
+            assert_eq!(a.executor, Some(EXECUTOR4));
+            assert_eq!(
+                on_factory(a),
+                vec![
+                    Predicate::Storage { address: factory.clone(), slot: slot.clone(), mask: None, op: Op::AtMost, value: zero.clone() },
+                    Predicate::Storage { address: factory.clone(), slot: "0x2".into(), mask: None, op: Op::AtMost, value: "0x1e".into() },
+                ],
+                "the word 0, and the volatile fee at most the plan's 30 bps"
+            );
+            assert!(a.start_words.contains(&Word { address: factory.clone(), slot: slot.clone(), value: zero.clone() }));
+            assert!(a.start_words.contains(&Word { address: factory.clone(), slot: "0x2".into(), value: "0x1e".into() }));
+            assert!(matches!(a.predicates.last(), Some(Predicate::BlockNumber { op: Op::AtMost, .. })), "the bound stays last");
+        }
+        let three = engine(&snap, false).tick(&snap, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let three = arms(&three);
+        assert!(!three.is_empty() && three.iter().all(|a| a.executor == Some(EXECUTOR3) && on_factory(a).is_empty()));
+        let unread = aero_book(None, 1);
+        assert!(arms(&engine(&unread, true).tick(&unread, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000)).is_empty());
+    }
+
+    /// P0-1c: a renewal keeps an arm's predicates, so a change to the fee's
+    /// words is a new arm, even one that leaves the threshold, band and bid
+    /// where they were: the fee manager setting the pool its own fee, equal
+    /// to the volatile fee it paid.
+    #[test]
+    fn a_changed_fee_word_makes_a_new_arm_where_a_renewal_would_keep_a_false_guard() {
+        let (before, after) = (aero_book(Some(0), 1), aero_book(Some(30), 2));
+        let e = engine(&before, true);
+        let first = e.tick(&before, 1_000, 300_000, &px(), 1, FUNDS, 1_500_000_000);
+        let n = arms(&first).len();
+        assert!(n > 0);
+        let again = e.tick(&before, 1_051, 300_000, &px(), 11_000_000_000, FUNDS, 1_500_000_000);
+        assert!(arms(&again).is_empty(), "nothing changed: renewals");
+        assert_eq!(again.iter().filter(|l| matches!(l, ArmedLine::Renew { .. })).count(), n);
+        let changed = e.tick(&after, 1_102, 300_000, &px(), 21_000_000_000, FUNDS, 1_500_000_000);
+        let rearmed = arms(&changed);
+        assert_eq!(rearmed.len(), n, "every arm made again, none renewed");
+        assert!(!changed.iter().any(|l| matches!(l, ArmedLine::Renew { .. })));
+        let slot = format!("{:#x}", aerodrome_custom_fee_slot(AERO));
+        for a in &rearmed {
+            let guard = on_factory(a);
+            assert_eq!(guard.len(), 2);
+            assert!(guard.iter().all(|p| matches!(p, Predicate::Storage { slot: s, .. } if *s == slot)), "its own fee: the word alone");
+        }
+    }
 }

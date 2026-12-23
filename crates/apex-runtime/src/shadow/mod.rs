@@ -407,8 +407,13 @@ pub fn load_targets(armed: &config::ArmedConfig, now_unix: u64) -> Result<Option
 pub fn armed_cycles(targets: Option<&Targets>, all: &BTreeMap<RouteId, Cycle>) -> BTreeMap<RouteId, Cycle> {
     match targets {
         None => all.clone(),
-        Some(t) => all.iter().filter(|(_, c)| t.has_route(c.start, c.legs[0].pool, c.legs[1].pool)).map(|(k, c)| (*k, c.clone())).collect(),
+        Some(t) => all.iter().filter(|(_, c)| t.route_through(c.start, &route_of(c)).is_some()).map(|(k, c)| (*k, c.clone())).collect(),
     }
+}
+
+/// A cycle's pools in leg order: how the census names its route.
+pub fn route_of(c: &Cycle) -> Vec<Address> {
+    c.legs.iter().map(|l| l.pool).collect()
 }
 
 /// R36: the targeted pools with no inventory record: never loaded, so never
@@ -659,7 +664,38 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
         .map(|(a, p)| (*a, Arc::clone(p)))
         .collect();
     let (frontier, cycles) = frontier::build(base, WETH, &over_floor);
-    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_starts(base, &[WETH, apex_exec::lean2::USDC], &everything).1);
+    // P1-2: the census's routes of three or four pools are cycles only for
+    // LeanExecutor4, the one executor that sizes them: built only when the
+    // sized lane trades on it, and armed by that lane alone. P1-3: so are its
+    // routes in a start token other than WETH and USDC.
+    let (longer, others) = match (&targets, config.armed.sized.as_ref().and_then(|sz| sz.executor4.as_ref())) {
+        (Some(t), Some(_)) => (t.longer_routes(), t.other_start_routes()),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let named: Vec<(Address, Vec<Address>)> = longer.iter().chain(others.iter().filter(|r| r.1.len() == 2)).cloned().collect();
+    let armed_set = armed_cycles(targets.as_ref(), &frontier::build_routes(base, &[WETH, apex_exec::lean2::USDC], &named, &everything).1);
+    if !longer.is_empty() {
+        let built = armed_set.values().filter(|c| c.legs.len() > 2).count();
+        info!(routes = longer.len(), cycles = built, "the sized lane arms the census's longer routes on LeanExecutor4");
+        if built < longer.len() {
+            warn!(missing = longer.len() - built, "a longer route's pools are not all loaded, or do not chain: it is not armed");
+        }
+    }
+    if !others.is_empty() {
+        let built: Vec<&frontier::Cycle> = armed_set.values().filter(|c| crate::armed::targets::is_other_start(c.start)).collect();
+        let tokens: std::collections::BTreeSet<Address> = others.iter().map(|r| r.0).collect();
+        info!(routes = others.len(), cycles = built.len(), tokens = tokens.len(), "the sized lane arms the census's routes in other start tokens on LeanExecutor4");
+        if built.len() < others.len() {
+            warn!(missing = others.len() - built.len(), "a route in another start token has pools not all loaded, or that do not chain: it is not armed");
+        }
+        // Priced only at the book's rate for its start token: from a pool
+        // pairing it with WETH or USDC.
+        for token in tokens {
+            if crate::armed::threshold::start_rate(&everything, token).is_none() {
+                warn!(%token, "no loaded pool pairs this start token with WETH or USDC: its routes are never priced");
+            }
+        }
+    }
     if targets.is_some() {
         info!(cycles = armed_set.len(), "the arming engine arms the targeted routes' cycles");
     }
@@ -810,17 +846,18 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     // R40.1: the sized lane, beside R39's on the same book: built only on
     // its executor's configured code. Live refuses to boot without it; in
     // shadow it is left out with a warning.
+    // P0-1: the lane's executor is `LeanExecutor4` when configured.
     let armed_sized = match &config.armed.sized {
         Some(sz) => {
-            let e = &sz.executor3;
+            let (name, e) = sz.lane_executor();
             let found = match &e.runtime_code {
                 Some(path) => std::fs::read_to_string(path)
-                    .map_err(|err| format!("armed.sized.executor3.runtime_code {}: {err}", path.display()))
-                    .and_then(|t| alloy_primitives::hex::decode(t.trim()).map_err(|err| format!("armed.sized.executor3.runtime_code: {err}")))
+                    .map_err(|err| format!("{name}.runtime_code {}: {err}", path.display()))
+                    .and_then(|t| alloy_primitives::hex::decode(t.trim()).map_err(|err| format!("{name}.runtime_code: {err}")))
                     .map(alloy_primitives::keccak256),
-                None => reads.code_hash(e.address, head).await.map_err(|err| format!("armed.sized.executor3's code: {err}")),
+                None => reads.code_hash(e.address, head).await.map_err(|err| format!("{name}'s code: {err}")),
             };
-            match found.and_then(|h| config::check_executor3_hash(e, h)) {
+            match found.and_then(|h| sz.check_lane_executor_hash(h)) {
                 Ok(()) => {
                     let a = &config.armed;
                     let settings = crate::armed::sized::SizedSettings {
@@ -829,8 +866,10 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         block_time_ms: a.block_time_ms,
                         band_cap_bps: sz.band_cap_bps,
                         liquidity_floor_bps: a.liquidity_floor_bps,
+                        trigger_liquidity_floor_bps: sz.trigger_liquidity_floor_bps,
                         tier2_multiple: sz.tier2_multiple,
-                        executor3: e.address,
+                        executor3: sz.executor3.address,
+                        executor4: sz.executor4.as_ref().map(|e| e.address),
                         chain_id: base.0,
                         max_size_wei: a.max_size_wei,
                         max_size_usdc: a.max_size_usdc,
@@ -839,6 +878,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                         max_steps: sz.max_steps,
                         p_no_trade_ppm: sz.p_no_trade_ppm,
                         p_revert_ppm: sz.p_revert_ppm,
+                        measured: measured_rates(sz),
                         reprice_for: crate::armed::engine::REPRICE_FOR,
                         workers: crate::armed::engine::workers(),
                         l1_fee_bound_wei: a.l1_fee_bound_wei,
@@ -850,19 +890,22 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                     let ranked = targets.clone();
                     let split = targets.clone();
                     let engine = crate::armed::sized::SizedEngine::new(armed_set.clone(), settings, unarmable.clone())
-                        .with_bids(Arc::new(move |start, start_in, other| t.as_ref().map_or_else(Default::default, |t| t.winners_for(start, start_in, other))))
+                        .with_bids(Arc::new(move |start, pools: &[Address]| t.as_ref().map_or_else(Default::default, |t| t.winners_through(start, pools))))
                         // R43: a spike tier's senders go where the census found the most value.
-                        .with_rank(Arc::new(move |c| ranked.as_ref().map_or(0.0, |t| t.usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
+                        .with_rank(Arc::new(move |c| ranked.as_ref().map_or(0.0, |t| t.usd_through(c.start, &route_of(c)))))
                         // R49: and wait on the pool its trades began on.
-                        .with_trigger_usd(Arc::new(move |c| split.as_ref().and_then(|t| t.trigger_usd_for(c.start, c.legs[0].pool, c.legs[1].pool))))
-                        .with_contest(contest.clone(), config.armed.bid_model);
+                        .with_trigger_usd(Arc::new(move |c| split.as_ref().and_then(|t| t.trigger_split(c.start, &route_of(c)))))
+                        .with_contest(contest.clone(), config.armed.bid_model)
+                        // P0-3: no bid under the validity pool's floor.
+                        .with_validity_floor(config.armed.validity_floor_wei_per_gas);
                     if let Some(path) = &config.armed.moves {
                         if let Ok(snap) = crate::armed::moves::MovesSnapshot::load(path) {
                             let _ = engine.restore_moves(&snap);
                         }
                     }
                     info!(
-                        executor3 = %e.address,
+                        executor = %e.address,
+                        plan = if sz.executor4.is_some() { 4 } else { 3 },
                         mode = ?sz.mode,
                         senders = sz.max_senders,
                         spike_tiers = sz.tiers.len(),
@@ -874,7 +917,7 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                 }
                 Err(why) if sz.mode == config::ArmedMode::Live => return Err(ShadowError::Boot(why)),
                 Err(why) => {
-                    warn!(%why, "LeanExecutor3 is not the configured code: the sized lane arms nothing");
+                    warn!(%why, "the sized lane's executor is not the configured code: the sized lane arms nothing");
                     None
                 }
             }
@@ -884,9 +927,11 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     let armed = Arc::new(crate::armed::engine::Engine::new(armed_set.clone(), engine_settings, unarmable)
     .with_bids({
         let t = targets.clone();
-        Arc::new(move |start, start_in, other| t.as_ref().map_or_else(Default::default, |t| t.winners_for(start, start_in, other)))
+        Arc::new(move |start, pools: &[Address]| t.as_ref().map_or_else(Default::default, |t| t.winners_through(start, pools)))
     })
-    .with_contest(contest, config.armed.bid_model));
+    .with_contest(contest, config.armed.bid_model)
+    // P0-3: no bid under the validity pool's floor.
+    .with_validity_floor(config.armed.validity_floor_wei_per_gas));
     // R36: the move statistics an earlier run saved (or a seed wrote), so the
     // ranking does not begin again at every restart.
     if let Some(path) = &config.armed.moves {
@@ -1090,6 +1135,10 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
     let sized_window = |sz: &config::SizedConfig| (sz.window_s * 1_000).div_ceil(config.armed.block_time_ms.max(1)).max(1);
     let (armed_live, armed_live_sized) = match (config.live_lane(), &config.armed.live, &config.canary) {
         (Some(lane), Some(live), Some(k)) => {
+            // P0-5: before any worker reads a nonce.
+            if let Some(sz) = config.armed.sized.as_ref().filter(|s| s.mode == config::ArmedMode::Live) {
+                check_calibration(sz, config.sized_live_ledger())?;
+            }
             let keys = crate::armed::keys::load(&live.keys_file).map_err(ShadowError::Boot)?;
             let (keys, beside) = lane_keys(keys, config.live_senders(), config.sized_beside().map_or(0, |sz| sz.max_senders))
                 .map_err(|(held, slots)| {
@@ -1102,11 +1151,13 @@ async fn boot(config: ShadowConfig, env: &Env) -> Result<Shadow, ShadowError> {
                 (config::Lane::Sized, Some(sz)) => LaneBoot::sized(&config, sz, keys, live.ledger.clone(), sized_window(sz)),
                 _ => LaneBoot::fixed(&config, keys, live.ledger.clone(), window_blocks),
             };
-            let first = Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, first).await?);
+            // P1-4: one send rate for both workers: one host, one sequencer.
+            let send_rate = Arc::new(crate::armed::rate::SendLimiter::new(live.send_rate_per_s));
+            let first = Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, first, Arc::clone(&send_rate)).await?);
             let second = match config.sized_beside().and_then(|sz| sz.live_ledger.clone().map(|ledger| (sz, ledger))) {
                 Some((sz, ledger)) => {
                     let lane = LaneBoot::sized(&config, sz, beside, ledger, sized_window(sz));
-                    Some(Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, lane).await?))
+                    Some(Arc::new(boot_armed_live(&config, live, k.profit_recipient, &rpc, lane, send_rate).await?))
                 }
                 None => None,
             };
@@ -1194,6 +1245,59 @@ fn lane_keys<T>(mut keys: Vec<T>, first: usize, beside: usize) -> Result<(Vec<T>
     Ok((keys, rest))
 }
 
+/// P0-5: the sized lane's calibration as its boot reads it: none when the
+/// lane has no `calibration`, or no file yet; one that does not read is
+/// logged and taken as none.
+fn boot_calibration(sz: &config::SizedConfig) -> Option<crate::armed::calibration::Calibration> {
+    let c = sz.calibration.as_ref()?;
+    match crate::armed::calibration::Calibration::load(&c.file) {
+        Ok(cal) => cal,
+        Err(e) => {
+            error!(error = %e, file = %c.file.display(), "the sized lane's calibration does not read: taken as no evidence");
+            None
+        }
+    }
+}
+
+/// P0-5: the `NoTrade` and revert rates measured for each tier group, which
+/// the engine charges in place of the configuration's priors.
+fn measured_rates(sz: &config::SizedConfig) -> std::collections::BTreeMap<crate::armed::calibration::TierGroup, (u32, u32)> {
+    let measured = boot_calibration(sz).map(|c| c.measured()).unwrap_or_default();
+    for (group, (no_trade_ppm, revert_ppm)) in &measured {
+        info!(group = %group.name(), no_trade_ppm, revert_ppm, "the sized lane charges the rates its calibration measured");
+    }
+    measured
+}
+
+/// P0-5: a live sized lane's senders, held to its realised evidence: a tier
+/// group given more than one sender must have earned them, or the boot is
+/// refused, naming it. Evidence read from another ledger than `ledger`, the
+/// one the lane's worker writes, is none. What each group's gate reads is
+/// logged; the worker holds each to it from the first send.
+fn check_calibration(sz: &config::SizedConfig, ledger: Option<&std::path::Path>) -> Result<(), ShadowError> {
+    let cal = match boot_calibration(sz) {
+        Some(c) if ledger.is_some_and(|l| !c.about(l)) => {
+            error!(read = ?c.live_ledger, ledger = ?ledger, "the sized lane's calibration is another ledger's sends: taken as no evidence until the evaluator's armed.sized.calibration.live_ledger names this ledger (ARMED.md §5g)");
+            crate::armed::calibration::Calibration::default()
+        }
+        c => c.unwrap_or_default(),
+    };
+    let groups = sz.group_senders();
+    for (group, senders) in &groups {
+        let g = cal.group(*group);
+        info!(
+            group = %group.name(),
+            senders,
+            gate = ?g.map(|g| g.gate),
+            live_fires = g.map_or(0, |g| g.live.fires),
+            live_wins = g.map_or(0, |g| g.live.wins),
+            earned = cal.earned(*group),
+            "the sized lane's calibration at boot"
+        );
+    }
+    cal.check_senders_with(&groups, sz.calibration.as_ref().map_or(0, |c| c.bootstrap_fires)).map_err(ShadowError::Boot)
+}
+
 /// R43: one live lane's worker, as its boot takes it: its senders' keys, the
 /// executor they send to, its ledger and budget, and, for the sized lane, its
 /// tiers and what a pending arm holds of the budget.
@@ -1205,6 +1309,8 @@ struct LaneBoot {
     window_blocks: u64,
     senders: crate::armed::sized::Senders,
     reserve: crate::armed::sized::Reserve,
+    /// P0-5: the sized lane's gate; R39's lane has none.
+    calibration: Option<crate::armed::live::CalibrationGate>,
 }
 
 impl LaneBoot {
@@ -1218,34 +1324,44 @@ impl LaneBoot {
             window_blocks,
             senders: crate::armed::sized::Senders::default(),
             reserve: crate::armed::sized::Reserve::WorstCase,
+            calibration: None,
         }
     }
 
-    /// The sized lane: to `LeanExecutor3`, on its own budget, tiers and reserve.
+    /// The sized lane: to `LeanExecutor3`, or `LeanExecutor4` when configured
+    /// (P0-1), on its own budget, tiers and reserve.
     fn sized(config: &ShadowConfig, sz: &config::SizedConfig, keys: Vec<LaneKey>, ledger: std::path::PathBuf, window_blocks: u64) -> Self {
         Self {
-            keys,
-            executor: sz.executor3.address,
-            ledger,
+            executor: sz.lane_executor().1.address,
             budget_wei: config.sized_budget_wei(),
             window_blocks,
             senders: crate::armed::sized::Senders { total: sz.max_senders, tiers: sz.spike_tiers(&config.armed) },
             reserve: sz.reserve,
+            calibration: sz.calibration.as_ref().map(|c| crate::armed::live::CalibrationGate {
+                file: c.file.clone(),
+                max_age_ms: c.max_age_s.saturating_mul(1_000),
+                ledger: ledger.clone(),
+                bootstrap_fires: c.bootstrap_fires,
+            }),
+            keys,
+            ledger,
         }
     }
 }
 
 /// R36: armed-live's worker: one sender a slot, each one the executor lets
 /// trade, its ledger replayed and every nonce read before the first send.
+/// P1-4: held to `send_rate`, which every worker shares.
 async fn boot_armed_live(
     config: &ShadowConfig,
     live: &config::ArmedLiveConfig,
     recipient: Address,
     rpc: &Arc<dyn RpcTransport>,
     lane: LaneBoot,
+    send_rate: Arc<crate::armed::rate::SendLimiter>,
 ) -> Result<crate::armed::live::ArmedLive, ShadowError> {
     use crate::armed::live::{ArmedLive, LivePolicy};
-    let LaneBoot { keys, executor, ledger: ledger_path, budget_wei, window_blocks, senders: lane_senders, reserve } = lane;
+    let LaneBoot { keys, executor, ledger: ledger_path, budget_wei, window_blocks, senders: lane_senders, reserve, calibration } = lane;
     let a = &config.armed;
     let senders: Vec<Address> = keys.iter().map(LaneKey::address).collect();
     crate::armed::live_chain::check_executors(&**rpc, executor, &senders).await.map_err(ShadowError::Boot)?;
@@ -1265,6 +1381,7 @@ async fn boot_armed_live(
         ledger = %ledger_path.display(),
         senders = senders.len(),
         records = records.len(),
+        send_rate_per_s = send_rate.per_s(),
         "armed-live sends validity transactions through this endpoint"
     );
     let policy = LivePolicy {
@@ -1283,6 +1400,12 @@ async fn boot_armed_live(
         // R43: the sized lane's tiers and reserve; R39's lane has neither.
         senders: lane_senders,
         reserve,
+        // P0-5: and its gate.
+        calibration,
+        // P0-3: nothing is sent under the validity pool's floor.
+        validity_floor_wei_per_gas: a.validity_floor_wei_per_gas,
+        // P1-4: nor faster than the sequencer takes.
+        send_rate,
     };
     let chain = Arc::new(crate::armed::live_chain::RpcChain::new(Arc::clone(rpc)));
     let worker = ArmedLive::new(keys, chain, Arc::new(submit), ledger, records, policy, executor, recipient, config.chain_id);
@@ -1826,8 +1949,12 @@ impl Shadow {
 
     async fn head_hook(live: &crate::armed::live::ArmedLive, mut heads: watch::Receiver<Option<Head>>) {
         while heads.changed().await.is_ok() {
-            let head = heads.borrow_and_update().as_ref().map(|h| (h.number, h.timestamp_ms));
-            if let Some((number, stamp)) = head {
+            let head = heads.borrow_and_update().as_ref().map(|h| (h.number, h.timestamp_ms, h.base_fee_per_gas));
+            if let Some((number, stamp, base_fee)) = head {
+                // P1-4: a send the rate held goes on a later head, at its fee.
+                if let Some(wei) = base_fee {
+                    live.note_base_fee(wei);
+                }
                 let now = now_ms();
                 live.on_head(number, now, stamp, now).await;
             }

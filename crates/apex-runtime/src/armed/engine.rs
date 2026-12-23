@@ -40,6 +40,27 @@ pub const REPRICE_FOR: Duration = Duration::from_millis(150);
 /// writes land 200 ms apart, and a pass with nothing stale takes 0.4 ms.
 pub const IDLE_PAUSE: Duration = Duration::from_millis(50);
 
+/// P1-4: the last block of `slot`'s window when it is armed or renewed at
+/// `head`: the first block after `head` on the slot's own phase, the
+/// `slots` senders spread evenly across a `window` of blocks.
+///
+/// Both engines once ended every arm of a pass in one block, a window
+/// later, and renewed them together for as long as they ran: R39's 16 in
+/// one second every 10 s, and the ramp's 32 or 64 at once, past the 13 a
+/// second the sequencer answered with 429 (R40.1's spec, "Facts"). On its
+/// phase, a sender renews at its window's end and takes a whole window, as
+/// before, and the senders renew a few at a time. Off it (a new arm on a
+/// sender that sat idle, a pass after a stall) the window is shorter, back
+/// to the phase, and never longer: no transaction outlasts the sequencer's
+/// validity window.
+pub fn window_end(head: u64, slot: usize, slots: usize, window: u64) -> u64 {
+    let window = window.max(1);
+    let slots = u64::try_from(slots.max(1)).unwrap_or(u64::MAX);
+    let phase = u64::try_from(slot).unwrap_or(u64::MAX).saturating_mul(window) / slots % window;
+    let next = head.saturating_add(1);
+    next.saturating_add((phase + window - next % window) % window)
+}
+
 /// The pause before the next pass, the last having left `waiting` stale slots:
 /// none while any wait.
 pub fn pause_after(waiting: u64) -> Duration {
@@ -152,9 +173,10 @@ pub struct EngineStats {
 }
 
 /// The measured winners' bids per gas on a route, by the gap they took
-/// (R41.2): asked with the cycle's start token, then its pools, start-in
-/// pool first (R36). WETH into a pool and USDC into it are opposite trades.
-pub type RouteBids = Arc<dyn Fn(Address, Address, Address) -> RouteWinners + Send + Sync>;
+/// (R41.2): asked with the cycle's start token, then its pools in leg order,
+/// start-in pool first (R36). WETH into a pool and USDC into it are opposite
+/// trades.
+pub type RouteBids = Arc<dyn Fn(Address, &[Address]) -> RouteWinners + Send + Sync>;
 
 pub struct Engine {
     cycles: BTreeMap<RouteId, Cycle>,
@@ -162,6 +184,8 @@ pub struct Engine {
     /// R38: the census's contest sample, and which rule's bid is sent.
     contest: Option<Arc<ShareSample>>,
     bid_model: BidModel,
+    /// P0-3: the validity pool's floor; no bid is sent under it.
+    validity_floor: u128,
     settings: EngineSettings,
     unarmable: BTreeSet<Address>,
     state: Mutex<State>,
@@ -203,6 +227,15 @@ pub(super) fn words_of(p: &PoolSnapshot) -> Vec<Word> {
 
 impl Engine {
     pub fn new(cycles: BTreeMap<RouteId, Cycle>, settings: EngineSettings, unarmable: BTreeSet<Address>) -> Self {
+        // P1-2: a threshold arm is a pair's; a longer cycle is the sized
+        // lane's alone (LeanExecutor4 sizes it). P1-3: and so is a cycle that
+        // starts in any token but WETH and USDC, which R39's executors cannot
+        // start in: never a slot here.
+        let usdc = apex_exec::lean2::USDC;
+        let cycles: BTreeMap<RouteId, Cycle> = cycles
+            .into_iter()
+            .filter(|(_, c)| c.legs.len() == 2 && (c.start == crate::live::frontier::WETH || c.start == usdc))
+            .collect();
         let state = State {
             moves: MoveStats::new(settings.window_s * 1_000_000_000),
             computed: BTreeMap::new(),
@@ -213,9 +246,10 @@ impl Engine {
         let slots = 2 * cycles.values().filter(|c| !c.legs.iter().any(|l| unarmable.contains(&l.pool))).count() as u64;
         Self {
             cycles,
-            bids: Arc::new(|_, _, _| RouteWinners::default()),
+            bids: Arc::new(|_, _| RouteWinners::default()),
             contest: None,
             bid_model: BidModel::BestBid,
+            validity_floor: 0,
             settings,
             unarmable,
             state: Mutex::new(state),
@@ -248,6 +282,23 @@ impl Engine {
     pub fn with_contest(mut self, contest: Option<Arc<ShareSample>>, model: BidModel) -> Self {
         self.contest = contest;
         self.bid_model = model;
+        self
+    }
+
+    /// P0-3: the validity pool's floor (`armed.validity_floor_wei_per_gas`):
+    /// a bid under it is lifted to it, its band narrowed to where the tip
+    /// still pays, or the rung is not armed. With a cap under the floor,
+    /// nothing is armed at all, which is said once here.
+    #[must_use]
+    pub fn with_validity_floor(mut self, floor_wei_per_gas: u128) -> Self {
+        if floor_wei_per_gas > self.settings.max_priority_wei_per_gas {
+            tracing::warn!(
+                floor = floor_wei_per_gas,
+                cap = self.settings.max_priority_wei_per_gas,
+                "armed: the bid cap is under the validity floor: this engine arms nothing"
+            );
+        }
+        self.validity_floor = floor_wei_per_gas;
         self
     }
 
@@ -380,7 +431,8 @@ impl Engine {
                 *busy = 0;
             }
         }
-        let to_block = head + s.window_blocks();
+        // P1-4: each sender's window ends on its own phase.
+        let (window, slots) = (s.window_blocks(), st.senders.len());
         let mut out = Vec::new();
         for (_, key) in ranked.into_iter().take(s.max_arms) {
             let (id, leg, index) = key;
@@ -404,6 +456,7 @@ impl Engine {
                         // as it was armed (R37).
                         let Some(pxc) = px.for_cycle(c) else { continue };
                         let Some((calldata, calldata_hash, _)) = self.calldata(c, band, snapshot, deadline, &pxc) else { continue };
+                        let to_block = window_end(head, usize::from(live.arm.sender_slot), slots, window);
                         live.arm.to_block = to_block;
                         live.arm.deadline = deadline;
                         live.arm.calldata.clone_from(&calldata);
@@ -425,6 +478,7 @@ impl Engine {
                 }
             }
             let Some(sender) = st.senders.iter().position(|b| *b == 0) else { break };
+            let to_block = window_end(head, sender, slots, window);
             let Some(arm) = self.arm(c, leg, (rung, band, bid), snapshot, (head, to_block), base_fee_wei, px, now_ns, sender, st.next_arm_id) else {
                 continue;
             };
@@ -472,9 +526,15 @@ impl Engine {
                 let (id, leg) = work[i];
                 let c = &self.cycles[&id];
                 let pair = [Arc::clone(&snapshot[&c.legs[0].pool]), Arc::clone(&snapshot[&c.legs[1].pool])];
-                let winners = (self.bids)(c.start, c.legs[0].pool, c.legs[1].pool);
+                let winners = (self.bids)(c.start, &[c.legs[0].pool, c.legs[1].pool]);
                 // R41.2: each rung against the winners of gaps its size.
-                let inputs = BidInputs { winners: &winners.all, banded: Some(&winners), sample: self.contest.as_deref(), model: self.bid_model };
+                let inputs = BidInputs {
+                    winners: &winners.all,
+                    banded: Some(&winners),
+                    sample: self.contest.as_deref(),
+                    model: self.bid_model,
+                    floor_wei_per_gas: self.validity_floor,
+                };
                 // R37: priced in the cycle's own start token; a USDC cycle
                 // without a rate is priced at nothing.
                 let found: Vec<(Rung, Band, ArmBid)> = match px.for_cycle(c) {
@@ -537,8 +597,8 @@ impl Engine {
             trigger_leg: leg,
             rung: rung.index,
             step: rung.step,
-            pools: [format!("{:#x}", c.legs[0].pool), format!("{:#x}", c.legs[1].pool)],
-            venues: [format!("{:?}", c.legs[0].venue), format!("{:?}", c.legs[1].venue)],
+            pools: vec![format!("{:#x}", c.legs[0].pool), format!("{:#x}", c.legs[1].pool)],
+            venues: vec![format!("{:?}", c.legs[0].venue), format!("{:?}", c.legs[1].venue)],
             predicates,
             start_words: [words_of(trigger_pool), words_of(other_pool)].concat(),
             start_ticks,
@@ -580,6 +640,7 @@ impl Engine {
                 })
                 .collect(),
             sized: None,
+            trigger_liquidity: None,
         })
     }
 
@@ -638,12 +699,16 @@ pub struct BidInputs<'a> {
     pub banded: Option<&'a RouteWinners>,
     pub sample: Option<&'a ShareSample>,
     pub model: BidModel,
+    /// P0-3: the validity pool's floor (R54): no bid is sent under it
+    /// ([`crate::armed::bid::lift_to_floor`]). 0: none.
+    pub floor_wei_per_gas: u128,
 }
 
 impl<'a> BidInputs<'a> {
-    /// R36's inputs alone: the route's measured winners, `best_bid` sent.
+    /// R36's inputs alone: the route's measured winners, `best_bid` sent, no
+    /// floor.
     pub fn winners(winners: &'a [u128]) -> Self {
-        Self { winners, banded: None, sample: None, model: BidModel::BestBid }
+        Self { winners, banded: None, sample: None, model: BidModel::BestBid, floor_wei_per_gas: 0 }
     }
 
     /// R41.2: the winners a bid on `surplus_wei` is chosen against.
@@ -667,7 +732,11 @@ pub fn bid_and_band(
     let gas = rung.point.gas.expected.0;
     // R37: winners bid wei a gas, so the surplus is measured in wei.
     let surplus = px.in_wei(rung.point.surplus);
-    let bid = arm_bid(inputs.winners_at(surplus), inputs.sample, inputs.model, surplus, gas, s.max_priority_wei_per_gas);
+    let winners = inputs.winners_at(surplus);
+    let bid = arm_bid(winners, inputs.sample, inputs.model, surplus, gas, s.max_priority_wei_per_gas);
+    // P0-3: never under the validity pool's floor. A bid lifted to it
+    // narrows the band to where its tip still pays, or leaves none.
+    let bid = crate::armed::bid::lift_to_floor(bid, winners, inputs.floor_wei_per_gas, s.max_priority_wei_per_gas)?;
     // And the band pays the tip in the cycle's start token.
     let tip = px.in_start(U256::from(bid.sent.per_gas).saturating_mul(U256::from(gas)));
     band_paying(cycle, pair, leg, rung, px, s.band_cap_bps, tip).map(|b| (b, bid))

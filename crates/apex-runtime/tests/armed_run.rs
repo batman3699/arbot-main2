@@ -217,6 +217,75 @@ fn the_summary_reads_the_sized_lane_on_its_own() {
     assert_eq!((d.simulated, d.sim_agreed), (2, 1));
 }
 
+/// P0-6: each tier group's fires, by swept floor: the ones the floor removes,
+/// of them the `NoTrade`s it prevents and the trades it gives up where the
+/// arm's own bid landed, their net in dollars, and the refires' bound.
+#[test]
+fn the_summary_tallies_what_each_trigger_floor_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = |landed: bool, net_wei: &str| {
+        serde_json::json!({ "bid_wei_per_gas": "5", "landing": { "optimistic": landed, "pessimistic": landed }, "net_wei": net_wei })
+    };
+    let sized = |outcome: &str| {
+        serde_json::json!({ "outcome": outcome, "size": "1", "gross": "1", "beyond_cap": "0", "beyond_steps": "0", "steps": 1, "ladder_end": false })
+    };
+    let removed = |floors: &[u32], refire: Option<&str>| -> serde_json::Value {
+        floors
+            .iter()
+            .map(|f| match refire {
+                Some(net) => serde_json::json!({
+                    "floor_bps": f, "refire": { "block": 9, "tx_index": 1, "tx": "0x91", "flashblock": null },
+                    "refire_outcome": "traded", "refire_net_wei": net,
+                }),
+                None => serde_json::json!({ "floor_bps": f }),
+            })
+            .collect()
+    };
+    let floor = |at_fire: &str, gone: serde_json::Value| serde_json::json!({ "threshold": "1000", "at_fire": at_fire, "removed": gone });
+    let lines = [
+        // A NoTrade on a pool thinned to 85%, landed: -0.0004 WETH ($1) that
+        // floors of 90% and up prevent.
+        verdict(1, true, serde_json::json!({
+            "sized": sized("early_exit 2"), "own": own(true, "-400000000000000"),
+            "trigger_floor": floor("850", removed(&[9_000, 9_500, 9_800, 10_000], None)),
+        })),
+        // A trade at 97%, landed: 0.004 WETH ($10) the 98% and 100% floors give
+        // up, and a refire they would take, $2.50 if it landed.
+        verdict(2, true, serde_json::json!({
+            "sized": sized("traded"), "own": own(true, "4000000000000000"),
+            "trigger_floor": floor("970", removed(&[9_800, 10_000], Some("1000000000000000"))),
+        })),
+        // A fire the rival took: removed under every floor, worth nothing.
+        verdict(3, true, serde_json::json!({
+            "sized": sized("traded"), "own": own(false, "4000000000000000"),
+            "trigger_floor": floor("400", removed(&[5_000, 7_500, 9_000, 9_500, 9_800, 10_000], None)),
+        })),
+        // A spike tier's fire on a deeper pool than priced: no floor falls on it.
+        verdict(4, true, serde_json::json!({
+            "rung": 3, "sized": sized("traded"), "own": own(true, "4000000000000000"),
+            "trigger_floor": floor("1200", serde_json::json!([])),
+        })),
+        // Shadowed, and fired without the trigger's liquidity: neither counts.
+        verdict(5, true, serde_json::json!({ "shadowed": true, "trigger_floor": floor("1", removed(&[5_000], None)) })),
+        verdict(6, true, serde_json::json!({ "sized": sized("traded") })),
+    ];
+    std::fs::write(dir.path().join("armed-sized-verdicts-2026-12-05.jsonl"), lines.join("\n") + "\n").unwrap();
+    let z = summary(dir.path()).unwrap().sized.expect("the sized lane");
+    assert_eq!(z.trigger_floor.keys().collect::<Vec<_>>(), ["ordinary", "tiers[0]"]);
+    let ordinary = &z.trigger_floor["ordinary"];
+    assert_eq!(ordinary.keys().copied().collect::<Vec<u32>>(), [5_000, 7_500, 9_000, 9_500, 9_800, 10_000]);
+    let row = |bps: u32| {
+        let t = &ordinary[&bps];
+        (t.fires, t.removed, t.removed_no_trades, t.removed_trades, t.removed_net_usd_optimistic, t.removed_net_usd_pessimistic, t.refires, t.refire_net_usd_bound)
+    };
+    assert_eq!(row(5_000), (3, 1, 0, 0, 0.0, 0.0, 0, 0.0), "the rival's fire alone, which cost nothing");
+    assert_eq!(row(9_000), (3, 2, 1, 0, -1.0, -1.0, 0, 0.0), "the NoTrade prevented: $1 saved");
+    assert_eq!(row(9_800), (3, 3, 1, 1, 9.0, 9.0, 1, 2.5), "and the $10 trade given up, with its refire's bound");
+    let spike = &z.trigger_floor["tiers[0]"][&10_000];
+    assert_eq!((spike.fires, spike.removed), (1, 0));
+    assert!(summary(dir.path()).unwrap().trigger_floor.is_empty(), "R39's lane has none");
+}
+
 /// Without sized verdicts there is no sized summary.
 #[test]
 fn the_summary_has_no_sized_lane_without_its_verdicts() {
@@ -532,6 +601,7 @@ fn read_pool() -> apex_runtime::live::book::PoolSnapshot {
         dynamic_fee: None,
         seq: 0,
         reserves: None,
+        custom_fee: None,
     }
 }
 
@@ -591,11 +661,12 @@ fn a_fire_s_route_is_found_by_its_pools_whatever_its_fee() {
     let route = armed.values().find(|c| c.legs[0].pool == POOL).unwrap().commitment.route_hash;
     assert!(fired.values().all(|c| c.commitment.route_hash != route), "the fee moved the hash");
     let pools = [format!("{POOL:#x}"), format!("{SLIP:#x}")];
-    let c = cycle_through(&fired, &pools).expect("found by its pools");
+    let c = cycle_through(&fired, frontier::WETH, &pools).expect("found by its pools");
     assert_eq!((c.legs[0].pool, c.legs[1].pool, c.legs[1].fee_ppm), (POOL, SLIP, 1_234));
-    let back = cycle_through(&fired, &[pools[1].clone(), pools[0].clone()]).unwrap();
+    let back = cycle_through(&fired, frontier::WETH, &[pools[1].clone(), pools[0].clone()]).unwrap();
     assert_eq!((back.legs[0].pool, back.legs[1].pool), (SLIP, POOL), "the other direction is the other cycle");
-    assert!(cycle_through(&fired, &[pools[0].clone(), format!("{AERO:#x}")]).is_none());
+    assert!(cycle_through(&fired, frontier::WETH, &[pools[0].clone(), format!("{AERO:#x}")]).is_none());
+    assert!(cycle_through(&fired, apex_exec::lean2::USDC, &pools).is_none(), "and by its start: no USDC cycle was built");
 }
 
 /// R37: a v4 pool's words are PoolManager's, at 256-bit slots; a write there
@@ -754,11 +825,11 @@ fn the_pre_deploy_simulation_overrides_code_and_trader() {
 fn a_usdc_fire_s_gross_is_reported_in_usdc_and_usd() {
     use apex_runtime::armed::run::fire_gross;
     let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-    let g = fire_gross(Some(usdc), U256::from(2_500_000u64), 2_500.0);
+    let g = fire_gross(Some(usdc), None, U256::from(2_500_000u64), 2_500.0);
     assert_eq!((g.start_units, g.wei, g.usd), (Some(U256::from(2_500_000u64)), Some(U256::exp10(15)), Some(2.5)));
-    let w = fire_gross(None, U256::exp10(15), 2_500.0);
+    let w = fire_gross(None, None, U256::exp10(15), 2_500.0);
     assert_eq!((w.start_units, w.wei, w.usd), (None, Some(U256::exp10(15)), Some(2.5)));
-    assert_eq!(fire_gross(Some(usdc), U256::from(1u64), 0.0).wei, None, "no WETH price: no ETH value");
+    assert_eq!(fire_gross(Some(usdc), None, U256::from(1u64), 0.0).wei, None, "no WETH price: no ETH value");
 }
 
 /// A recorder of `eth_getLogs` filters, answering none.
@@ -915,6 +986,11 @@ fn a_simulated_sized_fires_gross_is_traded_net_of_the_loan_and_fee() {
     let call = |topic: &str| serde_json::json!({ "logs": [{ "topics": [topic, "0x00"], "data": data }] });
     assert_eq!(simulated_gross(&call(TRADED)), Some(U256::from(9_000u64)));
     assert_eq!(simulated_gross(&call(NO_TRADE)), None, "a NoTrade grossed nothing");
+    // P0-1: LeanExecutor4's borrows nothing: out − amountIn.
+    let words4 = [0u128, 2_000_000, 2_010_000, 4_000, 5, 3, 0];
+    let data4 = format!("0x{}", words4.iter().map(|w| format!("{w:064x}")).collect::<String>());
+    let call4 = serde_json::json!({ "logs": [{ "topics": [apex_runtime::canary::chain::TRADED4, "0x00"], "data": data4 }] });
+    assert_eq!(simulated_gross(&call4), Some(U256::from(10_000u64)));
 }
 
 #[test]
@@ -949,6 +1025,7 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
             dynamic_fee: None,
             seq: 0,
             reserves: None,
+            custom_fee: None,
         })
     };
     let pools = [(Address::repeat_byte(0xaa), Venue::UniswapV3), (Address::repeat_byte(0xbb), Venue::PancakeV3)];
@@ -964,6 +1041,25 @@ fn a_sized_arm_s_terms_come_from_its_line_and_its_outcome_has_a_class() {
     let mut fixed = sized_arm();
     fixed.sized = None;
     assert!(sized_terms_of(&fixed, &cycle).is_none());
+    // P0-1: a plan 4 line's terms carry it, and its reads are its model's.
+    use apex_runtime::armed::lines::Plan4;
+    use apex_runtime::live::gas::SIZED4;
+    let mut four = sized_arm();
+    let p4 = Plan4 { hook_saving: 137_693, step_gas: SIZED4.step, cached: 1 };
+    four.sized.as_mut().unwrap().plan4 = Some(p4);
+    let t4 = sized_terms_of(&four, &cycle).unwrap();
+    assert_eq!(t4.plan4, Some(p4));
+    assert_eq!(t4.read_gas, SIZED4.read.of(cycle.legs[0].venue) + SIZED4.read.of(cycle.legs[1].venue));
+    assert_eq!(four.no_trade_gas(), SIZED4.no_trade(cycle.legs[0].venue, cycle.legs[1].venue));
+    // A plan 4 line reads back as written, and a plan 3 line writes no field.
+    let line = serde_json::to_value(&four).unwrap();
+    assert_eq!(line["sized"]["plan4"], serde_json::json!({ "hook_saving": 137_693, "step_gas": SIZED4.step, "cached": 1 }));
+    assert_eq!(serde_json::from_value::<apex_runtime::armed::lines::Arm>(line.clone()).unwrap().sized.unwrap().plan4, Some(p4));
+    let mut before = line;
+    before["sized"]["plan4"].as_object_mut().unwrap().remove("cached");
+    let read = serde_json::from_value::<apex_runtime::armed::lines::Arm>(before).unwrap().sized.unwrap().plan4.unwrap();
+    assert_eq!(read.cached, 0, "a line written before P0-7 expects nothing cached");
+    assert!(serde_json::to_value(&arm).unwrap()["sized"].get("plan4").is_none(), "plan 3's lines are unchanged");
 }
 
 /// R54: a sized arm that does not trade at its fire is still included, and

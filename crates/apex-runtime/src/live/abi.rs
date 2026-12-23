@@ -92,6 +92,9 @@ pub mod selector {
     pub const GET_FEE: [u8; 4] = [0xcc, 0x56, 0xb2, 0xc5];
     /// `isPool(address)` — Aerodrome v2's factory.
     pub const IS_POOL: [u8; 4] = [0x5b, 0x16, 0xeb, 0xb7];
+    /// `customFee(address)` — Aerodrome v2's factory: a pool's own fee in
+    /// basis points, 420 for none, 0 for the volatile fee (P0-1c).
+    pub const CUSTOM_FEE: [u8; 4] = [0x4d, 0x41, 0x9a, 0xbc];
 }
 
 const WORD: usize = 32;

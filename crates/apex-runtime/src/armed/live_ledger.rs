@@ -20,7 +20,9 @@ pub enum LiveRecord {
     /// returned successfully (including `sync_data`).
     Submitting {
         arm_id: u64,
-        pools: [Address; 2],
+        /// The arm's pools in leg order: two, or P1-2's three or four. Read
+        /// as a list, so a ledger written with two-pool arrays reads back.
+        pools: Vec<Address>,
         sender: Address,
         nonce: u64,
         tx: B256,
@@ -37,7 +39,7 @@ pub enum LiveRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<Address>,
         /// Decision 4: the arm's rate (`Arm::start_per_eth`), which values a
-        /// USDC landing in wei.
+        /// landing in USDC (P1-3: or another start token) in wei.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_per_eth: Option<[String; 2]>,
     },
@@ -51,7 +53,7 @@ pub enum LiveRecord {
     },
     Landed {
         arm_id: u64,
-        pools: [Address; 2],
+        pools: Vec<Address>,
         sender: Address,
         nonce: u64,
         tx: B256,
@@ -67,6 +69,8 @@ pub enum LiveRecord {
         /// R37: a USDC trade's start token, and what it paid in it.
         /// `gross_wei` and `paid_wei` are then 0, and `net_wei` values the USDC
         /// paid at its arm's rate (decision 4); with no rate, at nothing.
+        /// P1-3: the same for any other start token, whose profit the
+        /// recipient holds in that token until it is converted off chain.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<Address>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +78,10 @@ pub enum LiveRecord {
         /// R40.1: what a `LeanExecutor3` landing was. Absent for R39's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<LandedClass>,
+        /// P0-5: the receipt's gas, which the calibration holds the model's
+        /// against. Absent before P0-5.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gas_used: Option<u64>,
     },
     /// `tx`'s bound has passed with the sender's nonce unmoved, so it can no
     /// longer land; with no `tx`, every hash at this sender/nonce has.
@@ -147,14 +155,15 @@ pub enum Halt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingTx {
     pub arm_id: u64,
-    pub pools: [Address; 2],
+    pub pools: Vec<Address>,
     pub tx: B256,
     pub to_block: u64,
     pub worst_case_wei: u128,
     pub accepted: Option<bool>,
     /// R37: the start token when not WETH.
     pub start: Option<Address>,
-    /// Decision 4: its arm's rate, for a USDC landing's value in wei.
+    /// Decision 4: its arm's rate, for the value in wei of a landing in
+    /// USDC or (P1-3) another start token.
     pub start_per_eth: Option<[String; 2]>,
 }
 
@@ -224,7 +233,7 @@ impl LiveState {
                 if !pending.iter().any(|p| p.tx == *tx) {
                     pending.push(PendingTx {
                         arm_id: *arm_id,
-                        pools: *pools,
+                        pools: pools.clone(),
                         tx: *tx,
                         to_block: *to_block,
                         worst_case_wei: *worst_case_wei,
@@ -431,6 +440,28 @@ impl LiveLedger {
     }
 }
 
+/// P0-5: the ledger at `path` for a reader beside its writer: every complete
+/// record, and nothing written. A last line without its newline is a record
+/// being appended, and is left out; a malformed complete line is an error, as
+/// [`LiveLedger::open`] has it. `None` when there is no file.
+pub fn read_only(path: &Path) -> io::Result<Option<Vec<LiveRecord>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let complete = &bytes[..bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)];
+    let text = std::str::from_utf8(complete).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("armed live ledger is not UTF-8: {e}")))?;
+    let mut records = Vec::new();
+    for (index, line) in text.split_terminator('\n').enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        records.push(serde_json::from_str(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("armed live ledger line {}: {e}", index + 1)))?);
+    }
+    Ok(Some(records))
+}
+
 impl LiveLedger {
     /// Compact the ledger at `path` when it holds more than `above` records:
     /// the original is kept beside it, byte for byte, as
@@ -533,7 +564,7 @@ pub fn compact(records: &[LiveRecord], now_ms: u64, budget_wei: u128) -> Option<
 
 /// JSON numbers cannot exactly represent all u128/i128 wei values. Store them
 /// as base-10 strings in the append-only ledger.
-mod dec {
+pub(crate) mod dec {
     use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
     use std::fmt::Display;
     use std::str::FromStr;
@@ -552,7 +583,8 @@ mod dec {
     }
 }
 
-fn utc_day(at_ms: u64) -> String {
+/// `at_ms`'s UTC day, `YYYY-MM-DD`.
+pub(crate) fn utc_day(at_ms: u64) -> String {
     // Howard Hinnant's civil_from_days algorithm, with Unix epoch as day zero.
     // All arithmetic is integer-only, avoiding locale and timezone dependencies.
     let days = (at_ms / 86_400_000) as i64;
@@ -580,4 +612,62 @@ mod tests {
         assert_eq!(utc_day(1_792_886_400_000), "2026-10-25");
         assert_eq!(utc_day(0), "1970-01-01");
     }
+}
+
+/// P0-3: what one UTC day's sends say of the validity pool's floor, read off
+/// a live ledger: the endpoint answers "txpool is full" to a send whose tip
+/// the full pool will not hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FloorDay {
+    /// The UTC day, `YYYY-MM-DD`.
+    pub day: String,
+    /// Sends answered, and of those, the ones refused as "txpool is full".
+    pub answered: u64,
+    pub full: u64,
+    /// The highest tip, in wei a gas, refused as full; and the lowest
+    /// accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highest_full_wei_per_gas: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lowest_accepted_wei_per_gas: Option<String>,
+    /// The least tip no send at or over met "txpool is full": one over the
+    /// highest refused. None: no send was refused as full that day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_wei_per_gas: Option<String>,
+}
+
+/// P0-3: [`FloorDay`] for each UTC day `records` answered a send on. An
+/// answer is joined to its send's tip by hash; an answer whose send is not in
+/// `records` (compacted away) is not counted.
+pub fn floor_days(records: &[LiveRecord]) -> Vec<FloorDay> {
+    let tips: BTreeMap<B256, u128> = records
+        .iter()
+        .filter_map(|r| match r {
+            LiveRecord::Submitting { tx, max_priority_fee_per_gas, .. } => Some((*tx, *max_priority_fee_per_gas)),
+            _ => None,
+        })
+        .collect();
+    // Keyed by days since the epoch, so the days come out in order.
+    let mut days: BTreeMap<u64, (FloorDay, Option<u128>, Option<u128>)> = BTreeMap::new();
+    for r in records {
+        let LiveRecord::Answered { tx, answer, accepted, at_ms } = r else { continue };
+        let Some(tip) = tips.get(tx).copied() else { continue };
+        let day = at_ms / 86_400_000;
+        let (d, full_max, ok_min) = days.entry(day).or_insert_with(|| (FloorDay { day: utc_day(*at_ms), ..FloorDay::default() }, None, None));
+        d.answered += 1;
+        if answer.contains("txpool is full") {
+            d.full += 1;
+            *full_max = Some(full_max.map_or(tip, |m: u128| m.max(tip)));
+        } else if *accepted == Some(true) {
+            *ok_min = Some(ok_min.map_or(tip, |m: u128| m.min(tip)));
+        }
+    }
+    days.into_values()
+        .map(|(mut d, full_max, ok_min)| {
+            d.highest_full_wei_per_gas = full_max.map(|t| t.to_string());
+            d.lowest_accepted_wei_per_gas = ok_min.map(|t| t.to_string());
+            d.floor_wei_per_gas = full_max.map(|t| t.saturating_add(1).to_string());
+            d
+        })
+        .collect()
 }

@@ -104,6 +104,36 @@ def market_maker_table(arbs):
     return rows
 
 
+def leaderboard(arbs, ours=frozenset(), days=1.0):
+    """The audit's P3: each bot's take, and ours ranked among them. A bot is
+    the contract its keys call (`target`), so one bot's many senders count
+    once; a call to no contract counts as its sender. Ranked by net, what it
+    kept less its gas. `ours`: our executors' addresses, lower case, merged
+    into one row, `ours`. A rival behind several contracts still counts as
+    several, which the census cannot join: its take split, it can rank under
+    us when its whole would not, so our rank can read better than it is."""
+    by = {}
+    for a in arbs:
+        bot = a.get("target") or a.get("sender")
+        if not bot:
+            continue
+        if bot in ours:
+            bot = "ours"
+        r = by.setdefault(bot, {"arbs": 0, "gross": 0.0, "gas": 0.0, "senders": set()})
+        r["arbs"] += 1
+        r["gross"] += value(a)
+        r["gas"] += float(a.get("gas_usd") or 0.0)
+        if a.get("sender"):
+            r["senders"].add(a["sender"])
+    rows = sorted(({"bot": b, "arbs": r["arbs"], "gross": round(r["gross"], 2), "net": round(r["gross"] - r["gas"], 2),
+                    "net_per_day": round((r["gross"] - r["gas"]) / days, 2) if days else 0.0,
+                    "senders": len(r["senders"]), "ours": b == "ours"} for b, r in by.items()),
+                  key=lambda r: (-r["net"], r["bot"]))
+    for i, r in enumerate(rows, 1):
+        r["rank"] = i
+    return rows
+
+
 def pair_table(arbs, symbols, spikes, lo=0):
     by, venues = {}, {}
     for a in arbs:
@@ -128,7 +158,9 @@ def _md_table(rows, cols):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=str(DATA))
+    ap.add_argument("--ours", default="", help="our executors' addresses, comma-separated: ranked in the leaderboard")
     a = ap.parse_args()
+    ours = frozenset(x.strip().lower() for x in a.ours.split(",") if x.strip())
     d = Path(a.dir)
     days = [json.load(gzip.open(p, "rt")) for p in sorted(d.glob("day-*.json.gz"))]
     if not days:
@@ -140,13 +172,15 @@ def main():
         symbols.update(x["symbols"])
     hours = (hi - lo) // BLOCKS_PER_HOUR + 1
     spikes = spike_hours(arbs, lo, hi)
+    board = leaderboard(arbs, ours, hours / 24)
+    ranked = [r for r in board if r["ours"]]
     cov_path = d / "coverage.json"
     coverage = json.loads(cov_path.read_text()) if cov_path.exists() else {}
     out = {"lo": lo, "hi": hi, "hours": hours, "spike_hours": sorted(spikes), "arbs": len(arbs),
            "gross": round(sum(value(x) for x in arbs), 2),
            "venues": venue_table(arbs, spikes, lo), "unlock": unlock_table(arbs, spikes, hours, lo)[:25],
            "market_makers": market_maker_table(arbs), "pairs": pair_table(arbs, symbols, spikes, lo)[:60],
-           "coverage": coverage}
+           "bots": len(board), "leaderboard": board[:25] + [r for r in ranked if r["rank"] > 25], "coverage": coverage}
     stem = d / f"report-{lo}-{hi}"
     stem.with_suffix(".json").write_text(json.dumps(out, indent=1))
     md = [f"# Base arbitrage census, blocks {lo}–{hi}\n",
@@ -155,6 +189,10 @@ def main():
           "\n## What adding venues would make reachable (beyond ours)\n",
           _md_table(out["unlock"], ["add", "arbs", "gross", "spike", "calm_per_day", "p50", "p90"]),
           "\n## Against the market-maker venues\n", _md_table(out["market_makers"], ["venue", "arbs", "gross", "top3_share"]),
+          "\n## Bots, by net\n",
+          (f"Ours: rank {ranked[0]['rank']} of {len(board)} (a rival behind several contracts counts as several).\n\n" if ranked
+           else ("None of ours traded.\n\n" if ours else "Pass --ours to rank ours.\n\n")),
+          _md_table(out["leaderboard"], ["rank", "bot", "arbs", "gross", "net", "net_per_day", "senders", "ours"]),
           "\n## Pairs\n", _md_table(out["pairs"], ["pair", "arbs", "gross", "calm", "spike", "p50", "p90", "senders", "venues_seen", "two_venues", "reconstructable_venue"]),
           "\n## Coverage\n", _md_table([{"venue": k, **v} for k, v in coverage.items()], ["venue", "checked", "passed", "counts"])]
     stem.with_suffix(".md").write_text("".join(md))

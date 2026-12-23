@@ -28,7 +28,7 @@ use apex_econ::eligibility::EligibilityPolicy;
 use crate::denim::{DENIM_BLOCK_MS, PRE_DENIM_BLOCK_MS};
 use crate::live::inventory::UniverseFilter;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why a shadow configuration was refused.
 #[derive(Debug)]
@@ -354,12 +354,16 @@ pub struct ArmedConfig {
     /// (2026-10-29). At a run every five minutes, 2 is at most 576 a day.
     #[serde(default = "two_simulations")]
     pub eval_simulations_per_run: usize,
-    /// R54: the least bid, in wei a gas, Base's validity pool is taken to
-    /// hold. The pool has been full since 2026-11-13 and evicts the lowest
-    /// bid first, without a word to the sender; `apex armed-eval` judges a
-    /// bid under this as never landing. 0 is no floor.
-    #[serde(default)]
-    pub eval_validity_floor_wei_per_gas: u128,
+    /// R54, P0-3: the least bid, in wei a gas, Base's validity pool is taken
+    /// to hold. The pool has been full since 2026-11-13 and evicts the lowest
+    /// bid first, without a word to the sender. Read in three places: `apex
+    /// armed-eval` judges a bid under it as never landing; both engines lift a
+    /// bid under it to it, moving the threshold or band out to where its tip
+    /// still pays, or arm nothing; and the live worker sends nothing under
+    /// it. 0 is no floor. Was `eval_validity_floor_wei_per_gas`, which is
+    /// still read.
+    #[serde(default, alias = "eval_validity_floor_wei_per_gas")]
+    pub validity_floor_wei_per_gas: u128,
     /// R38: the rule whose bid an arm sends; the other's rides along to be
     /// judged. `best_share` sends only on a contest sample the census passed,
     /// and falls back to `best_bid` otherwise (ops/host/ARMED.md).
@@ -391,6 +395,12 @@ pub struct SizedConfig {
     pub ledger: PathBuf,
     pub verdicts: PathBuf,
     pub executor3: Executor2Config,
+    /// P0-1: `LeanExecutor4`. Set, the lane's arms are plan 4's, priced with
+    /// its gas model and sent to it, and `executor3` is neither checked nor
+    /// sent to; unset, the lane is `LeanExecutor3`'s, as before. Switch with
+    /// the lane stopped and its arms expired: a pending arm is its executor's.
+    #[serde(default)]
+    pub executor4: Option<Executor2Config>,
     /// 16, then 32, then 64 (the ramp).
     #[serde(default = "sixteen")]
     pub max_senders: usize,
@@ -415,7 +425,9 @@ pub struct SizedConfig {
     pub p_no_trade_ppm: u32,
     #[serde(default)]
     pub p_revert_ppm: u32,
-    /// Sends a second at most, from Task 19; 0 is no limit.
+    /// R40.1's plan put the send rate here. P1-4 holds both lanes to one,
+    /// `armed.live.send_rate_per_s`, since both send to one sequencer, so
+    /// any value but 0 is refused, naming that key.
     #[serde(default)]
     pub send_rate_per_s: u32,
     /// R43: the tiers for large moves, smallest first, at most
@@ -437,6 +449,61 @@ pub struct SizedConfig {
     /// when unset. Its engine fills against it, and its worker holds to it.
     #[serde(default)]
     pub daily_loss_budget_wei: Option<u128>,
+    /// P0-5: the realised evidence the lane is held to
+    /// ([`crate::armed::calibration`]). `apex armed-eval` writes it; a live
+    /// lane needs it, and sends from one sender a tier group until its
+    /// evidence allows more.
+    #[serde(default)]
+    pub calibration: Option<CalibrationConfig>,
+    /// P0-6: a floor on the trigger pool's in-range liquidity, in bps (1 to
+    /// 10000) of what the engine priced the threshold with: an arm fires
+    /// only while its trigger pool holds that much. Unset, none is enforced,
+    /// and `apex armed-eval` measures a sweep of floors on the lane's fires
+    /// (ARMED.md §5h): set one only from that.
+    #[serde(default)]
+    pub trigger_liquidity_floor_bps: Option<u32>,
+}
+
+/// P0-5: `armed.sized.calibration`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationConfig {
+    /// The calibration file: written by `apex armed-eval` after each sized
+    /// run, read by `apex canary` at boot and every minute.
+    pub file: PathBuf,
+    /// The live ledger whose sends and landings are the evidence: the one the
+    /// lane's worker writes when unset (`armed.sized.live_ledger` beside
+    /// R39's lane, `armed.live.ledger` alone). Named in a config whose lane
+    /// sends, it must be that one; a config whose lane does not send (the
+    /// evaluator's) names the one that does.
+    #[serde(default)]
+    pub live_ledger: Option<PathBuf>,
+    /// The UTC days of evidence the gate and the rates are taken over.
+    #[serde(default = "fourteen")]
+    pub days: u32,
+    /// Older than this, the evaluator has stopped: the worker sends from at
+    /// most one sender a group until it is fresh again.
+    #[serde(default = "an_hour_s")]
+    pub max_age_s: u64,
+    /// A funded pilot's bootstrap: a tier group with fewer live fires than
+    /// this, whose gate is not `stop` or `grow`, sends from every sender it
+    /// is configured, and the boot does not refuse it. 0 (the default) is
+    /// none: one sender until the gate reads `grow` (ARMED.md §5g).
+    #[serde(default)]
+    pub bootstrap_fires: u64,
+}
+
+impl SizedConfig {
+    /// P0-5: each tier group's configured senders: the ordinary tiers', then
+    /// each spike tier's. A group with none is left out.
+    pub fn group_senders(&self) -> Vec<(crate::armed::calibration::TierGroup, usize)> {
+        use crate::armed::calibration::TierGroup;
+        let spikes: usize = self.tiers.iter().map(|t| t.senders).sum();
+        let mut out = vec![(TierGroup::Ordinary, self.max_senders.saturating_sub(spikes))];
+        out.extend(self.tiers.iter().enumerate().map(|(k, t)| (TierGroup::Spike(u8::try_from(k).unwrap_or(u8::MAX)), t.senders)));
+        out.retain(|(_, n)| *n > 0);
+        out
+    }
 }
 
 /// R43: the most spike tiers a lane holds.
@@ -516,6 +583,14 @@ const fn two_percent_ppm() -> u32 {
     20_000
 }
 
+const fn fourteen() -> u32 {
+    14
+}
+
+const fn an_hour_s() -> u64 {
+    3_600
+}
+
 /// R37: whether `found`, the hash of `LeanExecutor2`'s code at boot (the
 /// chain's, or `runtime_code`'s before the deploy), is the configured one.
 pub fn check_executor2_hash(e: &Executor2Config, found: B256) -> Result<(), String> {
@@ -525,6 +600,28 @@ pub fn check_executor2_hash(e: &Executor2Config, found: B256) -> Result<(), Stri
 /// R40.1: the same, for `LeanExecutor3` under `armed.sized.executor3`.
 pub fn check_executor3_hash(e: &Executor2Config, found: B256) -> Result<(), String> {
     check_executor_hash("armed.sized.executor3", e, found)
+}
+
+/// P0-1: the same, for `LeanExecutor4` under `armed.sized.executor4`.
+pub fn check_executor4_hash(e: &Executor2Config, found: B256) -> Result<(), String> {
+    check_executor_hash("armed.sized.executor4", e, found)
+}
+
+impl SizedConfig {
+    /// P0-1: the executor the lane builds for and sends to, and its key:
+    /// `executor4` when set, else `executor3`.
+    pub fn lane_executor(&self) -> (&'static str, &Executor2Config) {
+        match &self.executor4 {
+            Some(e) => ("armed.sized.executor4", e),
+            None => ("armed.sized.executor3", &self.executor3),
+        }
+    }
+
+    /// The configured code check of [`Self::lane_executor`].
+    pub fn check_lane_executor_hash(&self, found: B256) -> Result<(), String> {
+        let (name, e) = self.lane_executor();
+        check_executor_hash(name, e, found)
+    }
 }
 
 fn check_executor_hash(name: &str, e: &Executor2Config, found: B256) -> Result<(), String> {
@@ -564,6 +661,12 @@ pub struct ArmedLiveConfig {
     pub ledger: PathBuf,
     /// `touch` it to stop new sends; remove it to resume. Not a halt.
     pub kill_file: PathBuf,
+    /// P1-4: at most this many sends to `sequencer` in any second, from both
+    /// lanes together; 0 is no limit. The sequencer refused R39's bursts
+    /// with 429 at a median 13 a second (R40.1's spec, "Facts"). A send over
+    /// it waits for a later head, and is not dropped (`armed::rate`).
+    #[serde(default)]
+    pub send_rate_per_s: u32,
 }
 
 const fn twenty_gwei() -> u128 {
@@ -690,9 +793,41 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         if sz.executor3.runtime_code.is_some() {
             return Err(invalid("armed.sized.executor3.runtime_code is the pre-deploy shadow's: live sends go to a deployed LeanExecutor3"));
         }
+        if sz.executor4.as_ref().is_some_and(|e| e.runtime_code.is_some()) {
+            return Err(invalid("armed.sized.executor4.runtime_code is the pre-deploy shadow's: live sends go to a deployed LeanExecutor4"));
+        }
+        // P0-5: live on realised numbers: the gate, and the rates measured.
+        let Some(c) = &sz.calibration else {
+            return Err(invalid(
+                "armed.sized.mode live needs armed.sized.calibration: the lane is held to its realised win rate (P0-5), which apex armed-eval writes there",
+            ));
+        };
+        let writes = if a.mode == ArmedMode::Live { sz.live_ledger.as_ref() } else { a.live.as_ref().map(|l| &l.ledger) };
+        if c.live_ledger.is_some() && c.live_ledger.as_ref() != writes {
+            return Err(invalid(
+                "armed.sized.calibration.live_ledger is not the ledger the lane's worker writes: the evidence is the lane's own sends",
+            ));
+        }
+    }
+    if let Some(c) = &sz.calibration {
+        if !(1..=60).contains(&c.days) || !(300..=86_400).contains(&c.max_age_s) {
+            return Err(invalid("armed.sized.calibration: days 1-60, max_age_s 300-86400"));
+        }
+        if c.bootstrap_fires > 1_000 {
+            return Err(invalid("armed.sized.calibration: bootstrap_fires 0-1000"));
+        }
+        let ledgers = [Some(&sz.ledger), Some(&sz.verdicts), sz.live_ledger.as_ref(), c.live_ledger.as_ref(), a.live.as_ref().map(|l| &l.ledger)];
+        if ledgers.contains(&Some(&c.file)) {
+            return Err(invalid("armed.sized.calibration.file is one of the lanes' ledgers: it is a file of its own"));
+        }
     }
     if a.executor2.as_ref().is_some_and(|e| e.address == sz.executor3.address) {
         return Err(invalid("armed.sized.executor3 is armed.executor2's address: LeanExecutor3 is its own contract"));
+    }
+    if let Some(e4) = &sz.executor4 {
+        if e4.address == sz.executor3.address || a.executor2.as_ref().is_some_and(|e| e.address == e4.address) {
+            return Err(invalid("armed.sized.executor4 is armed.sized.executor3's or armed.executor2's address: LeanExecutor4 is its own contract"));
+        }
     }
     if !(1..=64).contains(&sz.max_senders)
         || !(1..=20).contains(&sz.band_cap_bps)
@@ -705,6 +840,12 @@ fn sized(a: &ArmedConfig, sz: &SizedConfig, command: Command) -> Result<(), Shad
         return Err(invalid(
             "armed.sized: max_senders 1-64, band_cap_bps 1-20, window_s 2-50, max_steps 1-16, tier2_multiple >= 2, priors <= 1000000 ppm",
         ));
+    }
+    if sz.trigger_liquidity_floor_bps.is_some_and(|f| !(1..=10_000).contains(&f)) {
+        return Err(invalid("armed.sized.trigger_liquidity_floor_bps: 1-10000, bps of the trigger's liquidity at the threshold"));
+    }
+    if sz.send_rate_per_s != 0 {
+        return Err(invalid("armed.sized.send_rate_per_s: 0; the limit is armed.live.send_rate_per_s, one for both lanes (P1-4)"));
     }
     if let Some(budget) = sz.daily_loss_budget_wei {
         let most = SIZED_DAILY_LOSS_CEILING_WEI;
@@ -799,7 +940,7 @@ impl ShadowConfig {
     /// to: `LeanExecutor2` when `armed.executor2` is set, else v1.
     pub fn armed_executor(&self) -> Address {
         match (self.live_lane(), &self.armed.sized) {
-            (Some(Lane::Sized), Some(s)) => s.executor3.address,
+            (Some(Lane::Sized), Some(s)) => s.lane_executor().1.address,
             _ => self.armed.executor2.as_ref().map_or(self.executor.address, |e| e.address),
         }
     }
@@ -821,6 +962,25 @@ impl ShadowConfig {
     /// the keys after R39's, to its own executor and ledger.
     pub fn sized_beside(&self) -> Option<&SizedConfig> {
         self.armed.sized.as_ref().filter(|s| s.mode == ArmedMode::Live && self.armed.mode == ArmedMode::Live)
+    }
+
+    /// P0-5: the ledger the sized lane's worker writes: its own beside R39's
+    /// lane, `armed.live.ledger` when it sends alone; None when it does not
+    /// send.
+    pub fn sized_live_ledger(&self) -> Option<&Path> {
+        let sz = self.armed.sized.as_ref().filter(|s| s.mode == ArmedMode::Live)?;
+        if self.armed.mode == ArmedMode::Live {
+            sz.live_ledger.as_deref()
+        } else {
+            self.armed.live.as_ref().map(|l| l.ledger.as_path())
+        }
+    }
+
+    /// P0-5: the live ledger the sized lane's evidence is read from: the one
+    /// `armed.sized.calibration` names, else the one its worker writes.
+    pub fn evidence_ledger(&self) -> Option<&Path> {
+        let c = self.armed.sized.as_ref()?.calibration.as_ref()?;
+        c.live_ledger.as_deref().or_else(|| self.sized_live_ledger())
     }
 
     /// R43: the day's loss budget the sized lane fills against and is held

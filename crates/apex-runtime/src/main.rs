@@ -73,6 +73,12 @@ const DEFAULT_INPUTS: &str = "ops/inputs.yaml";
 const DEFAULT_SHADOW_CONFIG: &str = "ops/shadow.base.yaml";
 /// R28: the live canary's configuration.
 const DEFAULT_CANARY_CONFIG: &str = "ops/canary.base.yaml";
+/// P0-5: where the shipped configurations keep the sized lane's calibration.
+const DEFAULT_CALIBRATION_FILE: &str = "var/apex/armed-sized-calibration.json";
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -336,7 +342,9 @@ async fn armed_replay() -> ExitCode {
 }
 
 /// `apex armed-eval [--config PATH]`: judge the arms closed since the last run
-/// (R26). `apex armed-eval --summary [--dir DIR]`: the bid curve so far,
+/// (R26). `apex armed-eval --calibration [--file PATH]`: the sized lane's
+/// realised evidence and what it allows (P0-5), from its file alone.
+/// `apex armed-eval --summary [--dir DIR]`: the bid curve so far,
 /// from the verdict files alone, with no config and no secret.
 async fn armed_eval() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -366,11 +374,79 @@ async fn armed_eval() -> ExitCode {
             }
         };
     }
+    // P0-3: the validity pool's floor, as each live ledger's answers say it
+    // was, a UTC day at a time.
+    if args.first().map(String::as_str) == Some("--floor") {
+        let ledgers: Vec<String> = match args.as_slice() {
+            [_] => vec!["var/armed/armed-live.jsonl".into(), "var/armed/armed-live-sized.jsonl".into()],
+            [_, rest @ ..] if rest.len() % 2 == 0 && rest.chunks(2).all(|p| p[0] == "--ledger") => rest.chunks(2).map(|p| p[1].clone()).collect(),
+            _ => {
+                error!("usage: apex armed-eval --floor [--ledger PATH]...");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut out = serde_json::Map::new();
+        for path in &ledgers {
+            match apex_runtime::armed::live_ledger::read_only(std::path::Path::new(path)) {
+                Ok(Some(records)) => {
+                    let days = apex_runtime::armed::live_ledger::floor_days(&records);
+                    out.insert(path.clone(), serde_json::to_value(days).unwrap_or_default());
+                }
+                Ok(None) => {
+                    out.insert(path.clone(), serde_json::Value::Null);
+                }
+                Err(e) => {
+                    error!(error = %e, path, "a live ledger did not read");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return match serde_json::to_string_pretty(&out) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!(error = %e, "the floor report did not serialize");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("--calibration") {
+        let file = match args.as_slice() {
+            [_] => DEFAULT_CALIBRATION_FILE.to_string(),
+            [_, flag, file] if flag == "--file" => file.clone(),
+            _ => {
+                error!("usage: apex armed-eval --calibration [--file PATH]");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match apex_runtime::armed::calibration::Calibration::load(std::path::Path::new(&file)) {
+            Ok(Some(c)) => match serde_json::to_string_pretty(&c.report(now_ms())) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    error!(error = %e, "the calibration did not serialize");
+                    ExitCode::FAILURE
+                }
+            },
+            Ok(None) => {
+                error!(file, "no calibration file: apex armed-eval writes it after a sized run with armed.sized.calibration set");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                error!(error = %e, file, "the calibration file did not read");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let config = match args.as_slice() {
         [] => DEFAULT_SHADOW_CONFIG.to_string(),
         [flag, path] if flag == "--config" => path.clone(),
         _ => {
-            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --summary [--dir DIR]");
+            error!("usage: apex armed-eval [--config PATH] | apex armed-eval --calibration [--file PATH] | apex armed-eval --floor [--ledger PATH]... | apex armed-eval --summary [--dir DIR]");
             return ExitCode::FAILURE;
         }
     };
@@ -480,7 +556,7 @@ async fn send_probe() -> ExitCode {
     }
 }
 
-/// `apex validity-probe [--config <path>] --sender I` (Task 8.5 R36): six
+/// `apex validity-probe [--config <path>] --sender I` (Task 8.5 R36): nine
 /// cases of `base_sendRawTransactionValidity` from armed sender `I`, each
 /// printed as a line once the chain has settled it. The armed lane stays in
 /// shadow: the sender's nonce moves.
@@ -565,7 +641,7 @@ async fn validity_probe() -> ExitCode {
     };
     let chain = apex_runtime::armed::live_chain::RpcChain::new(rpc.clone());
     info!(sender = %key.address(), endpoint = submit.label(), "the validity probe starts");
-    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit };
+    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit, floor_wei_per_gas: c.armed.validity_floor_wei_per_gas };
     let all = probe
         .run(|a| match serde_json::to_string(a) {
             Ok(line) => println!("{line}"),
@@ -645,9 +721,6 @@ async fn armed_moves_seed() -> ExitCode {
         }
     };
     let include = targets.as_ref().map(apex_runtime::armed::targets::Targets::pools).unwrap_or_default();
-    // Each targeted route's spread, either pool its trigger: what a fire moves.
-    let pairs: Vec<(alloy_primitives::Address, alloy_primitives::Address)> =
-        targets.iter().flat_map(|t| t.routes.iter()).flat_map(|r| [(r.pools[0], r.pools[1]), (r.pools[1], r.pools[0])]).collect();
     let venues = apex_runtime::live::inventory::Venue::ALL.to_vec();
     let hooks = match c.universe.hooks() {
         Ok(h) => h,
@@ -656,13 +729,22 @@ async fn armed_moves_seed() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let pools: Vec<alloy_primitives::Address> = match apex_runtime::shadow::universe(&c.inventory, &venues, c.universe.filter(), &include, &hooks) {
-        Ok(specs) => specs.iter().map(|s| s.pool).collect(),
+    let specs = match apex_runtime::shadow::universe(&c.inventory, &venues, c.universe.filter(), &include, &hooks) {
+        Ok(specs) => specs,
         Err(e) => {
             error!(error = %e, "the inventory did not load");
             return ExitCode::FAILURE;
         }
     };
+    let pools: Vec<alloy_primitives::Address> = specs.iter().map(|s| s.pool).collect();
+    // Each targeted route's gap, each of its pools the trigger: what a fire
+    // moves. P1-2: a longer route's whole gap, its pools chained by token.
+    let tokens: std::collections::BTreeMap<_, _> = specs.iter().map(|s| (s.pool, (s.token0, s.token1))).collect();
+    let pairs: Vec<apex_runtime::armed::moves::Gap> = targets
+        .iter()
+        .flat_map(|t| t.routes.iter())
+        .flat_map(|r| apex_runtime::armed::moves::route_gaps(r.start, &r.pools, |p| tokens.get(&p).copied()))
+        .collect();
     let rpc = match apex_chain::rpc::failover::FailoverTransport::connect(std::slice::from_ref(&rpc_url), c.chain_id, Default::default()).await {
         Ok(t) => std::sync::Arc::new(t),
         Err(e) => {

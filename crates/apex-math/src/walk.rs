@@ -22,6 +22,9 @@
 //!
 //! The walk stops one unit short of a boundary it declines to pass, so the real
 //! swap doesn't pay to cross a tick it gains nothing from.
+//!
+//! Three and four hops are [`search`]'s: `LeanExecutor4` sizes them with a
+//! search over the exact quote chain, not this closed form.
 
 use crate::cl_math::{
     compute_swap_step, get_amount0_delta, get_amount1_delta, get_sqrt_ratio_at_tick, max_sqrt_ratio,
@@ -30,6 +33,8 @@ use crate::cl_math::{
 use crate::cl_state::ClPoolState;
 use crate::cl_swap::{quote_exact_input_multi_tick, word_edge, LadderStep, TickLadder};
 use ethers_core::types::U256;
+
+pub mod search;
 
 /// The launch value of the plan's `maxSteps`.
 pub const MAX_STEPS: u32 = 8;
@@ -65,6 +70,9 @@ pub struct Walked {
     pub ladder_end: bool,
     /// Crossing gas of the crossings taken.
     pub cross_gas: u64,
+    /// P1-2: what [`search::search`] did to size three or more hops, which its
+    /// gas follows; nothing for this two-hop walk, whose gas its steps give.
+    pub work: search::Work,
 }
 
 /// A wei amount in start units, rounded up: `ceil(wei × rate / 1e18)`, 1:1 with
@@ -286,7 +294,7 @@ pub fn walk(legs: [WalkLeg; 2], cap: U256, price: WalkPrice, max_steps: u32) -> 
         return None;
     }
     let mut out =
-        Walked { size: U256::zero(), steps: 0, capped: false, truncated: false, ladder_end: false, cross_gas: 0 };
+        Walked { size: U256::zero(), steps: 0, capped: false, truncated: false, ladder_end: false, cross_gas: 0, work: search::Work::default() };
     if !a.load()? || !b.load()? {
         out.ladder_end = true;
         return Some(out);
