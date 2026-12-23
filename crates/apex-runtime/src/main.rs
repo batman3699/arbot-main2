@@ -641,7 +641,7 @@ async fn validity_probe() -> ExitCode {
     };
     let chain = apex_runtime::armed::live_chain::RpcChain::new(rpc.clone());
     info!(sender = %key.address(), endpoint = submit.label(), "the validity probe starts");
-    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit, floor_wei_per_gas: c.armed.validity_floor_wei_per_gas };
+    let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit, floor_wei_per_gas: c.armed.validity_floor_wei_per_gas, block_time_ms: c.armed.block_time_ms };
     let all = probe
         .run(|a| match serde_json::to_string(a) {
             Ok(line) => println!("{line}"),
