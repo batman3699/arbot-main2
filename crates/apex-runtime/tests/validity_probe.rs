@@ -139,7 +139,7 @@ fn the_probe_tips_twice_the_validity_floor() {
 /// one (2026-12-23). Every tag differs, and each fits the gas limit's room.
 #[test]
 fn no_two_cases_sign_the_same_transaction() {
-    let tags: Vec<Vec<u8>> = [1u8, 2, 3, 0x13, 4, 5, 9, 6, 7, 8].into_iter().map(tag).collect();
+    let tags: Vec<Vec<u8>> = [1u8, 2, 3, 0x13, 4, 5, 9, 6, 7, 8, 10, 11, 12].into_iter().map(tag).collect();
     let unique: std::collections::BTreeSet<&Vec<u8>> = tags.iter().collect();
     assert_eq!(unique.len(), tags.len());
     assert!(tags.iter().all(|t| !t.is_empty() && 21_000 + 16 * t.len() as u64 <= 25_000));

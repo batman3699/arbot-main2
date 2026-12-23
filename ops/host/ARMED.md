@@ -1360,6 +1360,16 @@ In this order:
      twice `armed.validity_floor_wei_per_gas` (0.4 gwei), and each bound
      keeps its 2 s-block wall time under Denim (`held` 250 blocks, 50 s).
      The run takes about four minutes and lands three 21,000-gas sends.
+   - **Later that day, still 2, 5 and 9**, at 0.4 and at 1.5 gwei, and with
+     every hash distinct (each case now sends its own data byte). Each had
+     followed an expired send at the same nonce and tip. R39's ledger
+     shows the same collapse: 968 landings from about 1.0M sends to 11-08,
+     4 from about 1.45M from 11-13. `--fresh` isolates it: a plain
+     self-transfer (case 10) moves the nonce past every earlier send, then
+     validity transactions each the first at its nonce (11: always true; 12:
+     case 9's guard). Run it like the probe, with `--fresh` before
+     `--sender`. If 10 lands and 11 does not, Base is not including our
+     validity transactions at all.
 4. **Revoke the trader on the four unused copies** (the owner): §3a's two
    and the two above.
    - Dry runs on 2026-12-06: from the owner each returned `0x` at 29,278

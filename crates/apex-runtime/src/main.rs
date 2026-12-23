@@ -556,16 +556,22 @@ async fn send_probe() -> ExitCode {
     }
 }
 
-/// `apex validity-probe [--config <path>] --sender I` (Task 8.5 R36): nine
-/// cases of `base_sendRawTransactionValidity` from armed sender `I`, each
-/// printed as a line once the chain has settled it. The armed lane stays in
+/// `apex validity-probe [--config <path>] [--fresh] --sender I` (Task 8.5
+/// R36): nine cases of `base_sendRawTransactionValidity` from armed sender
+/// `I`, each printed as a line once the chain has settled it. `--fresh`
+/// (2026-12-23) runs the isolation cases instead: a plain self-transfer, then
+/// validity transactions each the first at its nonce. The armed lane stays in
 /// shadow: the sender's nonce moves.
 async fn validity_probe() -> ExitCode {
     use apex_runtime::validity_probe::Probe;
-    let usage = "usage: apex validity-probe [--config ops/canary.base.yaml] --sender I";
-    let (mut config, mut sender) = (DEFAULT_CANARY_CONFIG.to_string(), None);
+    let usage = "usage: apex validity-probe [--config ops/canary.base.yaml] [--fresh] --sender I";
+    let (mut config, mut sender, mut fresh) = (DEFAULT_CANARY_CONFIG.to_string(), None, false);
     let mut argv = std::env::args().skip(2);
     while let Some(flag) = argv.next() {
+        if flag == "--fresh" {
+            fresh = true;
+            continue;
+        }
         match (flag.as_str(), argv.next()) {
             ("--config", Some(p)) => config = p,
             ("--sender", Some(i)) => match i.parse::<usize>() {
@@ -642,12 +648,11 @@ async fn validity_probe() -> ExitCode {
     let chain = apex_runtime::armed::live_chain::RpcChain::new(rpc.clone());
     info!(sender = %key.address(), endpoint = submit.label(), "the validity probe starts");
     let probe = Probe { key, chain_id: c.chain_id, rpc: &*rpc, chain: &chain, submit: &submit, floor_wei_per_gas: c.armed.validity_floor_wei_per_gas, block_time_ms: c.armed.block_time_ms };
-    let all = probe
-        .run(|a| match serde_json::to_string(a) {
-            Ok(line) => println!("{line}"),
-            Err(e) => error!(error = %e, "a case did not serialize"),
-        })
-        .await;
+    let print = |a: &apex_runtime::validity_probe::Action| match serde_json::to_string(a) {
+        Ok(line) => println!("{line}"),
+        Err(e) => error!(error = %e, "a case did not serialize"),
+    };
+    let all = if fresh { probe.run_fresh(print).await } else { probe.run(print).await };
     if all {
         ExitCode::SUCCESS
     } else {
