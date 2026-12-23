@@ -4,7 +4,7 @@
 //! through Aerodrome at its most, all true.
 
 use alloy_primitives::Address;
-use apex_runtime::validity_probe::{blocks_per_2s, inclusion_tip, probe_predicates, TIP_WEI_PER_GAS};
+use apex_runtime::validity_probe::{blocks_per_2s, inclusion_tip, probe_predicates, tag, TIP_WEI_PER_GAS};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -132,6 +132,17 @@ fn the_probe_tips_twice_the_validity_floor() {
         .and_then(|v| v.split('#').next()?.trim().parse().ok())
         .expect("the shipped canary's validity floor");
     assert!(inclusion_tip(floor) > floor, "the probe bids over the shipped floor");
+}
+
+/// Each case signs its own transaction: the sequencer passes over a hash it
+/// has seen in the last two minutes, and cases 1, 2, 3, 5 and 9 once shared
+/// one (2026-12-23). Every tag differs, and each fits the gas limit's room.
+#[test]
+fn no_two_cases_sign_the_same_transaction() {
+    let tags: Vec<Vec<u8>> = [1u8, 2, 3, 0x13, 4, 5, 9, 6, 7, 8].into_iter().map(tag).collect();
+    let unique: std::collections::BTreeSet<&Vec<u8>> = tags.iter().collect();
+    assert_eq!(unique.len(), tags.len());
+    assert!(tags.iter().all(|t| !t.is_empty() && 21_000 + 16 * t.len() as u64 <= 25_000));
 }
 
 /// The probe moves its sender's nonce. A sender armed-live's ledger already
